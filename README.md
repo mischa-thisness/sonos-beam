@@ -1,3 +1,9 @@
+<!-- sovereign-studio:hero:start -->
+<p align="center">
+  <img src="docs/assets/hero-banner.png" alt="Sonos Beam — SOVEREIGN AUDIO SUITE" width="100%" />
+</p>
+<!-- sovereign-studio:hero:end -->
+
 # Sonos Beam Control Suite, BeamLink & BeamPixel (v1.5.0)
 
 [![Release](https://img.shields.io/github/v/release/mischa-thisness/sonos-beam?style=flat-square)](https://github.com/mischa-thisness/sonos-beam/releases)
@@ -12,6 +18,16 @@ Zero-cloud, ultra-low-latency desktop control center, symmetrical dual-computer 
 [Highlights](#highlights) · [AI Agent & MCP](#ai-agent--mcp-integration) · [Quick Start](#quick-start) · [Configuration](#configuration-configsonos-beamconfigjson) · [Security Model](#security-model) · [Repository Layout](#repository-layout) · [Documentation](#documentation)
 
 Licensed under the [MIT License](LICENSE).
+
+---
+
+<!-- sovereign-studio:showcase:start -->
+## Visual Showcase
+
+<p align="center">
+  <img src="docs/assets/showcase-desktop.png" alt="Sonos Beam Visual Showcase" width="100%" />
+</p>
+<!-- sovereign-studio:showcase:end -->
 
 ---
 
@@ -120,6 +136,16 @@ curl -N http://127.0.0.1:18420/api/v1/events
 ```
 
 See [mcp/README.md](mcp/README.md) for full schemas, remote Bearer token auth, and self-test instructions (`python3 mcp/sonos_beam_mcp.py --self-test`).
+
+---
+
+<!-- sovereign-studio:arch:start -->
+## Architecture & Signal Flow
+
+<p align="center">
+  <img src="docs/assets/architecture.png" alt="Sonos Beam Architecture & Signal Flow" width="100%" />
+</p>
+<!-- sovereign-studio:arch:end -->
 
 ---
 
