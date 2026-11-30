@@ -1,0 +1,53 @@
+# BeamWin — Native Windows 11 Sonos Beam Tray Applet & CLI (v1.4.0)
+
+Native `.NET 8` WPF + Win32 system-tray control center for Sonos Beam Gen 2 (and compatible Sonos soundbars) with 1:1 feature parity with macOS `Beam.app` — direct UPnP/SOAP on port `1400` over Wi-Fi/LAN or direct Ethernet, zero cloud dependency.
+
+## Features
+- **Native Win32 Tray & Top/Bottom Bar Flyout:** Direct `Shell_NotifyIconW` host with `TaskbarCreated` auto-recovery, exact `Shell_NotifyIconGetRect` anchoring (supports top or bottom taskbars, Per-Monitor V2 DPI aware), cached high-DPI dynamic soundbar `HICON`, dynamic right-click context menu with live checkmarks, global **`Ctrl+Alt+B`** flyout toggle, single-instance wake, software WPF rendering resilient to GPU TDR resets, lightweight background polling (3 requests when hidden vs 18 when open), and `SessionLock` polling pause.
+- **Header & Auto-Discovery:** Interface-bound SSDP M-SEARCH + parallel TCP `:1400` subnet scan (bypasses Tailscale/virtual adapters), inline room rename (`SetZoneAttributes`), inline manual IP override, and live HT audio format badge (`Stereo PCM 2.0`, `Dolby 5.1`, `Dolby Atmos`, `Stream Push`).
+- **Windows Output & Optical Keep-Alive:** Native CoreAudio (`IPolicyConfig`) output switcher (`Beam/SPDIF` · `PC` · `Phones`), Optical TV input switch (`x-sonos-htastream:<rincon>:spdif`), and built-in 48 kHz silent PCM optical keep-alive (`winmm`, strictly bound to USB SPDIF devices).
+- **Volume & Global Key / Knob Hook:** Context-aware volume control (controls Headphones/PC natively when selected, Sonos Beam when on SPDIF/VB-Cable), live debounced `0–100%` slider, mute toggle, hardware `RampToVolume`, and dedicated STA-thread low-level volume-key hook (`1%` step, `Alt+Shift` `5%` step).
+- **DSP & EQ Tab:** 5 presets (`Flat`, `Music`, `Cinema`, `Night`, `Voice`), live `Bass`/`Treble`/`Height` (`-10..+10`) sliders, `Dialog Sync` (`0ms`..`+5`), and `Loudness` / `Night` / `Speech` toggles.
+- **Link Tab (BeamLink + Native Android / Pixel Mixer):**
+  - Symmetrical dual-PC `UDP :18422` / `:18423` PCM bridge (`Auto` / `Primary` / `Secondary` / `Off`, 1-click **Swap Roles**, lazy 0%-CPU Host idle standby, `VB-Cable` unity volume enforcement, peer-IP allowlisting, `6/10/16 ms` adaptive ring buffer, `0–150%` Peer Mix).
+  - Native **Android / Pixel** raw `48 kHz` stereo PCM receiver (`BeamPixelAudioEngine.cs`) + **Direct Android UDP (`BLNK flags=1`)** ingestion for the `BeamPixel` Android app: on-demand ADB / `adb mdns services` / TCP/IP discovery, direct WASAPI additive mixing into USB SPDIF / Beam (or forwarding over BeamLink when Secondary), `0–150%` phone mix + mute, `35/50/80 ms` adaptive jitter buffer, phone speaker duplicate (`Dup`), 3× auto-reconnect backoff, and clean zero-orphan teardown.
+  - Authorized control API on `http://<host>:18420/pixel-audio[/{start|beam|stop|toggle|gain/<v>|mute/<m>|buffer/<35|50|80>|dup/<m>}]` (loopback or allowlisted phone IPs / optional `X-Beam-Token`, with browser `Origin:` CSRF protection).
+- **Push Tab:** Built-in `:18420` lossless HTTP `206` byte-range stream server (drag-and-drop or pick FLAC/WAV/ALAC/AIFF/MP3/OGG), 48 kHz two-tone harmonic **Chime**, native Windows SAPI **Speak (TTS)**, Play/Pause, and auto-return to Optical TV watcher.
+- **Hardware Tab:** Touch Button Lock, Status LED, IR Repeater, IR LED Feedback, TV Autoplay (Optical), Auto-Mute on PC Sleep + Auto-Unmute on Wake (`PowerModeChanged`), Capture Volume Keys, Start with Windows (elevated `\BeamWin-Tray` task or `HKCU\...\Run --tray`), and Sleep Timer (`Off / 15m / 30m / 60m`).
+- **Headless CLI & Raycast Integration (1:1 parity with macOS `sonos-beam`):** Works directly from Raycast (`windows/raycast/beam-*.ps1`) or PowerShell and signals the running tray icon to refresh immediately:
+  ```powershell
+  BeamWin.exe --status [--json]
+  BeamWin.exe --discover [--json]
+  BeamWin.exe --set-ip <ip>
+  BeamWin.exe --rename <name>
+  BeamWin.exe --vol [+5|-5|20]
+  BeamWin.exe --ramp 18
+  BeamWin.exe --mute [on|off|toggle]
+  BeamWin.exe --preset <flat|music|cinema|night|voice>
+  BeamWin.exe --bass <-10..10> | --treble <-10..10> | --height <-10..10>
+  BeamWin.exe --dialog <0..5>
+  BeamWin.exe --night [on|off|toggle]
+  BeamWin.exe --speech [on|off|toggle]
+  BeamWin.exe --loudness [on|off|toggle]
+  BeamWin.exe --autoplay <on|off> | --ungroup
+  BeamWin.exe --led <on|off> | --buttons <lock|unlock> | --ir <on|off>
+  BeamWin.exe --sleep <off|HH:MM:SS>
+  BeamWin.exe --optical
+  BeamWin.exe --output <beam|speakers|headphones|<device>>
+  BeamWin.exe --chime
+  BeamWin.exe --tts "Dinner is ready"
+  BeamWin.exe --push "C:\Music\track.flac"
+  BeamWin.exe --beamlink [status|swap|auto|host|client|off|follow|spdif] [--json]
+  BeamWin.exe --pixel-audio [status|on|beam|off|toggle|gain <0..150>|mute [on|off|toggle]|buffer <35|50|80>|dup [on|off|toggle]] [--json]
+  ```
+
+## Build & Publish
+Requires the [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0) on Windows 11 (x64):
+
+```powershell
+cd windows
+.\build.ps1
+# Or if upgrading a running tray instance:
+.\build.ps1 -RestartTray
+```
+Output is published to `windows\BeamWin\publish\BeamWin.exe`.

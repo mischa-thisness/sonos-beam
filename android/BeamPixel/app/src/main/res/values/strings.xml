@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Beam</string>
+    <string name="tile_label">Sonos Beam</string>
+    <string name="widget_toggle_label">Sonos Beam Toggle</string>
+    <string name="widget_toggle_desc">One-tap toggle to play Pixel audio through Sonos Beam</string>
+    <string name="widget_control_label">Sonos Beam Controls</string>
+    <string name="widget_control_desc">Play Pixel on Sonos Beam + Volume, Mute, Optical TV, Night, Speech, and Speaker Dup</string>
+    <string name="notif_channel_name">Beam Audio Streaming</string>
+    <string name="notif_channel_desc">Active Direct UDP audio stream to Sonos Beam host</string>
+</resources>

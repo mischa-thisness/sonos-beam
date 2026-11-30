@@ -1,0 +1,185 @@
+package us.thisness.beampixel
+
+import android.content.Context
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+
+data class PixelHostStatus(
+    val ok: Boolean,
+    val state: String,
+    val streaming: Boolean,
+    val connecting: Boolean,
+    val directUdpActive: Boolean,
+    val transport: String,
+    val outputRoute: String,
+    val gain: Double,
+    val muted: Boolean,
+    val duplicateOnPixel: Boolean,
+    val targetBufferMs: Int,
+    val statusDetail: String,
+    val error: String = ""
+)
+
+object BeamHostClient {
+    private const val CONTROL_PORT = 18420
+
+    private data class EndpointDef(val hostName: String, val ip: String, val isTailscale: Boolean)
+
+    private fun configuredEndpoints(ctx: Context): List<EndpointDef> = listOf(
+        EndpointDef("mac", BeamPrefs.getMacLanIp(ctx), false),
+        EndpointDef("windows", BeamPrefs.getWinLanIp(ctx), false),
+        EndpointDef("mac", BeamPrefs.getMacTsIp(ctx), true),
+        EndpointDef("windows", BeamPrefs.getWinTsIp(ctx), true)
+    ).filter { it.ip.isNotBlank() }.distinctBy { it.ip }
+
+    suspend fun discoverBestHost(ctx: Context): HostProbeResult? = coroutineScope {
+        val token = BeamPrefs.getControlToken(ctx)
+        val probes = configuredEndpoints(ctx).map { ep ->
+            async(Dispatchers.IO) { probeEndpoint(ep, token) }
+        }.awaitAll().filterNotNull()
+        HostSelector.selectBestHost(probes, BeamPrefs.getPreferredHost(ctx))
+    }
+
+    private fun probeEndpoint(ep: EndpointDef, token: String): HostProbeResult? {
+        val timeoutMs = if (ep.isTailscale) 1300 else 850
+        val t0 = System.nanoTime()
+        val blResp = httpJson("GET", ep.ip, "/beamlink", token, timeoutMs) ?: return null
+        val rttMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
+
+        val localPeer = blResp.optString("local_peer", ep.hostName).ifBlank { ep.hostName }
+        val activeRole = blResp.optString("active_role", "idle")
+        val localHasSpdif = blResp.optBoolean("local_has_spdif", false)
+        val outputShort = blResp.optString("output_short", "Beam")
+
+        val pxResp = httpJson("GET", ep.ip, "/pixel-audio", token, timeoutMs)
+        return HostProbeResult(
+            hostName = localPeer,
+            ip = ep.ip,
+            isTailscale = ep.isTailscale,
+            activeRole = activeRole,
+            localHasSpdif = localHasSpdif,
+            outputShort = outputShort,
+            rttMs = rttMs,
+            pixelStreaming = pxResp?.optBoolean("streaming", false) ?: false,
+            pixelConnecting = pxResp?.optBoolean("connecting", false) ?: false,
+            pixelTransport = pxResp?.optString("transport", "Standby") ?: "Standby",
+            pixelOutputRoute = pxResp?.optString("output_route", "→ $outputShort") ?: "→ $outputShort",
+            pixelGain = pxResp?.optDouble("gain", 1.0) ?: 1.0,
+            pixelMuted = pxResp?.optBoolean("muted", false) ?: false,
+            pixelDup = pxResp?.optBoolean("duplicate_on_pixel", false) ?: false,
+            pixelBufferMs = pxResp?.optInt("target_buffer_ms", 50) ?: 50,
+            pixelStatus = pxResp?.optString("status", "Standby") ?: "Standby"
+        )
+    }
+
+    suspend fun getPixelStatus(ip: String, token: String): PixelHostStatus? = withContext(Dispatchers.IO) {
+        val obj = httpJson("GET", ip, "/pixel-audio", token, 2000) ?: return@withContext null
+        parsePixelStatus(obj)
+    }
+
+    suspend fun startStream(ip: String, token: String, forceBeam: Boolean): PixelHostStatus? = withContext(Dispatchers.IO) {
+        val route = if (forceBeam) "/pixel-audio/beam" else "/pixel-audio/start"
+        val initial = httpJson("POST", ip, route, token, 3000) ?: return@withContext null
+        var status = parsePixelStatus(initial)
+        // Wait briefly for ADB / scrcpy handshake to settle so Tile & Widgets reflect live streaming state
+        if (status.connecting && !status.streaming) {
+            repeat(12) {
+                delay(350)
+                val polled = httpJson("GET", ip, "/pixel-audio", token, 1500) ?: return@repeat
+                status = parsePixelStatus(polled)
+                if (status.streaming || status.state == "error" || status.state == "idle") {
+                    return@withContext status
+                }
+            }
+        }
+        status
+    }
+
+    suspend fun stopStream(ip: String, token: String): PixelHostStatus? = withContext(Dispatchers.IO) {
+        val obj = httpJson("POST", ip, "/pixel-audio/stop", token, 2500) ?: return@withContext null
+        parsePixelStatus(obj)
+    }
+
+    suspend fun setGain(ip: String, token: String, gain: Double): PixelHostStatus? = withContext(Dispatchers.IO) {
+        val clamped = String.format(java.util.Locale.US, "%.2f", gain.coerceIn(0.0, 1.5))
+        val obj = httpJson("POST", ip, "/pixel-audio/gain/$clamped", token, 2000) ?: return@withContext null
+        parsePixelStatus(obj)
+    }
+
+    suspend fun setMuted(ip: String, token: String, muted: Boolean): PixelHostStatus? = withContext(Dispatchers.IO) {
+        val arg = if (muted) "on" else "off"
+        val obj = httpJson("POST", ip, "/pixel-audio/mute/$arg", token, 2000) ?: return@withContext null
+        parsePixelStatus(obj)
+    }
+
+    suspend fun setBufferMs(ip: String, token: String, ms: Int): PixelHostStatus? = withContext(Dispatchers.IO) {
+        val valid = if (ms == 35 || ms == 50 || ms == 80) ms else 50
+        val obj = httpJson("POST", ip, "/pixel-audio/buffer/$valid", token, 2000) ?: return@withContext null
+        parsePixelStatus(obj)
+    }
+
+    suspend fun setDup(ip: String, token: String, dup: Boolean): PixelHostStatus? = withContext(Dispatchers.IO) {
+        val arg = if (dup) "on" else "off"
+        val obj = httpJson("POST", ip, "/pixel-audio/dup/$arg", token, 2500) ?: return@withContext null
+        parsePixelStatus(obj)
+    }
+
+    private fun parsePixelStatus(obj: JSONObject): PixelHostStatus = PixelHostStatus(
+        ok = obj.optBoolean("ok", true),
+        state = obj.optString("state", "idle"),
+        streaming = obj.optBoolean("streaming", false),
+        connecting = obj.optBoolean("connecting", false),
+        directUdpActive = obj.optBoolean("direct_udp_active", false),
+        transport = obj.optString("transport", "Standby"),
+        outputRoute = obj.optString("output_route", "→ Beam"),
+        gain = obj.optDouble("gain", 1.0),
+        muted = obj.optBoolean("muted", false),
+        duplicateOnPixel = obj.optBoolean("duplicate_on_pixel", false),
+        targetBufferMs = obj.optInt("target_buffer_ms", 50),
+        statusDetail = obj.optString("status", "Standby"),
+        error = obj.optString("error", "")
+    )
+
+    private fun httpJson(method: String, ip: String, path: String, token: String, timeoutMs: Int): JSONObject? {
+        var conn: HttpURLConnection? = null
+        return try {
+            val url = URL("http://$ip:$CONTROL_PORT$path")
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = method
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+                useCaches = false
+                if (token.isNotEmpty()) {
+                    setRequestProperty("X-Beam-Token", token)
+                }
+                if (method == "POST") {
+                    doOutput = true
+                    setFixedLengthStreamingMode(0)
+                }
+            }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val body = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+            if (body.isBlank()) {
+                if (code in 200..299) JSONObject().put("ok", true) else null
+            } else {
+                JSONObject(body).also { json ->
+                    if (code !in 200..299 && !json.has("ok")) {
+                        json.put("ok", false)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn?.disconnect()
+        }
+    }
+}

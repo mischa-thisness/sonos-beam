@@ -1,0 +1,95 @@
+# Sonos Beam, BeamLink & BeamPixel — Technical Architecture (v1.4.0)
+
+## 1. Example Hardware & Network Topology
+All IPs, room names, peer hostnames, and device serials are configured at runtime in `~/.config/sonos-beam/config.json` (with automatic SSDP discovery for Sonos speakers):
+
+| Node | Role | Example LAN IP | Optional Tailscale IP | Optional Direct Ethernet | Audio Hardware |
+|---|---|---|---|---|---|
+| **Sonos Beam Gen 2** | Soundbar (`S31`) | `192.168.1.50` (auto-discovered) | — | Optional `10.99.x.x` | Optical-to-HDMI adapter ← TOSLINK ← USB SPDIF Adapter |
+| **macOS Host (`Beam.app`)** | Primary (Host) or Secondary (Client) | `192.168.1.10` | `100.64.0.10` | Optional `10.99.x.1` (lowest RTT) | USB SPDIF Adapter (`48 kHz / 24-bit LPCM`), `BlackHole 2ch` |
+| **Windows 11 Host (`BeamWin`)** | Secondary (Client) or Primary (Host) | `192.168.1.20` | `100.64.0.20` | Optional `10.99.x.2` (lowest RTT) | System Speakers/Headphones, `VB-Cable` (`CABLE Input`) |
+| **Android Device (`BeamPixel`)** | 3rd Audio Source + Native Controller | `192.168.1.30` | `100.64.0.30` | — | Host Bridge (`scrcpy-server` raw 48 kHz PCM) or Direct UDP (`BLNK flags=1`, `AudioPlaybackCapture`) |
+
+## 2. Measured Ground-Truth Acoustic Latency
+Measured via `macos/cli/measure_latency.swift` (3-chirp acoustic loopback benchmark):
+- **Pure USB SPDIF + TOSLINK + Sonos Beam Gen 2 DSP:** **`36.3 ms`** (`0.02 ms` spread)
+- **macOS App → Sonos Beam (Primary):** **`39.7 ms`** (64-frame DAW) / **`49.1 ms`** (512-frame standard)
+- **Windows (Secondary) → macOS (Primary) → Sonos Beam over LAN Wi-Fi:**
+  - `LowLatencyLoopbackCapture` (`8 ms` buffer + `timeBeginPeriod(1)` = **4 ms** quantum)
+  - LAN Wi-Fi UDP transport: **~3 ms one-way** (`5.5–8 ms` RTT)
+  - Adaptive jitter buffer: **6 / 10 / 16 ms** (default `10 ms`, fractional ±0.15% crystal-drift matching, 1 ms unity deadband)
+  - CoreAudio 64-frame `HALOutput` mixer: **1.33 ms** (adds **0 ms** to local Primary apps)
+  - **Total Secondary → Beam:** **~46–56 ms** over Wi-Fi (**~42–50 ms** over Direct Ethernet)
+- **Verified Live Stress Test:** 1.54 s continuous harmonic chord from Secondary → Primary: **`385 / 385` packets delivered (`0%` loss)**, **0 mid-stream dropouts** (`underruns: 1` strictly for clean end-of-clip fade-out).
+
+## 3. `BeamLink` v1 Symmetrical Wire Protocol (Extended for Android Direct UDP)
+Identical binary + JSON protocol implemented in `macos/BeamApp/BeamLinkEngine.swift`, `windows/BeamWin/Services/BeamLinkEngine.cs`, and `android/BeamPixel/.../BeamLinkUdpPacket.kt`:
+
+### Audio Stream — `UDP :18422`
+- **Packet Size:** `784 bytes` total (safely below Tailscale's 1280 MTU — zero fragmentation)
+- **16-byte Little-Endian Header:**
+  - Bytes `0..3`: Magic `"BLNK"` (`0x42, 0x4C, 0x4E, 0x4B`)
+  - Byte `4`: Protocol version (`1`)
+  - Byte `5`: Flags:
+    - `0` = Desktop Peer interleaved `int16 LE` stereo PCM → fed to `ring` (must originate from allowlisted peer IP in `link_peer_ip` / `link_peer_ips`)
+    - `1` = **Android Direct UDP** interleaved `int16 LE` stereo PCM → fed to `pixelRing` (must originate from allowlisted IP in `pixel_allowed_ips` / `pixel_lan_ip` / `pixel_tailscale_ip` / optional `~/.config/pixel-bridge/config.json`; 3.5 s inactivity auto-timeout)
+  - Bytes `6..7`: `frames` (`uint16 LE`, `192` frames = `4.0 ms` @ 48 kHz)
+  - Bytes `8..11`: `seq` (`uint32 LE`, monotonic sequence counter)
+  - Bytes `12..15`: `sr` (`uint32 LE`, `48000`)
+- **Payload (`16..783`):** `192 * 4 = 768 bytes` interleaved `int16 LE` stereo PCM.
+- **Silence Gate:** Stops transmitting after `1.5 s` of `< 1e-4` peak silence; wakes immediately on first non-zero sample. Both macOS and Windows Host receivers tear down their output engine after `8 s` idle (lazy 0%-CPU standby) and wake instantaneously on first peer or Android packet.
+
+### Control & Multi-Route RTT Probe — `UDP :18423` (UTF-8 JSON, Peer-IP Allowlisted)
+- **Heartbeat (1 Hz to all configured candidate peer IPs):**
+  ```json
+  {"t":"hb","peer":"studio-mac","has_spdif":true,"role":"host","mode":"auto","ts":1764200000000}
+  ```
+- **Pong (immediate echo to sender IP for RTT measurement):**
+  ```json
+  {"t":"pong","peer":"desk-pc","has_spdif":false,"role":"client","mode":"auto","echo_ts":1764200000000}
+  ```
+- **Remote Role Sync Command (sent across all reachable candidate routes):**
+  ```json
+  {"t":"cmd","cmd":"set_mode","value":"host|client|auto|off"}
+  ```
+- **Auto Role Negotiation (`mode == "auto"`):**
+  - Local `has_spdif == true` → `host` (Receiver only)
+  - Else if peer online (`< 6.5 s` since last pong/hb) and `(peer_has_spdif || peer_role == "host")` → `client` (Sender only)
+  - Else → `idle` (never sends and receives simultaneously — zero feedback loops)
+
+### Local HTTP Stream & Control Server — `TCP :18420`
+- Serves lossless files (`FLAC/WAV/ALAC/AIFF/MP3/OGG`) and in-memory Chime/TTS WAV with `HTTP 206 Partial Content` byte-range support for Sonos `AVTransport`.
+- `GET /beamlink`: live JSON telemetry (`active_role`, `peer_online`, `route_ip`, `route_label`, `rtt_ms`, `current_buffer_ms`, `packets_rx`, `packets_tx`, `underruns`, `rx_rms`, `tx_rms`, `pixel_direct_udp_active`, `pixel_direct_udp_ip`, `pixel_direct_udp_packets`, `status_detail`) with `Cache-Control: no-store`.
+- `POST /beamlink/{swap|mode/<m>|output/<follow|spdif>}`: **loopback-only** (`127.0.0.1`), rejects browser `Origin:` header (`403 browser_origin_forbidden`).
+- `GET|POST /pixel-audio[/{start|beam|stop|toggle|gain/<v>|mute/<m>|buffer/<35|50|80>|dup/<m>}]`:
+  - Authorized for `127.0.0.1` OR allowlisted phone IPs (`pixel_allowed_ips` / `pixel_lan_ip` / `pixel_tailscale_ip` / optional `~/.config/pixel-bridge/config.json`) — or constant-time `X-Beam-Token` / `?token=` when `pixel_control_token` is set.
+  - Rejects browser `Origin:` headers on all control endpoints (CSRF / DNS-rebinding defense).
+  - `/pixel-audio/beam` pins Host output to USB SPDIF (`Beam`), starts Android raw PCM streaming, and switches Sonos Beam to Optical TV.
+
+## 4. Platform-Specific Engineering Findings & Workarounds
+1. **Sonos Beam Gen 2 (`S31`) UPnP Quirks:**
+   - Rejects `GetVolumeDB` / `SetVolumeDB` (`HTTP 500`); hardware amp supports integer `0..100` (`1%` steps).
+   - Keep `AutoplayVolume` non-zero (e.g. `14`, `UseAutoplayVolume = 0`) so returning to `x-sonos-htastream:<rincon>:spdif` never resets volume to `0%`.
+   - Decode RFC 7230 HTTP/1.1 chunked transfer-encoding responses in both UPnP clients for firmware versions that chunk `/status/zp` or SOAP payloads.
+2. **Windows NAudio `WasapiLoopbackCapture` 50 ms Sleep Bug:**
+   - Stock `new WasapiLoopbackCapture(dev)` hardcodes `audioBufferMillisecondsLength = 100` (`Thread.Sleep(50)`), causing 50 ms bursts and receiver underruns.
+   - Fixed by subclassing `WasapiCapture` (`LowLatencyLoopbackCapture`) with `audioBufferMillisecondsLength: 8` + `winmm.dll` `timeBeginPeriod(1)` → **4 ms** capture cadence.
+3. **Windows `OpticalKeepAlive` & `VB-Cable` Unity Volume:**
+   - Never fall back to `WAVE_MAPPER` in `OpticalKeepAlive` (would accidentally open Headphones/Speakers when USB SPDIF is detached).
+   - `WindowsAudioHelper.SetDeviceUnityVolume` forces `CABLE Input` to 100% unmuted on Client start (1:1 with macOS BlackHole unity volume).
+4. **Windows WPF Stability & Bindings:**
+   - `RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly` prevents silent UI freezes after GPU driver TDR resets.
+   - `RangeBase.ValueProperty` defaults to `Mode=TwoWay`, throwing `InvalidOperationException` on read-only ViewModel properties (`LinkMeterValue`). Explicitly bind `Mode=OneWay`.
+5. **Windows `VolumeKeyHook` Stability:**
+   - Runs `WH_KEYBOARD_LL` on a dedicated STA background thread with its own Win32 `GetMessageW` loop so WPF UI stalls never trigger Windows `LowLevelHooksTimeout` silent unhooking.
+6. **macOS SwiftUI CLT `swiftc`:**
+   - Standalone CLI `swiftc` builds without Xcode project macros keep all UI state as `@Published` on `@MainActor final class BeamViewModel: ObservableObject` (zero `@State` macro dependencies).
+   - Borderless `NSPanel` with rounded glass surface avoids `NSPopover` top clipping with auto-hidden menu bars.
+   - Parallelized all 17 UPnP SOAP refresh calls via `DispatchGroup` + thread-safe `SonosPollBox` (drops full-poll latency from ~350 ms to <40 ms).
+7. **macOS Global Volume Keys vs Display Utilities (e.g. BetterDisplay):**
+   - Full-access `CGEventTap` utilities can intercept and drop `SOUND_UP`/`SOUND_DOWN`/`MUTE` on display/KVM re-initialization.
+   - Disable third-party audio-key interception (keeping display brightness control intact) and use Hammerspoon (`macos/hammerspoon/sonos-beam-ctrl.lua`) with `appWatcher`/`screenWatcher`/`sleepWatcher` re-arming and `us.thisness.beam.configChanged` live toggle syncing.
+8. **Android 14+ (`BeamPixel`) MediaProjection & Quick Settings Constraints:**
+   - Android 14+ requires `startForeground(..., FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)` **before** calling `MediaProjectionManager.getMediaProjection()`.
+   - Android 14+ requires `TileService.startActivityAndCollapse(PendingIntent)` when launching consent from a Quick Settings tile.
+   - Host Bridge mode needs **zero runtime permissions** and works from the lock screen or any foreground app with zero consent dialogs because capture happens over USB or Wireless ADB on the desktop host.

@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="beam_bg">#12151C</color>
+    <color name="beam_surface">#181B23</color>
+    <color name="beam_card">#222734</color>
+    <color name="beam_pill">#2B3140</color>
+    <color name="beam_border">#2EFFFFFF</color>
+
+    <color name="beam_accent">#0078D4</color>
+    <color name="beam_accent_light">#60CDFF</color>
+    <color name="beam_accent_soft">#3060CDFF</color>
+
+    <color name="beam_text_primary">#F5F7FA</color>
+    <color name="beam_text_secondary">#A6B0BE</color>
+
+    <color name="beam_green">#4CDF7A</color>
+    <color name="beam_green_soft">#334CDF7A</color>
+    <color name="beam_cyan">#38D9F5</color>
+    <color name="beam_cyan_soft">#3338D9F5</color>
+    <color name="beam_danger">#FF6B6B</color>
+    <color name="beam_danger_soft">#33FF6B6B</color>
+    <color name="beam_orange">#FFB347</color>
+</resources>

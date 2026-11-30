@@ -1,0 +1,132 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:padding="18dp">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="Sonos Beam LAN IP"
+            android:textColor="@color/beam_text_secondary"
+            android:textSize="12sp" />
+
+        <EditText
+            android:id="@+id/edit_sonos_ip"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:fontFamily="monospace"
+            android:hint="192.168.1.50"
+            android:inputType="textNoSuggestions"
+            android:textColor="@color/beam_text_primary" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="Preferred Desktop Host (auto | mac | windows | hostname)"
+            android:textColor="@color/beam_text_secondary"
+            android:textSize="12sp" />
+
+        <EditText
+            android:id="@+id/edit_preferred_host"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:fontFamily="monospace"
+            android:hint="auto"
+            android:inputType="textNoSuggestions"
+            android:textColor="@color/beam_text_primary" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="Mac LAN IP / Tailscale IP"
+            android:textColor="@color/beam_text_secondary"
+            android:textSize="12sp" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal">
+
+            <EditText
+                android:id="@+id/edit_mac_lan"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:fontFamily="monospace"
+                android:hint="192.168.1.10"
+                android:inputType="textNoSuggestions"
+                android:textColor="@color/beam_text_primary" />
+
+            <EditText
+                android:id="@+id/edit_mac_ts"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
+                android:layout_weight="1"
+                android:fontFamily="monospace"
+                android:hint="100.64.0.10"
+                android:inputType="textNoSuggestions"
+                android:textColor="@color/beam_text_primary" />
+        </LinearLayout>
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="Windows PC LAN IP / Tailscale IP"
+            android:textColor="@color/beam_text_secondary"
+            android:textSize="12sp" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal">
+
+            <EditText
+                android:id="@+id/edit_win_lan"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:fontFamily="monospace"
+                android:hint="192.168.1.20"
+                android:inputType="textNoSuggestions"
+                android:textColor="@color/beam_text_primary" />
+
+            <EditText
+                android:id="@+id/edit_win_ts"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
+                android:layout_weight="1"
+                android:fontFamily="monospace"
+                android:hint="100.64.0.20"
+                android:inputType="textNoSuggestions"
+                android:textColor="@color/beam_text_primary" />
+        </LinearLayout>
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="Optional Control Token (X-Beam-Token)"
+            android:textColor="@color/beam_text_secondary"
+            android:textSize="12sp" />
+
+        <EditText
+            android:id="@+id/edit_token"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:fontFamily="monospace"
+            android:hint="Leave blank to use Pixel IP allowlist"
+            android:inputType="textNoSuggestions"
+            android:textColor="@color/beam_text_primary" />
+    </LinearLayout>
+</ScrollView>

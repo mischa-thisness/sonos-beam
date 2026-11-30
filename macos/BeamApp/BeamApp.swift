@@ -1,0 +1,3693 @@
+import AppKit
+import SwiftUI
+import CoreAudio
+import Darwin
+import Foundation
+import UniformTypeIdentifiers
+
+// MARK: - Low-Latency Direct-Ethernet UPnP Client (IP_BOUND_IF -> en8)
+
+final class SonosUPnPClient: @unchecked Sendable {
+    var ip: String
+    var iface: String
+    var rincon: String
+
+    init(ip: String = "", iface: String = "en8", rincon: String = "") {
+        self.ip = ip
+        self.iface = iface
+        self.rincon = rincon
+    }
+
+    private func sendHTTP(method: String, path: String, headers: [(String, String)], body: Data?, timeoutSec: Int = 2) throws -> String {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw NSError(domain: "SonosSocket", code: Int(errno)) }
+        defer { Darwin.close(fd) }
+
+        var tv = timeval(tv_sec: timeoutSec, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        var noSigPipe: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
+        if ip.hasPrefix("10.99.") {
+            var ifidx = UInt32(if_nametoindex(iface))
+            if ifidx != 0 {
+                setsockopt(fd, IPPROTO_IP, 25 /* IP_BOUND_IF */, &ifidx, socklen_t(MemoryLayout<UInt32>.size))
+            }
+        }
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = UInt16(1400).bigEndian
+        guard inet_pton(AF_INET, ip, &addr.sin_addr) == 1 else {
+            throw NSError(domain: "SonosSocket", code: -1)
+        }
+
+        let cres = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard cres == 0 else {
+            throw NSError(domain: "SonosSocket", code: Int(errno))
+        }
+
+        var req = "\(method) \(path) HTTP/1.1\r\nHost: \(ip):1400\r\nConnection: close\r\n"
+        for (k, v) in headers {
+            req += "\(k): \(v)\r\n"
+        }
+        if let body = body {
+            req += "Content-Length: \(body.count)\r\n"
+        }
+        req += "\r\n"
+
+        var wire = Data(req.utf8)
+        if let body = body { wire.append(body) }
+
+        try wire.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var sent = 0
+            while sent < wire.count {
+                let n = Darwin.send(fd, base.advanced(by: sent), wire.count - sent, 0)
+                if n <= 0 { throw NSError(domain: "SonosSocket", code: Int(errno)) }
+                sent += n
+            }
+        }
+
+        var resp = Data()
+        var buf = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let n = Darwin.recv(fd, &buf, buf.count, 0)
+            if n > 0 {
+                resp.append(contentsOf: buf[0..<n])
+            } else {
+                break
+            }
+        }
+
+        let sep = Data([0x0D, 0x0A, 0x0D, 0x0A])
+        guard let sepRange = resp.range(of: sep) else {
+            return String(data: resp, encoding: .utf8) ?? String(data: resp, encoding: .isoLatin1) ?? ""
+        }
+        let headerText = String(data: resp[..<sepRange.lowerBound], encoding: .ascii) ?? ""
+        var bodyData = Data(resp[sepRange.upperBound...])
+        if headerText.lowercased().contains("transfer-encoding:") && headerText.lowercased().contains("chunked") {
+            bodyData = Self.decodeChunkedBytes(bodyData)
+        }
+        return String(data: bodyData, encoding: .utf8) ?? String(data: bodyData, encoding: .isoLatin1) ?? ""
+    }
+
+    private static func decodeChunkedBytes(_ data: Data) -> Data {
+        let crlf = Data([0x0D, 0x0A])
+        var out = Data(capacity: data.count)
+        var pos = data.startIndex
+        while pos < data.endIndex {
+            guard let lineRange = data.range(of: crlf, options: [], in: pos..<data.endIndex) else { break }
+            var sizeStr = (String(data: data[pos..<lineRange.lowerBound], encoding: .ascii) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if let semi = sizeStr.firstIndex(of: ";") {
+                sizeStr = String(sizeStr[..<semi]).trimmingCharacters(in: .whitespaces)
+            }
+            guard let chunkLen = Int(sizeStr, radix: 16) else { return data }
+            if chunkLen == 0 { break }
+            let chunkStart = lineRange.upperBound
+            let avail = min(chunkLen, max(0, data.endIndex - chunkStart))
+            if avail > 0 {
+                out.append(data[chunkStart..<(chunkStart + avail)])
+            }
+            pos = chunkStart + avail
+            if pos + 2 <= data.endIndex && data[pos] == 0x0D && data[pos + 1] == 0x0A {
+                pos += 2
+            }
+        }
+        return out.isEmpty ? data : out
+    }
+
+    @discardableResult
+    func soap(path: String, service: String, action: String, body: String = "") throws -> String {
+        let xml = """
+        <?xml version="1.0" encoding="utf-8"?>
+        <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
+          <s:Body>
+            <u:\(action) xmlns:u="urn:schemas-upnp-org:service:\(service):1">\(body)</u:\(action)>
+          </s:Body>
+        </s:Envelope>
+        """
+        return try sendHTTP(
+            method: "POST",
+            path: path,
+            headers: [
+                ("Content-Type", "text/xml; charset=\"utf-8\""),
+                ("SOAPACTION", "\"urn:schemas-upnp-org:service:\(service):1#\(action)\""),
+            ],
+            body: Data(xml.utf8)
+        )
+    }
+
+    func get(path: String) throws -> String {
+        try sendHTTP(method: "GET", path: path, headers: [], body: nil)
+    }
+
+    static func xmlEscape(_ s: String) -> String {
+        s.replacingOccurrences(of: "&", with: "&amp;")
+         .replacingOccurrences(of: "<", with: "&lt;")
+         .replacingOccurrences(of: ">", with: "&gt;")
+         .replacingOccurrences(of: "\"", with: "&quot;")
+    }
+
+    static func xmlTag(_ tag: String, in xml: String) -> String? {
+        guard let s = xml.range(of: "<\(tag)>"),
+              let e = xml.range(of: "</\(tag)>", range: s.upperBound..<xml.endIndex) else {
+            return nil
+        }
+        return String(xml[s.upperBound..<e.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func decodeHTAudioIn(_ code: Int) -> String {
+        switch code {
+        case 0: return "No Signal"
+        case 2: return "Stereo PCM 2.0"
+        case 7: return "Dolby 2.0"
+        case 18: return "Dolby 5.1"
+        case 21: return "Other Source"
+        case 22: return "Silence"
+        case 33554434: return "Stereo PCM 2.0"
+        case 33554450: return "Dolby 5.1"
+        case 33554454: return "Silence"
+        case 50331650: return "LPCM 5.1"
+        case 50331654: return "LPCM 7.1"
+        case 83886098, 117440530, 150994962: return "Dolby Atmos"
+        default: return "Code \(code)"
+        }
+    }
+}
+
+// MARK: - Built-in Local Lossless HTTP Stream Server (Port 18420 — works over Ethernet & Wi-Fi)
+
+final class LocalLosslessStreamServer: @unchecked Sendable {
+    let port: UInt16
+    private var listenFD: Int32 = -1
+    private var running = false
+    private let lock = NSLock()
+    private var fileMap: [String: (url: URL, mime: String)] = [:]
+    private var dataMap: [String: (data: Data, mime: String)] = [:]
+    private var counter: Int = 0
+    var statusProvider: (() -> Data)?
+    var beamLinkHandler: ((String, String) -> (Int, Data))?
+    var pixelAudioHandler: ((String, String) -> (Int, Data))?
+    var pixelControlAuthorizer: ((String, String?) -> Bool)?
+
+    init(port: UInt16 = 18420) {
+        self.port = port
+    }
+
+    static func localIP(forPeer peerIP: String) -> String {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return "127.0.0.1" }
+        defer { freeifaddrs(ifaddr) }
+
+        var fallbackIP: String?
+        var prefix2Match: String?
+        let peerParts = peerIP.split(separator: ".")
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let cur = ptr {
+            let sa = cur.pointee.ifa_addr
+            if sa != nil && sa!.pointee.sa_family == UInt8(AF_INET) {
+                let name = String(cString: cur.pointee.ifa_name)
+                if name.hasPrefix("en") {
+                    var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    if getnameinfo(sa, socklen_t(sa!.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
+                        let ip = String(cString: host)
+                        if !ip.hasPrefix("169.254.") {
+                            let ipParts = ip.split(separator: ".")
+                            if peerParts.count == 4 && ipParts.prefix(3) == peerParts.prefix(3) {
+                                return ip
+                            }
+                            if peerParts.count >= 2 && ipParts.prefix(2) == peerParts.prefix(2) {
+                                prefix2Match = ip
+                            }
+                            if name == "en0" { fallbackIP = ip }
+                            else if fallbackIP == nil { fallbackIP = ip }
+                        }
+                    }
+                }
+            }
+            ptr = cur.pointee.ifa_next
+        }
+        return prefix2Match ?? fallbackIP ?? "127.0.0.1"
+    }
+
+    func start() {
+        lock.lock()
+        if running { lock.unlock(); return }
+        running = true
+        lock.unlock()
+
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            self?.serveLoop()
+        }
+    }
+
+    func registerFile(url: URL, peerIP: String) -> String {
+        let hostIP = Self.localIP(forPeer: peerIP)
+        let ext = url.pathExtension.lowercased()
+        let mime: String
+        switch ext {
+        case "flac": mime = "audio/flac"
+        case "wav": mime = "audio/wav"
+        case "aif", "aiff": mime = "audio/aiff"
+        case "m4a", "alac", "aac": mime = "audio/mp4"
+        case "mp3": mime = "audio/mpeg"
+        case "ogg": mime = "audio/ogg"
+        default: mime = "application/octet-stream"
+        }
+        lock.lock()
+        counter += 1
+        let key = "track_\(counter).\(ext.isEmpty ? "wav" : ext)"
+        fileMap[key] = (url, mime)
+        if fileMap.count > 12 {
+            let sorted = fileMap.keys.sorted { a, b in
+                let na = Int(a.split(separator: "_").last?.split(separator: ".").first ?? "0") ?? 0
+                let nb = Int(b.split(separator: "_").last?.split(separator: ".").first ?? "0") ?? 0
+                return na < nb
+            }
+            for old in sorted.prefix(fileMap.count - 12) { fileMap.removeValue(forKey: old) }
+        }
+        lock.unlock()
+        return "http://\(hostIP):\(port)/\(key)"
+    }
+
+    func registerData(_ data: Data, peerIP: String, ext: String = "wav", mime: String = "audio/wav") -> String {
+        let hostIP = Self.localIP(forPeer: peerIP)
+        lock.lock()
+        counter += 1
+        let key = "mem_\(counter).\(ext)"
+        dataMap[key] = (data, mime)
+        if dataMap.count > 8 {
+            let sorted = dataMap.keys.sorted { a, b in
+                let na = Int(a.split(separator: "_").last?.split(separator: ".").first ?? "0") ?? 0
+                let nb = Int(b.split(separator: "_").last?.split(separator: ".").first ?? "0") ?? 0
+                return na < nb
+            }
+            for old in sorted.prefix(dataMap.count - 8) { dataMap.removeValue(forKey: old) }
+        }
+        lock.unlock()
+        return "http://\(hostIP):\(port)/\(key)"
+    }
+
+    private func serveLoop() {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return }
+        listenFD = fd
+
+        var yes: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr.s_addr = INADDR_ANY
+
+        let bres = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bres == 0, Darwin.listen(fd, 16) == 0 else {
+            Darwin.close(fd)
+            return
+        }
+
+        while running {
+            var cli = sockaddr_in()
+            var cliLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let cfd = withUnsafeMutablePointer(to: &cli) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.accept(fd, $0, &cliLen)
+                }
+            }
+            if cfd < 0 { continue }
+            var addrCopy = cli.sin_addr
+            var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            let remoteIP = inet_ntop(AF_INET, &addrCopy, &ipBuf, socklen_t(INET_ADDRSTRLEN)).map { String(cString: $0) } ?? ""
+            let isLoopback = (remoteIP == "127.0.0.1")
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                self?.handleClient(cfd, remoteIP: remoteIP, isLoopback: isLoopback)
+            }
+        }
+    }
+
+    private func sendAll(_ fd: Int32, _ data: Data) -> Bool {
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return false }
+            var sent = 0
+            while sent < data.count {
+                let n = Darwin.send(fd, base.advanced(by: sent), data.count - sent, 0)
+                if n <= 0 { return false }
+                sent += n
+            }
+            return true
+        }
+    }
+
+    private func sendJSON(_ fd: Int32, status: String, body: Data, method: String) {
+        let hdr = "HTTP/1.1 \(status)\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+        _ = sendAll(fd, Data(hdr.utf8))
+        if method != "HEAD" { _ = sendAll(fd, body) }
+    }
+
+    private static func extractQueryToken(from rawPath: String) -> String? {
+        guard let qIdx = rawPath.firstIndex(of: "?") else { return nil }
+        let query = rawPath[rawPath.index(after: qIdx)...]
+        for pair in query.split(separator: "&") {
+            let kv = pair.split(separator: "=", maxSplits: 1)
+            if kv.count == 2 && kv[0].lowercased() == "token" {
+                return String(kv[1]).removingPercentEncoding ?? String(kv[1])
+            }
+        }
+        return nil
+    }
+
+    private func handleClient(_ fd: Int32, remoteIP: String, isLoopback: Bool) {
+        defer { Darwin.close(fd) }
+        var noSigPipe: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        var tv = timeval(tv_sec: 10, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        var reqBuf = [UInt8](repeating: 0, count: 8192)
+        let n = Darwin.recv(fd, &reqBuf, reqBuf.count, 0)
+        guard n > 0, let reqStr = String(bytes: reqBuf[0..<n], encoding: .utf8) else { return }
+
+        let lines = reqStr.components(separatedBy: "\r\n")
+        guard let first = lines.first else { return }
+        let parts = first.split(separator: " ")
+        guard parts.count >= 2 else { return }
+        let method = String(parts[0]).uppercased()
+        let rawPath = String(parts[1])
+        let key = rawPath.trimmingCharacters(in: CharacterSet(charactersIn: "/")).components(separatedBy: "?").first ?? ""
+        let routeKey = key.lowercased()
+
+        // Parse security headers (CSRF Origin check + optional X-Beam-Token)
+        var hasOrigin = false
+        var authToken: String? = Self.extractQueryToken(from: rawPath)
+        for line in lines.dropFirst() {
+            if line.isEmpty { break }
+            let low = line.lowercased()
+            if low.hasPrefix("origin:") {
+                hasOrigin = true
+            } else if low.hasPrefix("x-beam-token:") {
+                let val = line.dropFirst("x-beam-token:".count).trimmingCharacters(in: .whitespaces)
+                if !val.isEmpty { authToken = val }
+            }
+        }
+
+        if routeKey == "beamlink", let provider = statusProvider {
+            let body = provider()
+            sendJSON(fd, status: "200 OK", body: body, method: method)
+            return
+        }
+
+        if routeKey.hasPrefix("beamlink/") {
+            if hasOrigin {
+                sendJSON(fd, status: "403 Forbidden", body: Data("{\"ok\":false,\"error\":\"browser_origin_forbidden\"}".utf8), method: method)
+                return
+            }
+            guard isLoopback else {
+                sendJSON(fd, status: "403 Forbidden", body: Data("{\"ok\":false,\"error\":\"loopback_only\"}".utf8), method: method)
+                return
+            }
+            if let handler = beamLinkHandler {
+                let (code, body) = handler(method, routeKey)
+                let statusText = (code == 200) ? "200 OK" : (code == 405 ? "405 Method Not Allowed" : "400 Bad Request")
+                sendJSON(fd, status: statusText, body: body, method: method)
+                return
+            }
+        }
+
+        if routeKey == "pixel-audio" || routeKey.hasPrefix("pixel-audio/") {
+            if hasOrigin {
+                sendJSON(fd, status: "403 Forbidden", body: Data("{\"ok\":false,\"error\":\"browser_origin_forbidden\"}".utf8), method: method)
+                return
+            }
+            let authorized = isLoopback || (pixelControlAuthorizer?(remoteIP, authToken) ?? false)
+            guard authorized else {
+                sendJSON(fd, status: "403 Forbidden", body: Data("{\"ok\":false,\"error\":\"unauthorized\"}".utf8), method: method)
+                return
+            }
+            if let handler = pixelAudioHandler {
+                let (code, body) = handler(method, routeKey)
+                let statusText = (code == 200) ? "200 OK" : (code == 405 ? "405 Method Not Allowed" : "400 Bad Request")
+                sendJSON(fd, status: statusText, body: body, method: method)
+                return
+            }
+        }
+
+        // Parse optional Range header (Sonos uses Range requests for FLAC/WAV/M4A seeking)
+        var rangeStart: Int = 0
+        var rangeEnd: Int? = nil
+        var isRange = false
+        for line in lines.dropFirst() {
+            if line.lowercased().hasPrefix("range:") {
+                let val = line.dropFirst(6).trimmingCharacters(in: .whitespaces)
+                if val.hasPrefix("bytes=") {
+                    let spec = val.dropFirst(6).components(separatedBy: "-")
+                    if spec.count == 2 {
+                        rangeStart = Int(spec[0]) ?? 0
+                        if !spec[1].isEmpty { rangeEnd = Int(spec[1]) }
+                        isRange = true
+                    }
+                }
+            }
+        }
+
+        lock.lock()
+        let fileEntry = fileMap[key]
+        let memEntry = dataMap[key]
+        lock.unlock()
+
+        if let mem = memEntry {
+            let total = mem.data.count
+            let start = max(0, min(rangeStart, max(0, total - 1)))
+            let end = min(rangeEnd ?? (total - 1), max(0, total - 1))
+            let len = max(0, end - start + 1)
+            let statusLine = isRange ? "HTTP/1.1 206 Partial Content" : "HTTP/1.1 200 OK"
+            var hdr = "\(statusLine)\r\nContent-Type: \(mem.mime)\r\nAccept-Ranges: bytes\r\nContent-Length: \(len)\r\n"
+            if isRange { hdr += "Content-Range: bytes \(start)-\(end)/\(total)\r\n" }
+            hdr += "Connection: close\r\n\r\n"
+            _ = sendAll(fd, Data(hdr.utf8))
+            if method != "HEAD" && len > 0 {
+                _ = sendAll(fd, mem.data.subdata(in: start..<(start + len)))
+            }
+            return
+        }
+
+        if let f = fileEntry, let fh = try? FileHandle(forReadingFrom: f.url) {
+            defer { try? fh.close() }
+            let attrs = try? FileManager.default.attributesOfItem(atPath: f.url.path)
+            let total = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+            let start = max(0, min(rangeStart, max(0, total - 1)))
+            let end = min(rangeEnd ?? (total - 1), max(0, total - 1))
+            let len = max(0, end - start + 1)
+            let statusLine = isRange ? "HTTP/1.1 206 Partial Content" : "HTTP/1.1 200 OK"
+            var hdr = "\(statusLine)\r\nContent-Type: \(f.mime)\r\nAccept-Ranges: bytes\r\nContent-Length: \(len)\r\n"
+            if isRange { hdr += "Content-Range: bytes \(start)-\(end)/\(total)\r\n" }
+            hdr += "Connection: close\r\n\r\n"
+            _ = sendAll(fd, Data(hdr.utf8))
+            if method != "HEAD" && len > 0 {
+                try? fh.seek(toOffset: UInt64(start))
+                var remaining = len
+                while remaining > 0 {
+                    let chunk = (try? fh.read(upToCount: min(65536, remaining))) ?? Data()
+                    if chunk.isEmpty { break }
+                    if !sendAll(fd, chunk) { break }
+                    remaining -= chunk.count
+                }
+            }
+            return
+        }
+
+        _ = sendAll(fd, Data("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
+    }
+
+    static func synthesizeChimeWAV() -> Data {
+        // Warm 0.75s two-tone harmonic chime (C5 523.25Hz -> G5 783.99Hz) @ 48 kHz 16-bit stereo PCM
+        let sr = 48000
+        let nSamples = Int(Double(sr) * 0.75)
+        var pcm = Data(capacity: nSamples * 4)
+        for i in 0..<nSamples {
+            let t = Double(i) / Double(sr)
+            var s = 0.0
+            if t < 0.35 {
+                let env = sin(min(1.0, t / 0.015) * .pi / 2) * exp(-t * 6.5)
+                s += 0.35 * env * (sin(2 * .pi * 523.25 * t) + 0.3 * sin(2 * .pi * 1046.5 * t))
+            }
+            if t >= 0.16 {
+                let t2 = t - 0.16
+                let env2 = sin(min(1.0, t2 / 0.015) * .pi / 2) * exp(-t2 * 5.2)
+                s += 0.38 * env2 * (sin(2 * .pi * 783.99 * t2) + 0.25 * sin(2 * .pi * 1567.98 * t2))
+            }
+            let v = Int16(max(-32767, min(32767, Int(s * 32767.0))))
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { bytes in
+                pcm.append(contentsOf: bytes)
+                pcm.append(contentsOf: bytes)
+            }
+        }
+        var wav = Data()
+        func appendU32(_ v: UInt32) { var x = v.littleEndian; withUnsafeBytes(of: &x) { wav.append(contentsOf: $0) } }
+        func appendU16(_ v: UInt16) { var x = v.littleEndian; withUnsafeBytes(of: &x) { wav.append(contentsOf: $0) } }
+        wav.append(Data("RIFF".utf8))
+        appendU32(UInt32(36 + pcm.count))
+        wav.append(Data("WAVEfmt ".utf8))
+        appendU32(16)
+        appendU16(1) // PCM
+        appendU16(2) // stereo
+        appendU32(UInt32(sr))
+        appendU32(UInt32(sr * 4))
+        appendU16(4)
+        appendU16(16)
+        wav.append(Data("data".utf8))
+        appendU32(UInt32(pcm.count))
+        wav.append(pcm)
+        return wav
+    }
+}
+
+// MARK: - Unified Cross-Platform Beam Theme Palette (1:1 Match with Windows BeamWindow.xaml)
+
+enum BeamTheme {
+    static let accent        = Color(red: 0x00 / 255.0, green: 0x78 / 255.0, blue: 0xD4 / 255.0)
+    static let accentLight   = Color(red: 0x60 / 255.0, green: 0xCD / 255.0, blue: 0xFF / 255.0)
+    static let accentSoft    = Color(red: 0x60 / 255.0, green: 0xCD / 255.0, blue: 0xFF / 255.0, opacity: 0.19)
+    static let cardBg        = Color.white.opacity(0.085)
+    static let pillBg        = Color.white.opacity(0.105)
+    static let activeTabBg   = Color.white.opacity(0.16)
+    static let textPrimary   = Color(red: 0xF5 / 255.0, green: 0xF7 / 255.0, blue: 0xFA / 255.0)
+    static let textSecondary = Color(red: 0xA6 / 255.0, green: 0xB0 / 255.0, blue: 0xBE / 255.0)
+    static let danger        = Color(red: 0xFF / 255.0, green: 0x6B / 255.0, blue: 0x6B / 255.0)
+    static let dangerSoft    = Color(red: 0xFF / 255.0, green: 0x6B / 255.0, blue: 0x6B / 255.0, opacity: 0.20)
+    static let green         = Color(red: 0x4C / 255.0, green: 0xDF / 255.0, blue: 0x7A / 255.0)
+    static let greenSoft     = Color(red: 0x4C / 255.0, green: 0xDF / 255.0, blue: 0x7A / 255.0, opacity: 0.20)
+    static let cyan          = Color(red: 0x38 / 255.0, green: 0xD9 / 255.0, blue: 0xF5 / 255.0)
+    static let cyanSoft      = Color(red: 0x38 / 255.0, green: 0xD9 / 255.0, blue: 0xF5 / 255.0, opacity: 0.20)
+    static let orange        = Color(red: 0xFF / 255.0, green: 0xB3 / 255.0, blue: 0x47 / 255.0)
+    static let panelSurface  = Color(red: 0x18 / 255.0, green: 0x1B / 255.0, blue: 0x23 / 255.0, opacity: 0.95)
+    static let panelBorder   = Color.white.opacity(0.18)
+}
+
+// MARK: - CoreAudio macOS Output Inspection & Volume Control
+
+struct MacAudioDeviceInfo: Equatable, Identifiable {
+    let id: AudioDeviceID
+    let name: String
+    let shortName: String
+    let isDefault: Bool
+    let isSpdif: Bool
+    let isHeadphones: Bool
+    let isSpeakers: Bool
+    let isVirtual: Bool
+}
+
+struct MacAudioState: Equatable {
+    var defaultOutputId: AudioDeviceID = 0
+    var defaultOutputName: String = "Unknown"
+    var defaultVolumePercent: Int = 50
+    var defaultMuted: Bool = false
+    var spdifConnected: Bool = false
+    var spdifDeviceName: String = ""
+    var spdifSampleRate: Int = 48000
+    var spdifBits: Int = 24
+    var spdifHwLatencyMs: Double = 2.08
+    var speakersDeviceName: String = "MacBook Pro Speakers"
+    var hasHeadphones: Bool = false
+    var headphonesDeviceName: String = ""
+    var keepAliveRunning: Bool = false
+    var outputDevices: [MacAudioDeviceInfo] = []
+
+    static func isVirtualName(_ name: String) -> Bool {
+        let low = name.lowercased()
+        return low.contains("blackhole") || low.contains("virtual") || low.contains("steam") || low.contains("soundflower") || low.contains("loopback")
+    }
+
+    static func isHeadphoneName(_ name: String) -> Bool {
+        let low = name.lowercased()
+        if low.contains("hands-free") || isVirtualName(name) || BeamLinkEngine.isSpdifName(name) { return false }
+        return low.contains("headphone") || low.contains("wh-1000") || low.contains("wf-1000") ||
+               low.contains("airpods") || low.contains("headset") || low.contains("earbud") ||
+               low.contains("buds") || low.contains("bose") || low.contains("beats") ||
+               low.contains("sennheiser") || low.contains("jabra") || low.contains("shokz") ||
+               low.contains("fiio") || low.contains("qudelix") || low.contains("schiit")
+    }
+
+    static func isSpeakerName(_ name: String) -> Bool {
+        let low = name.lowercased()
+        if isVirtualName(name) || isHeadphoneName(name) || BeamLinkEngine.isSpdifName(name) { return false }
+        return low.contains("speaker") || low.contains("macbook")
+    }
+
+    var isBeamSelected: Bool { BeamLinkEngine.isSpdifName(defaultOutputName) }
+    var isBlackHoleSelected: Bool { defaultOutputName.lowercased().contains("blackhole") }
+    var isSpeakersSelected: Bool { !isBeamSelected && !isHeadphonesSelected && !isBlackHoleSelected && Self.isSpeakerName(defaultOutputName) }
+    var isHeadphonesSelected: Bool {
+        (!headphonesDeviceName.isEmpty && defaultOutputName == headphonesDeviceName) ||
+        Self.isHeadphoneName(defaultOutputName)
+    }
+    var defaultShortName: String { BeamLinkEngine.shortenDeviceName(defaultOutputName) }
+}
+
+enum MacAudioHelper {
+    static let cliBin = NSString(string: "~/.local/bin/sonos-beam").expandingTildeInPath
+    static let keepAlivePidPath = NSString(string: "~/.config/sonos-beam/keepalive.pid").expandingTildeInPath
+    static let configPath = NSString(string: "~/.config/sonos-beam/config.json").expandingTildeInPath
+    static let launchAgentPath = NSString(string: "~/Library/LaunchAgents/us.thisness.beam.plist").expandingTildeInPath
+
+    private static func getStringProp(_ obj: AudioObjectID, _ sel: AudioObjectPropertySelector, _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> String? {
+        var addr = AudioObjectPropertyAddress(mSelector: sel, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+        var cfStr: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        let status = AudioObjectGetPropertyData(obj, &addr, 0, nil, &size, &cfStr)
+        guard status == noErr, let s = cfStr?.takeRetainedValue() else { return nil }
+        return s as String
+    }
+
+    private static func getUInt32Prop(_ obj: AudioObjectID, _ sel: AudioObjectPropertySelector, _ scope: AudioObjectPropertyScope, _ elem: AudioObjectPropertyElement = kAudioObjectPropertyElementMain) -> UInt32? {
+        var addr = AudioObjectPropertyAddress(mSelector: sel, mScope: scope, mElement: elem)
+        var val: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(obj, &addr, 0, nil, &size, &val) == noErr else { return nil }
+        return val
+    }
+
+    private static func getFloatProp(_ obj: AudioObjectID, _ sel: AudioObjectPropertySelector, _ scope: AudioObjectPropertyScope, _ elem: AudioObjectPropertyElement = kAudioObjectPropertyElementMain) -> Float32? {
+        var addr = AudioObjectPropertyAddress(mSelector: sel, mScope: scope, mElement: elem)
+        var val: Float32 = 0
+        var size = UInt32(MemoryLayout<Float32>.size)
+        guard AudioObjectGetPropertyData(obj, &addr, 0, nil, &size, &val) == noErr else { return nil }
+        return val
+    }
+
+    private static func getDoubleProp(_ obj: AudioObjectID, _ sel: AudioObjectPropertySelector, _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> Double? {
+        var addr = AudioObjectPropertyAddress(mSelector: sel, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+        var val: Double = 0
+        var size = UInt32(MemoryLayout<Double>.size)
+        guard AudioObjectGetPropertyData(obj, &addr, 0, nil, &size, &val) == noErr else { return nil }
+        return val
+    }
+
+    static func readDeviceVolumeAndMute(_ dev: AudioDeviceID) -> (percent: Int, muted: Bool) {
+        guard dev != 0 else { return (50, false) }
+        // Try kAudioHardwareServiceDeviceProperty_VirtualMainVolume ('vmvc') first, then scalar channel 0 / 1
+        let vmvc = AudioObjectPropertySelector(0x766D7663) // 'vmvc'
+        var scalar: Float32 = 0.5
+        if let v = getFloatProp(dev, vmvc, kAudioDevicePropertyScopeOutput, 0) {
+            scalar = v
+        } else if let v = getFloatProp(dev, kAudioDevicePropertyVolumeScalar, kAudioDevicePropertyScopeOutput, 0) {
+            scalar = v
+        } else if let v = getFloatProp(dev, kAudioDevicePropertyVolumeScalar, kAudioDevicePropertyScopeOutput, 1) {
+            scalar = v
+        }
+        let mutedU32 = getUInt32Prop(dev, kAudioDevicePropertyMute, kAudioDevicePropertyScopeOutput, 0)
+            ?? getUInt32Prop(dev, kAudioDevicePropertyMute, kAudioDevicePropertyScopeOutput, 1)
+            ?? 0
+        let pct = max(0, min(100, Int((scalar * 100.0).rounded())))
+        return (pct, mutedU32 != 0)
+    }
+
+    static func setDefaultOutputVolume(_ percent: Int) {
+        let defID = getUInt32Prop(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal) ?? 0
+        guard defID != 0 else { return }
+        var scalar = Float32(max(0, min(100, percent))) / 100.0
+        let vmvc = AudioObjectPropertySelector(0x766D7663) // 'vmvc'
+        var addr = AudioObjectPropertyAddress(mSelector: vmvc, mScope: kAudioDevicePropertyScopeOutput, mElement: 0)
+        if AudioObjectHasProperty(defID, &addr) && AudioObjectSetPropertyData(defID, &addr, 0, nil, 4, &scalar) == noErr {
+            return
+        }
+        for elem: UInt32 in [0, 1, 2] {
+            var va = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyVolumeScalar, mScope: kAudioDevicePropertyScopeOutput, mElement: elem)
+            if AudioObjectHasProperty(defID, &va) {
+                _ = AudioObjectSetPropertyData(defID, &va, 0, nil, 4, &scalar)
+            }
+        }
+    }
+
+    static func setDefaultOutputMute(_ muted: Bool) {
+        let defID = getUInt32Prop(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal) ?? 0
+        guard defID != 0 else { return }
+        var val: UInt32 = muted ? 1 : 0
+        for elem: UInt32 in [0, 1, 2] {
+            var ma = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyMute, mScope: kAudioDevicePropertyScopeOutput, mElement: elem)
+            if AudioObjectHasProperty(defID, &ma) {
+                _ = AudioObjectSetPropertyData(defID, &ma, 0, nil, 4, &val)
+            }
+        }
+    }
+
+    static func switchMacOutput(_ name: String, unmuteIfSafe: Bool = false) {
+        BeamLinkEngine.switchMacOutput(name)
+        if unmuteIfSafe {
+            let defID = getUInt32Prop(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal) ?? 0
+            if defID != 0 {
+                let (pct, isMuted) = readDeviceVolumeAndMute(defID)
+                if isMuted && pct <= 75 {
+                    setDefaultOutputMute(false)
+                }
+            }
+        }
+    }
+
+    static func getLaunchAtLogin() -> Bool {
+        FileManager.default.fileExists(atPath: launchAgentPath)
+    }
+
+    static func setLaunchAtLogin(_ enabled: Bool) {
+        let disabledPath = launchAgentPath + ".disabled"
+        let fm = FileManager.default
+        if enabled {
+            if !fm.fileExists(atPath: launchAgentPath) && fm.fileExists(atPath: disabledPath) {
+                try? fm.moveItem(atPath: disabledPath, toPath: launchAgentPath)
+            }
+        } else {
+            if fm.fileExists(atPath: launchAgentPath) {
+                try? fm.moveItem(atPath: launchAgentPath, toPath: disabledPath)
+            }
+        }
+    }
+
+    static func inspect() -> MacAudioState {
+        var st = MacAudioState()
+        let defID = getUInt32Prop(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal) ?? 0
+        st.defaultOutputId = defID
+        let (volPct, isMuted) = readDeviceVolumeAndMute(defID)
+        st.defaultVolumePercent = volPct
+        st.defaultMuted = isMuted
+
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var dataSize: UInt32 = 0
+        var devList: [MacAudioDeviceInfo] = []
+        if AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &dataSize) == noErr {
+            let count = Int(dataSize) / MemoryLayout<AudioObjectID>.size
+            var devices = [AudioObjectID](repeating: 0, count: count)
+            if AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &dataSize, &devices) == noErr {
+                for d in devices {
+                    var outAddr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams, mScope: kAudioDevicePropertyScopeOutput, mElement: kAudioObjectPropertyElementMain)
+                    var outSz: UInt32 = 0
+                    let hasOutput = AudioObjectGetPropertyDataSize(d, &outAddr, 0, nil, &outSz) == noErr && outSz > 0
+                    let name = getStringProp(d, kAudioObjectPropertyName) ?? ""
+                    if d == defID { st.defaultOutputName = name }
+                    guard hasOutput && !name.isEmpty else { continue }
+
+                    let isSpdif = BeamLinkEngine.isSpdifName(name)
+                    let isVirt = MacAudioState.isVirtualName(name)
+                    let isHp = MacAudioState.isHeadphoneName(name)
+                    let isSpk = MacAudioState.isSpeakerName(name)
+                    devList.append(MacAudioDeviceInfo(
+                        id: d,
+                        name: name,
+                        shortName: BeamLinkEngine.shortenDeviceName(name),
+                        isDefault: d == defID,
+                        isSpdif: isSpdif,
+                        isHeadphones: isHp,
+                        isSpeakers: isSpk,
+                        isVirtual: isVirt
+                    ))
+
+                    if isHp {
+                        st.hasHeadphones = true
+                        if st.headphonesDeviceName.isEmpty || d == defID {
+                            st.headphonesDeviceName = name
+                        }
+                    }
+                    if isSpk && st.speakersDeviceName == "MacBook Pro Speakers" {
+                        st.speakersDeviceName = name
+                    }
+                    if isSpdif {
+                        st.spdifConnected = true
+                        st.spdifDeviceName = name
+                        let sr = getDoubleProp(d, kAudioDevicePropertyNominalSampleRate) ?? 48000.0
+                        st.spdifSampleRate = Int(sr)
+                        let dLat = getUInt32Prop(d, kAudioDevicePropertyLatency, kAudioDevicePropertyScopeOutput) ?? 0
+                        let sOff = getUInt32Prop(d, kAudioDevicePropertySafetyOffset, kAudioDevicePropertyScopeOutput) ?? 0
+                        st.spdifHwLatencyMs = (Double(dLat + sOff) / sr * 1000.0 * 100).rounded() / 100.0
+                        if outSz >= 4 {
+                            var stms = [AudioStreamID](repeating: 0, count: Int(outSz) / 4)
+                            if AudioObjectGetPropertyData(d, &outAddr, 0, nil, &outSz, &stms) == noErr {
+                                var pfmt = AudioStreamBasicDescription()
+                                var psz = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+                                var paddr = AudioObjectPropertyAddress(mSelector: kAudioStreamPropertyPhysicalFormat, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+                                if AudioObjectGetPropertyData(stms[0], &paddr, 0, nil, &psz, &pfmt) == noErr {
+                                    st.spdifBits = Int(pfmt.mBitsPerChannel)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        st.outputDevices = devList.sorted { a, b in
+            let ra = a.isSpdif ? 0 : (a.isHeadphones ? 1 : (a.isSpeakers ? 2 : (a.isVirtual ? 4 : 3)))
+            let rb = b.isSpdif ? 0 : (b.isHeadphones ? 1 : (b.isSpeakers ? 2 : (b.isVirtual ? 4 : 3)))
+            if ra != rb { return ra < rb }
+            return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+        }
+
+        if let pidStr = try? String(contentsOfFile: keepAlivePidPath, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+           let pid = Int32(pidStr), pid > 0, Darwin.kill(pid, 0) == 0 {
+            st.keepAliveRunning = true
+        }
+        return st
+    }
+
+    static func runCLI(_ args: [String], completion: (() -> Void)? = nil) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: cliBin)
+            p.arguments = args
+            p.standardOutput = Pipe()
+            p.standardError = Pipe()
+            try? p.run()
+            p.waitUntilExit()
+            if let completion = completion {
+                DispatchQueue.main.async { completion() }
+            }
+        }
+    }
+
+    static func loadConfig() -> [String: Any] {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: configPath)),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return [:]
+        }
+        return obj
+    }
+
+    static func updateConfig(_ mutate: (inout [String: Any]) -> Void) {
+        var cfg = loadConfig()
+        mutate(&cfg)
+        let dir = (configPath as NSString).deletingLastPathComponent
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        if let data = try? JSONSerialization.data(withJSONObject: cfg, options: [.prettyPrinted, .sortedKeys]) {
+            try? data.write(to: URL(fileURLWithPath: configPath))
+        }
+    }
+}
+
+// MARK: - ViewModel
+
+enum BeamTab: String, CaseIterable {
+    case dsp = "DSP & EQ"
+    case link = "Link"
+    case push = "Push"
+    case hardware = "Hardware"
+}
+
+struct EQPreset: Identifiable {
+    let id: String
+    let name: String
+    let icon: String
+    let bass: Int
+    let treble: Int
+    let height: Int
+    let loudness: Bool
+    let night: Bool
+    let speech: Bool
+}
+
+private final class SonosPollBox: @unchecked Sendable {
+    private let lock = NSLock()
+    var isOnline = false
+    var room = "beam"
+    var fw = "98.0-82170"
+    var dsp = "0.25.3"
+    var tState = "STOPPED"
+    var htLabel = "Offline"
+    var isTV = false
+    var uri = ""
+    var vol = 0
+    var isMuted = false
+    var bass = 0
+    var treble = 0
+    var height = 0
+    var dialogSync = 0
+    var loudness = false
+    var night = false
+    var speech = false
+    var led = false
+    var btnLock = false
+    var irRep = false
+    var irLed = false
+    var autoplay = false
+    var sleepRem = ""
+
+    func update(_ body: (SonosPollBox) -> Void) {
+        lock.lock()
+        body(self)
+        lock.unlock()
+    }
+}
+
+@MainActor
+final class BeamViewModel: ObservableObject {
+    @Published var selectedTab: BeamTab = .dsp
+    @Published var online: Bool = false
+    @Published var roomName: String = "Beam"
+    @Published var ip: String = ""
+    @Published var firmware: String = ""
+    @Published var dspVersion: String = ""
+    @Published var transportState: String = "PLAYING"
+    @Published var audioInLabel: String = "Stereo PCM 2.0"
+    @Published var isTVSource: Bool = true
+    @Published var currentURI: String = ""
+
+    @Published var volume: Double = 2
+    @Published var muted: Bool = false
+    @Published var localVolume: Double = 50
+    @Published var localMuted: Bool = false
+    @Published var bass: Double = 0
+    @Published var treble: Double = 5
+    @Published var heightLevel: Double = 10
+    @Published var dialogSync: Int = 0
+    @Published var loudness: Bool = false
+    @Published var nightMode: Bool = false
+    @Published var speechEnhancement: Bool = true
+
+    @Published var ledOn: Bool = false
+    @Published var buttonsLocked: Bool = true
+    @Published var irRepeaterOn: Bool = false
+    @Published var irLedFeedbackOn: Bool = false
+    @Published var tvAutoplay: Bool = true
+    @Published var sleepTimer: String = ""
+    @Published var autoMuteOnSleep: Bool = false
+    @Published var captureVolumeKeys: Bool = true
+    @Published var launchAtLogin: Bool = false
+
+    // Local Lossless Ethernet Stream Push (AVTransport)
+    @Published var pushedTitle: String = ""
+    @Published var pushedFormat: String = ""
+    @Published var isPushActive: Bool = false
+    @Published var autoReturnToOptical: Bool = true
+    @Published var ttsText: String = ""
+    @Published var isDropTargeted: Bool = false
+    @Published var pushStatusNote: String = ""
+
+    @Published var macAudio = MacAudioState()
+    @Published var link = BeamLinkSnapshot()
+    @Published var pixelAudio = PixelAudioSnapshot()
+    @Published var statusNote: String = ""
+    @Published var isRenaming: Bool = false
+    @Published var renameDraft: String = ""
+    @Published var isEditingIp: Bool = false
+    @Published var ipDraft: String = ""
+
+    let client = SonosUPnPClient()
+    let streamServer = LocalLosslessStreamServer()
+    let linkEngine = BeamLinkEngine()
+    let pixelAudioBridge: BeamPixelAudioBridge
+    var isPanelOpen: Bool = false
+
+    private var pollTimer: Timer?
+    private var meterTimer: Timer?
+    private var pushReturnWatcher: Timer?
+    private var idlePollTick: Int = 0
+    private var lastAutoDiscover: Date = .distantPast
+    private var lastUserAdjust: Date = .distantPast
+    private var isDiscovering: Bool = false
+    private var volumeDebounce: DispatchWorkItem?
+    private var localVolumeDebounce: DispatchWorkItem?
+    private var bassDebounce: DispatchWorkItem?
+    private var trebleDebounce: DispatchWorkItem?
+    private var heightDebounce: DispatchWorkItem?
+
+    var onStatusBarNeedsUpdate: (() -> Void)?
+    var onLayoutSizeChanged: (() -> Void)?
+    var onBeginFileDialog: (() -> Void)?
+    var onEndFileDialog: (() -> Void)?
+    var onOpenOutputPicker: (() -> Void)?
+
+    let presets: [EQPreset] = [
+        EQPreset(id: "flat",   name: "Flat",   icon: "slider.horizontal.3", bass: 0,  treble: 0, height: 0, loudness: false, night: false, speech: false),
+        EQPreset(id: "music",  name: "Music",  icon: "music.note",          bass: 2,  treble: 2, height: 0, loudness: true,  night: false, speech: false),
+        EQPreset(id: "cinema", name: "Cinema", icon: "film",                bass: 3,  treble: 2, height: 4, loudness: true,  night: false, speech: true),
+        EQPreset(id: "night",  name: "Night",  icon: "moon.stars.fill",     bass: -2, treble: 0, height: 0, loudness: false, night: true,  speech: true),
+        EQPreset(id: "voice",  name: "Voice",  icon: "waveform",            bass: -2, treble: 3, height: 0, loudness: false, night: false, speech: true),
+    ]
+
+    nonisolated private static func constantTimeEquals(_ a: String, _ b: String) -> Bool {
+        let ab = Array(a.utf8)
+        let bb = Array(b.utf8)
+        guard ab.count == bb.count, !ab.isEmpty else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<ab.count {
+            diff |= ab[i] ^ bb[i]
+        }
+        return diff == 0
+    }
+
+    init(startEngines: Bool = true) {
+        self.pixelAudioBridge = BeamPixelAudioBridge(linkEngine: linkEngine)
+        let cfg = MacAudioHelper.loadConfig()
+        if let bip = cfg["beam_ip"] as? String, !bip.isEmpty {
+            self.ip = bip
+            self.client.ip = bip
+        }
+        if let br = cfg["beam_rincon"] as? String, !br.isEmpty {
+            self.client.rincon = br
+        }
+        if let rn = cfg["beam_room"] as? String, !rn.isEmpty {
+            self.roomName = rn
+        }
+        self.autoMuteOnSleep = (cfg["auto_mute_on_sleep"] as? Bool) ?? false
+        self.captureVolumeKeys = (cfg["capture_volume_keys"] as? Bool) ?? true
+        self.autoReturnToOptical = (cfg["auto_return_optical"] as? Bool) ?? true
+        self.launchAtLogin = MacAudioHelper.getLaunchAtLogin()
+
+        let initialMac = MacAudioHelper.inspect()
+        self.macAudio = initialMac
+        self.localVolume = Double(initialMac.defaultVolumePercent)
+        self.localMuted = initialMac.defaultMuted
+
+        guard startEngines else {
+            self.link = linkEngine.snapshot()
+            self.pixelAudio = pixelAudioBridge.snapshot()
+            return
+        }
+
+        streamServer.statusProvider = { [weak self] in
+            self?.linkEngine.statusJSON() ?? Data("{}".utf8)
+        }
+        streamServer.pixelControlAuthorizer = { [weak self] remoteIP, token in
+            guard let self = self else { return false }
+            let cfg = MacAudioHelper.loadConfig()
+            let expectedToken = (cfg["pixel_control_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !expectedToken.isEmpty {
+                guard let provided = token, Self.constantTimeEquals(provided, expectedToken) else { return false }
+                return true
+            }
+            return self.linkEngine.isAllowedPixelIP(remoteIP)
+        }
+        streamServer.beamLinkHandler = { [weak self] method, key in
+            guard let self = self else { return (500, Data("{\"ok\":false}".utf8)) }
+            guard method == "POST" || method == "GET" else {
+                return (405, Data("{\"ok\":false,\"error\":\"method_not_allowed\"}".utf8))
+            }
+            if key == "beamlink/swap" {
+                self.linkEngine.swapRoles()
+                return (200, self.linkEngine.statusJSON())
+            }
+            if key.hasPrefix("beamlink/mode/") {
+                let raw = String(key.dropFirst("beamlink/mode/".count))
+                if let parsed = BeamLinkMode(rawValue: raw) {
+                    self.linkEngine.setMode(parsed, syncPeer: parsed != .off)
+                    return (200, self.linkEngine.statusJSON())
+                }
+                return (400, Data("{\"ok\":false,\"error\":\"invalid_mode\"}".utf8))
+            }
+            if key.hasPrefix("beamlink/output/") {
+                let raw = String(key.dropFirst("beamlink/output/".count))
+                if raw == "follow" || raw == "spdif" || raw == "beam" {
+                    self.linkEngine.setHostOutputMode(raw == "beam" ? "spdif" : raw)
+                    return (200, self.linkEngine.statusJSON())
+                }
+                return (400, Data("{\"ok\":false,\"error\":\"invalid_output_mode\"}".utf8))
+            }
+            return (400, Data("{\"ok\":false,\"error\":\"unknown_route\"}".utf8))
+        }
+        streamServer.pixelAudioHandler = { [weak self] method, key in
+            guard let self = self else { return (500, Data("{\"ok\":false}".utf8)) }
+            let bridge = self.pixelAudioBridge
+            switch key {
+            case "pixel-audio":
+                return (200, bridge.statusJSON())
+            case "pixel-audio/start":
+                if method == "POST" || method == "GET" {
+                    bridge.start()
+                    return (200, bridge.statusJSON())
+                }
+                return (405, Data("{\"ok\":false,\"error\":\"method_not_allowed\"}".utf8))
+            case "pixel-audio/beam":
+                if method == "POST" || method == "GET" {
+                    self.linkEngine.setHostOutputMode("spdif")
+                    bridge.start()
+                    Task { @MainActor [weak self] in
+                        guard let self = self else { return }
+                        if self.online && !self.isTVSource {
+                            self.returnToOpticalTV()
+                        }
+                    }
+                    return (200, bridge.statusJSON())
+                }
+                return (405, Data("{\"ok\":false,\"error\":\"method_not_allowed\"}".utf8))
+            case "pixel-audio/stop":
+                if method == "POST" || method == "GET" {
+                    bridge.stop()
+                    return (200, bridge.statusJSON())
+                }
+                return (405, Data("{\"ok\":false,\"error\":\"method_not_allowed\"}".utf8))
+            case "pixel-audio/toggle":
+                if method == "POST" || method == "GET" {
+                    bridge.toggle()
+                    return (200, bridge.statusJSON())
+                }
+                return (405, Data("{\"ok\":false,\"error\":\"method_not_allowed\"}".utf8))
+            default:
+                if key.hasPrefix("pixel-audio/gain/"), let rawG = Double(key.dropFirst("pixel-audio/gain/".count)) {
+                    let g = rawG > 1.5 ? rawG / 100.0 : rawG
+                    bridge.setGain(g)
+                    return (200, bridge.statusJSON())
+                }
+                if key.hasPrefix("pixel-audio/mute/") {
+                    let arg = String(key.dropFirst("pixel-audio/mute/".count)).lowercased()
+                    if arg == "toggle" { bridge.setMuted(!bridge.snapshot().muted) }
+                    else if arg == "on" || arg == "1" || arg == "true" { bridge.setMuted(true) }
+                    else if arg == "off" || arg == "0" || arg == "false" { bridge.setMuted(false) }
+                    else { return (400, Data("{\"ok\":false,\"error\":\"invalid_mute\"}".utf8)) }
+                    return (200, bridge.statusJSON())
+                }
+                if key.hasPrefix("pixel-audio/buffer/"), let ms = Int(key.dropFirst("pixel-audio/buffer/".count)) {
+                    guard [35, 50, 80].contains(ms) else {
+                        return (400, Data("{\"ok\":false,\"error\":\"invalid_buffer\"}".utf8))
+                    }
+                    bridge.setTargetBufferMs(ms)
+                    return (200, bridge.statusJSON())
+                }
+                if key.hasPrefix("pixel-audio/dup/") {
+                    let arg = String(key.dropFirst("pixel-audio/dup/".count)).lowercased()
+                    if arg == "toggle" { bridge.setDuplicateOnPixel(!bridge.snapshot().duplicateOnPixel) }
+                    else if arg == "on" || arg == "1" || arg == "true" { bridge.setDuplicateOnPixel(true) }
+                    else if arg == "off" || arg == "0" || arg == "false" { bridge.setDuplicateOnPixel(false) }
+                    else { return (400, Data("{\"ok\":false,\"error\":\"invalid_dup\"}".utf8)) }
+                    return (200, bridge.statusJSON())
+                }
+                return (400, Data("{\"ok\":false,\"error\":\"unknown_route\"}".utf8))
+            }
+        }
+        streamServer.start()
+
+        linkEngine.onStateChanged = { [weak self] snap in
+            guard let self = self else { return }
+            self.link = snap
+            if self.isPanelOpen {
+                self.pixelAudio = self.pixelAudioBridge.snapshot()
+            }
+            self.onStatusBarNeedsUpdate?()
+        }
+        linkEngine.onAudioDeviceChanged = { [weak self] in
+            guard let self = self else { return }
+            let fresh = MacAudioHelper.inspect()
+            if self.macAudio != fresh { self.macAudio = fresh }
+            if Date().timeIntervalSince(self.lastUserAdjust) > 1.2 {
+                self.localVolume = Double(fresh.defaultVolumePercent)
+                self.localMuted = fresh.defaultMuted
+            }
+            self.link = self.linkEngine.snapshot()
+            if self.isPanelOpen {
+                self.pixelAudio = self.pixelAudioBridge.snapshot()
+            }
+            self.onStatusBarNeedsUpdate?()
+        }
+        pixelAudioBridge.onStateChanged = { [weak self] snap in
+            guard let self = self else { return }
+            self.pixelAudio = snap
+            self.onStatusBarNeedsUpdate?()
+            if self.isPanelOpen {
+                self.onLayoutSizeChanged?()
+            }
+        }
+        pixelAudioBridge.onStreamStarted = { [weak self] in
+            guard let self = self else { return }
+            // Only switch Sonos Beam to Optical TV when actually routing to USB SPDIF (never hijack Beam when on Headphones!)
+            if self.linkEngine.isRoutingToSpdif && self.online && !self.isTVSource && !(self.isPushActive && self.transportState == "PLAYING") {
+                self.returnToOpticalTV()
+            }
+        }
+        linkEngine.notifyLocalHardware(hasSpdif: initialMac.spdifConnected)
+        linkEngine.start()
+        self.link = linkEngine.snapshot()
+        self.pixelAudio = pixelAudioBridge.snapshot()
+
+        DistributedNotificationCenter.default().addObserver(
+            forName: NSNotification.Name("us.thisness.beam.stateChanged"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.refresh() }
+        }
+
+        refresh(full: true)
+        // Adaptive polling: 5s full refresh only while popover is open; lightweight check every 25s when closed
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self = self else { return }
+                if self.isPanelOpen {
+                    self.idlePollTick = 0
+                    self.refresh(full: true)
+                } else {
+                    self.idlePollTick += 1
+                    if self.idlePollTick >= 5 {
+                        self.idlePollTick = 0
+                        self.refresh(full: false)
+                    }
+                }
+            }
+        }
+    }
+
+    func setPanelOpen(_ open: Bool) {
+        isPanelOpen = open
+        meterTimer?.invalidate()
+        meterTimer = nil
+        if open {
+            self.link = self.linkEngine.snapshot()
+            self.pixelAudio = self.pixelAudioBridge.snapshot()
+            meterTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self = self, self.isPanelOpen, self.selectedTab == .link else { return }
+                    self.link = self.linkEngine.snapshot()
+                    self.pixelAudio = self.pixelAudioBridge.snapshot()
+                }
+            }
+        }
+    }
+
+    func shutdown() {
+        pollTimer?.invalidate()
+        meterTimer?.invalidate()
+        pushReturnWatcher?.invalidate()
+        pixelAudioBridge.shutdown()
+        linkEngine.stop()
+    }
+
+    var isBeamSelectedOnMac: Bool {
+        macAudio.isBeamSelected || (link.activeRole == .client && macAudio.isBlackHoleSelected)
+    }
+
+    // Context-aware volume control: control Headphones/Mac natively when selected, Sonos Beam otherwise
+    var isLocalOutputVolumeActive: Bool {
+        !macAudio.isBeamSelected && !macAudio.isBlackHoleSelected && !(link.activeRole == .client && !link.blackHoleReady)
+    }
+    var isSonosVolumeActive: Bool { !isLocalOutputVolumeActive }
+
+    var activeVolume: Double {
+        isLocalOutputVolumeActive ? localVolume : volume
+    }
+
+    var activeMuted: Bool {
+        isLocalOutputVolumeActive ? localMuted : muted
+    }
+
+    var activeVolumeText: String {
+        activeMuted ? "Mute" : "\(Int(activeVolume.rounded()))%"
+    }
+
+    var activeVolumeSymbol: String {
+        if activeMuted { return "speaker.slash.fill" }
+        if macAudio.isHeadphonesSelected && isLocalOutputVolumeActive { return "headphones" }
+        if activeVolume <= 0 { return "speaker.fill" }
+        return "speaker.wave.2.fill"
+    }
+
+    var beamQuickLabel: String {
+        if !online { return "Beam Offline" }
+        return muted ? "Beam Mute" : "Beam \(Int(volume.rounded()))%"
+    }
+
+    var volumeHintText: String {
+        if isLocalOutputVolumeActive {
+            return "\(macAudio.defaultShortName) · Volume keys control \(macAudio.defaultShortName) natively"
+        }
+        return "Volume keys & knob: 1% step (⌥⇧ 5%) · Sonos Beam"
+    }
+
+    var activeTrayOutputKind: BeamTrayOutputKind {
+        if isLocalOutputVolumeActive {
+            return macAudio.isHeadphonesSelected ? .headphones : .speakers
+        }
+        return .beam
+    }
+
+    var isLiveMixActive: Bool {
+        pixelAudio.isStreaming || (link.activeRole == .host && link.peerOnline && link.peerRole == "client")
+    }
+
+    var linkModeHintText: String {
+        if link.activeRole == .host {
+            return link.hostOutputMode != "spdif"
+                ? "Mixing \(link.peerName) + Pixel into selected output (\(link.activeOutDeviceShortName))"
+                : "Pinned to USB SPDIF (Sonos Beam) regardless of Mac output"
+        }
+        if link.activeRole == .client {
+            return link.blackHoleReady
+                ? "Streaming via BlackHole → \(link.peerName)"
+                : "Streaming Mac audio → \(link.peerName) · Install BlackHole for silent send"
+        }
+        return "Auto follows USB SPDIF · Follow Output routes Peer + Pixel to Headphones"
+    }
+
+    func sleepTimerMatches(_ target: String) -> Bool {
+        let cur = sleepTimer.trimmingCharacters(in: .whitespacesAndNewlines)
+        if target.isEmpty { return cur.isEmpty }
+        guard !cur.isEmpty else { return false }
+        let parts = cur.split(separator: ":").compactMap { Int($0) }
+        guard parts.count == 3 else { return false }
+        let totalMin = Double(parts[0] * 3600 + parts[1] * 60 + parts[2]) / 60.0
+        switch target {
+        case "00:15:00": return totalMin > 0 && totalMin <= 15.5
+        case "00:30:00": return totalMin > 15.5 && totalMin <= 30.5
+        case "01:00:00": return totalMin > 30.5
+        default: return false
+        }
+    }
+
+    var activePresetId: String {
+        let b = Int(bass.rounded())
+        let t = Int(treble.rounded())
+        let h = Int(heightLevel.rounded())
+        for p in presets {
+            if p.bass == b && p.treble == t && p.height == h &&
+               p.loudness == loudness && p.night == nightMode && p.speech == speechEnhancement {
+                return p.id
+            }
+        }
+        return ""
+    }
+
+    var localStreamIP: String {
+        LocalLosslessStreamServer.localIP(forPeer: ip)
+    }
+
+    var connectionModeLabel: String {
+        if !online { return "Offline" }
+        return ip.hasPrefix("10.99.") ? "Direct Ethernet" : "Wi-Fi / LAN"
+    }
+
+    var liveBadgeText: String {
+        if !online { return "Offline · Check Wi-Fi / Ethernet" }
+        if !isTVSource && currentURI.contains(":18420/") {
+            return "Stream Push · \(transportState.capitalized)"
+        }
+        return audioInLabel
+    }
+
+    var liveBadgeColor: Color {
+        if !online { return BeamTheme.danger }
+        if !isTVSource && currentURI.contains(":18420/") { return BeamTheme.cyan }
+        if audioInLabel.contains("PCM") || audioInLabel.contains("Dolby") { return BeamTheme.green }
+        return BeamTheme.orange
+    }
+
+    func discoverSpeaker(force: Bool = false) {
+        if isDiscovering { return }
+        if !force && Date().timeIntervalSince(lastAutoDiscover) < 15.0 { return }
+        isDiscovering = true
+        lastAutoDiscover = Date()
+        MacAudioHelper.runCLI(["discover"]) { [weak self] in
+            guard let self = self else { return }
+            self.isDiscovering = false
+            let cfg = MacAudioHelper.loadConfig()
+            if let bip = cfg["beam_ip"] as? String, !bip.isEmpty {
+                self.ip = bip
+                self.client.ip = bip
+                if let br = cfg["beam_rincon"] as? String, !br.isEmpty { self.client.rincon = br }
+                self.refresh()
+            }
+        }
+    }
+
+    func refresh(full: Bool = true) {
+        let currentClient = self.client
+        DispatchQueue.global(qos: .userInitiated).async {
+            let mac = MacAudioHelper.inspect()
+            let box = SonosPollBox()
+
+            if let zp = try? currentClient.get(path: "/status/zp") {
+                box.isOnline = true
+                box.room = SonosUPnPClient.xmlTag("ZoneName", in: zp) ?? box.room
+                box.fw = SonosUPnPClient.xmlTag("SoftwareVersion", in: zp) ?? box.fw
+                box.dsp = SonosUPnPClient.xmlTag("DspVersion", in: zp) ?? box.dsp
+                if let uid = SonosUPnPClient.xmlTag("LocalUID", in: zp), !uid.isEmpty {
+                    if currentClient.rincon != uid {
+                        currentClient.rincon = uid
+                        MacAudioHelper.updateConfig { cfg in
+                            if (cfg["beam_rincon"] as? String) != uid { cfg["beam_rincon"] = uid }
+                        }
+                    }
+                }
+                if let htStr = SonosUPnPClient.xmlTag("HTAudioInCode", in: zp), let htCode = Int(htStr) {
+                    box.htLabel = SonosUPnPClient.decodeHTAudioIn(htCode)
+                }
+
+                // Execute SOAP queries in parallel (drops full-poll latency from ~350 ms to <40 ms)
+                let q = DispatchQueue.global(qos: .userInitiated)
+                let group = DispatchGroup()
+                func query(_ work: @escaping () -> Void) {
+                    group.enter()
+                    q.async {
+                        defer { group.leave() }
+                        work()
+                    }
+                }
+
+                query {
+                    if let v = try? currentClient.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "GetVolume", body: "<InstanceID>0</InstanceID><Channel>Master</Channel>"),
+                       let vi = Int(SonosUPnPClient.xmlTag("CurrentVolume", in: v) ?? "") {
+                        box.update { $0.vol = vi }
+                    }
+                }
+                query {
+                    if let m = try? currentClient.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "GetMute", body: "<InstanceID>0</InstanceID><Channel>Master</Channel>") {
+                        let mutedVal = SonosUPnPClient.xmlTag("CurrentMute", in: m) == "1"
+                        box.update { $0.isMuted = mutedVal }
+                    }
+                }
+                if full {
+                    query {
+                        if let ti = try? currentClient.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "GetTransportInfo", body: "<InstanceID>0</InstanceID>"),
+                           let st = SonosUPnPClient.xmlTag("CurrentTransportState", in: ti) {
+                            box.update { $0.tState = st }
+                        }
+                    }
+                    query {
+                        if let mi = try? currentClient.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "GetMediaInfo", body: "<InstanceID>0</InstanceID>") {
+                            let curUri = SonosUPnPClient.xmlTag("CurrentURI", in: mi) ?? ""
+                            box.update {
+                                $0.uri = curUri
+                                $0.isTV = curUri.hasPrefix("x-sonos-htastream:")
+                            }
+                        }
+                    }
+                    query {
+                        if let sl = try? currentClient.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "GetRemainingSleepTimerDuration", body: "<InstanceID>0</InstanceID>") {
+                            let rem = SonosUPnPClient.xmlTag("RemainingSleepTimerDuration", in: sl) ?? ""
+                            box.update { $0.sleepRem = rem }
+                        }
+                    }
+                    query {
+                        if let bx = try? currentClient.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "GetBass", body: "<InstanceID>0</InstanceID>"),
+                           let bi = Int(SonosUPnPClient.xmlTag("CurrentBass", in: bx) ?? "") {
+                            box.update { $0.bass = bi }
+                        }
+                    }
+                    query {
+                        if let tx = try? currentClient.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "GetTreble", body: "<InstanceID>0</InstanceID>"),
+                           let ti = Int(SonosUPnPClient.xmlTag("CurrentTreble", in: tx) ?? "") {
+                            box.update { $0.treble = ti }
+                        }
+                    }
+                    query {
+                        if let lx = try? currentClient.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "GetLoudness", body: "<InstanceID>0</InstanceID><Channel>Master</Channel>") {
+                            let v = SonosUPnPClient.xmlTag("CurrentLoudness", in: lx) == "1"
+                            box.update { $0.loudness = v }
+                        }
+                    }
+                    query {
+                        if let eq = try? currentClient.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "GetEQ", body: "<InstanceID>0</InstanceID><EQType>AudioDelay</EQType>"),
+                           let v = Int(SonosUPnPClient.xmlTag("CurrentValue", in: eq) ?? "") {
+                            box.update { $0.dialogSync = v }
+                        }
+                    }
+                    query {
+                        if let eq = try? currentClient.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "GetEQ", body: "<InstanceID>0</InstanceID><EQType>NightMode</EQType>") {
+                            let v = SonosUPnPClient.xmlTag("CurrentValue", in: eq) == "1"
+                            box.update { $0.night = v }
+                        }
+                    }
+                    query {
+                        if let eq = try? currentClient.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "GetEQ", body: "<InstanceID>0</InstanceID><EQType>DialogLevel</EQType>") {
+                            let v = SonosUPnPClient.xmlTag("CurrentValue", in: eq) == "1"
+                            box.update { $0.speech = v }
+                        }
+                    }
+                    query {
+                        if let eq = try? currentClient.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "GetEQ", body: "<InstanceID>0</InstanceID><EQType>HeightChannelLevel</EQType>"),
+                           let v = Int(SonosUPnPClient.xmlTag("CurrentValue", in: eq) ?? "") {
+                            box.update { $0.height = v }
+                        }
+                    }
+                    query {
+                        if let ld = try? currentClient.soap(path: "/DeviceProperties/Control", service: "DeviceProperties", action: "GetLEDState") {
+                            let v = SonosUPnPClient.xmlTag("CurrentLEDState", in: ld) == "On"
+                            box.update { $0.led = v }
+                        }
+                    }
+                    query {
+                        if let bl = try? currentClient.soap(path: "/DeviceProperties/Control", service: "DeviceProperties", action: "GetButtonLockState") {
+                            let v = SonosUPnPClient.xmlTag("CurrentButtonLockState", in: bl) == "On"
+                            box.update { $0.btnLock = v }
+                        }
+                    }
+                    query {
+                        if let ap = try? currentClient.soap(path: "/DeviceProperties/Control", service: "DeviceProperties", action: "GetAutoplayRoomUUID", body: "<Source>TV</Source>") {
+                            let v = !(SonosUPnPClient.xmlTag("RoomUUID", in: ap) ?? "").isEmpty
+                            box.update { $0.autoplay = v }
+                        }
+                    }
+                    query {
+                        if let ir = try? currentClient.soap(path: "/HTControl/Control", service: "HTControl", action: "GetIRRepeaterState") {
+                            let v = SonosUPnPClient.xmlTag("CurrentIRRepeaterState", in: ir) == "On"
+                            box.update { $0.irRep = v }
+                        }
+                    }
+                    query {
+                        if let il = try? currentClient.soap(path: "/HTControl/Control", service: "HTControl", action: "GetLEDFeedbackState") {
+                            let v = SonosUPnPClient.xmlTag("LEDFeedbackState", in: il) == "On"
+                            box.update { $0.irLed = v }
+                        }
+                    }
+                }
+                group.wait()
+            }
+
+            DispatchQueue.main.async {
+                let recentlyAdjusted = Date().timeIntervalSince(self.lastUserAdjust) < 1.5
+                if self.macAudio != mac { self.macAudio = mac }
+                if !recentlyAdjusted {
+                    if self.localVolume != Double(mac.defaultVolumePercent) { self.localVolume = Double(mac.defaultVolumePercent) }
+                    if self.localMuted != mac.defaultMuted { self.localMuted = mac.defaultMuted }
+                }
+                self.linkEngine.notifyLocalHardware(hasSpdif: mac.spdifConnected)
+                if self.isPanelOpen {
+                    let snap = self.linkEngine.snapshot()
+                    if self.link != snap { self.link = snap }
+                    let pxSnap = self.pixelAudioBridge.snapshot()
+                    if self.pixelAudio != pxSnap { self.pixelAudio = pxSnap }
+                }
+                if self.online != box.isOnline { self.online = box.isOnline }
+                if box.isOnline {
+                    if !self.isRenaming && self.roomName != box.room {
+                        self.roomName = box.room
+                        MacAudioHelper.updateConfig { cfg in
+                            if (cfg["beam_room"] as? String) != box.room { cfg["beam_room"] = box.room }
+                        }
+                    }
+                    if self.firmware != box.fw { self.firmware = box.fw }
+                    if self.dspVersion != box.dsp { self.dspVersion = box.dsp }
+                    if self.audioInLabel != box.htLabel { self.audioInLabel = box.htLabel }
+                    if !recentlyAdjusted {
+                        if self.volume != Double(box.vol) { self.volume = Double(box.vol) }
+                        if self.muted != box.isMuted { self.muted = box.isMuted }
+                    }
+                    if full {
+                        if self.transportState != box.tState { self.transportState = box.tState }
+                        if self.isTVSource != box.isTV { self.isTVSource = box.isTV }
+                        if self.currentURI != box.uri { self.currentURI = box.uri }
+                        let pushAct = (!box.isTV && box.uri.contains(":18420/"))
+                        if self.isPushActive != pushAct { self.isPushActive = pushAct }
+                        if !recentlyAdjusted {
+                            if self.bass != Double(box.bass) { self.bass = Double(box.bass) }
+                            if self.treble != Double(box.treble) { self.treble = Double(box.treble) }
+                            if self.heightLevel != Double(box.height) { self.heightLevel = Double(box.height) }
+                            if self.dialogSync != box.dialogSync { self.dialogSync = box.dialogSync }
+                            if self.loudness != box.loudness { self.loudness = box.loudness }
+                            if self.nightMode != box.night { self.nightMode = box.night }
+                            if self.speechEnhancement != box.speech { self.speechEnhancement = box.speech }
+                            if self.ledOn != box.led { self.ledOn = box.led }
+                            if self.buttonsLocked != box.btnLock { self.buttonsLocked = box.btnLock }
+                            if self.irRepeaterOn != box.irRep { self.irRepeaterOn = box.irRep }
+                            if self.irLedFeedbackOn != box.irLed { self.irLedFeedbackOn = box.irLed }
+                            if self.tvAutoplay != box.autoplay { self.tvAutoplay = box.autoplay }
+                            if self.sleepTimer != box.sleepRem { self.sleepTimer = box.sleepRem }
+                        }
+                    }
+                } else {
+                    if self.audioInLabel != "Offline" { self.audioInLabel = "Offline" }
+                    self.discoverSpeaker(force: false)
+                }
+                self.onStatusBarNeedsUpdate?()
+            }
+        }
+    }
+
+    private func sendAsync(_ block: @escaping (SonosUPnPClient) -> Void) {
+        let c = self.client
+        DispatchQueue.global(qos: .userInitiated).async {
+            block(c)
+            DispatchQueue.main.async {
+                self.onStatusBarNeedsUpdate?()
+            }
+        }
+    }
+
+    // MARK: Volume & EQ
+
+    func setActiveVolume(_ v: Double) {
+        if isLocalOutputVolumeActive {
+            setLocalVolume(v)
+        } else {
+            setVolume(v)
+        }
+    }
+
+    func toggleActiveMute() {
+        if isLocalOutputVolumeActive {
+            toggleLocalMute()
+        } else {
+            toggleMute()
+        }
+    }
+
+    func setLocalVolume(_ v: Double) {
+        let target = max(0, min(100, Int(v.rounded())))
+        localVolume = Double(target)
+        lastUserAdjust = Date()
+        onStatusBarNeedsUpdate?()
+        localVolumeDebounce?.cancel()
+        let work = DispatchWorkItem {
+            DispatchQueue.global(qos: .userInitiated).async {
+                MacAudioHelper.setDefaultOutputVolume(target)
+            }
+        }
+        localVolumeDebounce = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.02, execute: work)
+    }
+
+    func toggleLocalMute() {
+        localMuted.toggle()
+        let m = localMuted
+        lastUserAdjust = Date()
+        onStatusBarNeedsUpdate?()
+        DispatchQueue.global(qos: .userInitiated).async {
+            MacAudioHelper.setDefaultOutputMute(m)
+        }
+    }
+
+    func setVolume(_ v: Double) {
+        volume = v
+        lastUserAdjust = Date()
+        onStatusBarNeedsUpdate?()
+        let target = max(0, min(100, Int(v.rounded())))
+        volumeDebounce?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.sendAsync { c in
+                _ = try? c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetVolume",
+                                body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>\(target)</DesiredVolume>")
+            }
+        }
+        volumeDebounce = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03, execute: work)
+    }
+
+    func toggleMute() {
+        muted.toggle()
+        lastUserAdjust = Date()
+        onStatusBarNeedsUpdate?()
+        let m = muted ? 1 : 0
+        sendAsync { c in
+            _ = try? c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetMute",
+                            body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>\(m)</DesiredMute>")
+        }
+    }
+
+    func rampVolume(to target: Int) {
+        volume = Double(target)
+        muted = false
+        lastUserAdjust = Date()
+        onStatusBarNeedsUpdate?()
+        sendAsync { c in
+            _ = try? c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetMute",
+                            body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>0</DesiredMute>")
+            _ = try? c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "RampToVolume",
+                            body: "<InstanceID>0</InstanceID><Channel>Master</Channel><RampType>AUTOPLAY_RAMP_TYPE</RampType><DesiredVolume>\(target)</DesiredVolume><ResetVolumeAfter>0</ResetVolumeAfter><ProgramURI></ProgramURI>")
+        }
+    }
+
+    func setBass(_ v: Double) {
+        bass = v
+        lastUserAdjust = Date()
+        let target = Int(v.rounded())
+        bassDebounce?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.sendAsync { c in
+                _ = try? c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetBass",
+                                body: "<InstanceID>0</InstanceID><DesiredBass>\(target)</DesiredBass>")
+            }
+        }
+        bassDebounce = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: work)
+    }
+
+    func setTreble(_ v: Double) {
+        treble = v
+        lastUserAdjust = Date()
+        let target = Int(v.rounded())
+        trebleDebounce?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.sendAsync { c in
+                _ = try? c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetTreble",
+                                body: "<InstanceID>0</InstanceID><DesiredTreble>\(target)</DesiredTreble>")
+            }
+        }
+        trebleDebounce = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: work)
+    }
+
+    func setHeight(_ v: Double) {
+        heightLevel = v
+        lastUserAdjust = Date()
+        let target = Int(v.rounded())
+        heightDebounce?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.sendAsync { c in
+                _ = try? c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetEQ",
+                                body: "<InstanceID>0</InstanceID><EQType>HeightChannelLevel</EQType><DesiredValue>\(target)</DesiredValue>")
+            }
+        }
+        heightDebounce = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: work)
+    }
+
+    func setDialogSync(_ level: Int) {
+        dialogSync = level
+        lastUserAdjust = Date()
+        sendAsync { c in
+            _ = try? c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetEQ",
+                            body: "<InstanceID>0</InstanceID><EQType>AudioDelay</EQType><DesiredValue>\(level)</DesiredValue>")
+        }
+    }
+
+    func setLoudness(_ on: Bool) {
+        loudness = on
+        lastUserAdjust = Date()
+        sendAsync { c in
+            _ = try? c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetLoudness",
+                            body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredLoudness>\(on ? 1 : 0)</DesiredLoudness>")
+        }
+    }
+
+    func setNightMode(_ on: Bool) {
+        nightMode = on
+        lastUserAdjust = Date()
+        sendAsync { c in
+            _ = try? c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetEQ",
+                            body: "<InstanceID>0</InstanceID><EQType>NightMode</EQType><DesiredValue>\(on ? 1 : 0)</DesiredValue>")
+        }
+    }
+
+    func setSpeech(_ on: Bool) {
+        speechEnhancement = on
+        lastUserAdjust = Date()
+        sendAsync { c in
+            _ = try? c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetEQ",
+                            body: "<InstanceID>0</InstanceID><EQType>DialogLevel</EQType><DesiredValue>\(on ? 1 : 0)</DesiredValue>")
+        }
+    }
+
+    func applyPreset(_ p: EQPreset) {
+        bass = Double(p.bass)
+        treble = Double(p.treble)
+        heightLevel = Double(p.height)
+        loudness = p.loudness
+        nightMode = p.night
+        speechEnhancement = p.speech
+        lastUserAdjust = Date()
+        statusNote = p.name
+        sendAsync { c in
+            _ = try? c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetBass", body: "<InstanceID>0</InstanceID><DesiredBass>\(p.bass)</DesiredBass>")
+            _ = try? c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetTreble", body: "<InstanceID>0</InstanceID><DesiredTreble>\(p.treble)</DesiredTreble>")
+            _ = try? c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetLoudness", body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredLoudness>\(p.loudness ? 1 : 0)</DesiredLoudness>")
+            _ = try? c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetEQ", body: "<InstanceID>0</InstanceID><EQType>HeightChannelLevel</EQType><DesiredValue>\(p.height)</DesiredValue>")
+            _ = try? c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetEQ", body: "<InstanceID>0</InstanceID><EQType>NightMode</EQType><DesiredValue>\(p.night ? 1 : 0)</DesiredValue>")
+            _ = try? c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetEQ", body: "<InstanceID>0</InstanceID><EQType>DialogLevel</EQType><DesiredValue>\(p.speech ? 1 : 0)</DesiredValue>")
+        }
+    }
+
+    func setAutoReturnToOptical(_ on: Bool) {
+        autoReturnToOptical = on
+        MacAudioHelper.updateConfig { cfg in cfg["auto_return_optical"] = on }
+    }
+
+    func setLaunchAtLogin(_ on: Bool) {
+        launchAtLogin = on
+        MacAudioHelper.setLaunchAtLogin(on)
+    }
+
+    func commitManualIp() {
+        let trimmed = ipDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        isEditingIp = false
+        guard !trimmed.isEmpty, trimmed != ip else { return }
+        ip = trimmed
+        client.ip = trimmed
+        MacAudioHelper.updateConfig { cfg in cfg["beam_ip"] = trimmed }
+        refresh(full: true)
+    }
+
+    // MARK: Local Lossless Ethernet Stream Push (AVTransport)
+
+    func chooseAndPushFile() {
+        onBeginFileDialog?()
+        let panel = NSOpenPanel()
+        panel.title = "Choose Lossless Audio File to Push Over Ethernet"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        var types: [UTType] = [.audio, .wav, .aiff, .mp3, .mpeg4Audio]
+        if let flac = UTType(filenameExtension: "flac") { types.append(flac) }
+        if let ogg = UTType(filenameExtension: "ogg") { types.append(ogg) }
+        panel.allowedContentTypes = types
+        let response = panel.runModal()
+        onEndFileDialog?()
+        if response == .OK, let url = panel.url {
+            pushLocalFile(url: url)
+        }
+    }
+
+    func pushLocalFile(url: URL) {
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            pushStatusNote = "File not found"
+            return
+        }
+        let streamURL = streamServer.registerFile(url: url, peerIP: ip)
+        let title = url.deletingPathExtension().lastPathComponent
+        let ext = url.pathExtension.uppercased()
+        pushedTitle = title
+        pushedFormat = ext.isEmpty ? "PCM" : ext
+        pushStatusNote = "Streaming \(ext)…"
+        isPushActive = true
+        pushStreamURI(streamURL, title: title, autoReturn: autoReturnToOptical)
+    }
+
+    func pushTTS(_ rawText: String) {
+        let clean = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        pushStatusNote = "Synthesizing speech…"
+        pushedTitle = "“\(clean.prefix(28))\(clean.count > 28 ? "…" : "")”"
+        pushedFormat = "48k WAV"
+
+        let targetPeerIP = self.ip
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            let tmpPath = "/tmp/beam-tts-\(UUID().uuidString).wav"
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/say")
+            p.arguments = ["-v", "Samantha", "-r", "190", "-o", tmpPath, "--file-format=WAVE", "--data-format=LEI16@48000", clean]
+            try? p.run()
+            p.waitUntilExit()
+            if let data = try? Data(contentsOf: URL(fileURLWithPath: tmpPath)) {
+                try? FileManager.default.removeItem(atPath: tmpPath)
+                let streamURL = self.streamServer.registerData(data, peerIP: targetPeerIP, ext: "wav", mime: "audio/wav")
+                DispatchQueue.main.async {
+                    self.isPushActive = true
+                    self.pushStatusNote = "Speaking on \(self.roomName)…"
+                    self.pushStreamURI(streamURL, title: "Announcement", autoReturn: true)
+                }
+            } else {
+                try? FileManager.default.removeItem(atPath: tmpPath)
+                DispatchQueue.main.async { self.pushStatusNote = "TTS render failed" }
+            }
+        }
+    }
+
+    func pushChime() {
+        let wav = LocalLosslessStreamServer.synthesizeChimeWAV()
+        let streamURL = streamServer.registerData(wav, peerIP: ip, ext: "wav", mime: "audio/wav")
+        pushedTitle = "Harmonic Chime"
+        pushedFormat = "48k WAV"
+        isPushActive = true
+        pushStatusNote = "Playing chime…"
+        pushStreamURI(streamURL, title: "Chime", autoReturn: true)
+    }
+
+    private func pushStreamURI(_ uri: String, title: String, autoReturn: Bool) {
+        pushReturnWatcher?.invalidate()
+        pushReturnWatcher = nil
+
+        let escapedURI = SonosUPnPClient.xmlEscape(uri)
+        let safeTitle = SonosUPnPClient.xmlEscape(title)
+        let didl = SonosUPnPClient.xmlEscape(
+            "<DIDL-Lite xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\" xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\"><item id=\"1\" parentID=\"0\" restricted=\"1\"><dc:title>\(safeTitle)</dc:title><upnp:class>object.item.audioItem.musicTrack</upnp:class></item></DIDL-Lite>"
+        )
+
+        sendAsync { [weak self] c in
+            _ = try? c.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "SetAVTransportURI",
+                            body: "<InstanceID>0</InstanceID><CurrentURI>\(escapedURI)</CurrentURI><CurrentURIMetaData>\(didl)</CurrentURIMetaData>")
+            _ = try? c.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "Play",
+                            body: "<InstanceID>0</InstanceID><Speed>1</Speed>")
+            DispatchQueue.main.async {
+                self?.refresh()
+                if autoReturn {
+                    self?.startPushCompletionWatcher(expectedURI: uri)
+                }
+            }
+        }
+    }
+
+    private func startPushCompletionWatcher(expectedURI: String) {
+        pushReturnWatcher?.invalidate()
+        var sawPlaying = false
+        var ticks = 0
+        pushReturnWatcher = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] timer in
+            guard let self = self else { timer.invalidate(); return }
+            ticks += 1
+            let c = self.client
+            DispatchQueue.global(qos: .utility).async {
+                guard let ti = try? c.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "GetTransportInfo", body: "<InstanceID>0</InstanceID>"),
+                      let mi = try? c.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "GetMediaInfo", body: "<InstanceID>0</InstanceID>") else {
+                    return
+                }
+                let st = SonosUPnPClient.xmlTag("CurrentTransportState", in: ti) ?? ""
+                let cur = SonosUPnPClient.xmlTag("CurrentURI", in: mi) ?? ""
+                if cur != expectedURI {
+                    DispatchQueue.main.async { timer.invalidate() }
+                    return
+                }
+                if st == "PLAYING" || st == "TRANSITIONING" {
+                    sawPlaying = true
+                } else if (sawPlaying && st == "STOPPED") || (ticks > 6 && st == "STOPPED") {
+                    DispatchQueue.main.async {
+                        timer.invalidate()
+                        self.returnToOpticalTV()
+                    }
+                }
+            }
+        }
+    }
+
+    func togglePushPlayPause() {
+        let act = (transportState == "PLAYING") ? "Pause" : "Play"
+        let body = (act == "Play") ? "<InstanceID>0</InstanceID><Speed>1</Speed>" : "<InstanceID>0</InstanceID>"
+        sendAsync { [weak self] c in
+            _ = try? c.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: act, body: body)
+            DispatchQueue.main.async { self?.refresh() }
+        }
+    }
+
+    func returnToOpticalTV() {
+        pushReturnWatcher?.invalidate()
+        pushReturnWatcher = nil
+        isPushActive = false
+        pushStatusNote = "Returned to Optical TV"
+        sendAsync { [weak self] c in
+            let uri = "x-sonos-htastream:\(c.rincon):spdif"
+            _ = try? c.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "SetAVTransportURI",
+                            body: "<InstanceID>0</InstanceID><CurrentURI>\(uri)</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>")
+            _ = try? c.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "Play",
+                            body: "<InstanceID>0</InstanceID><Speed>1</Speed>")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                self?.refresh()
+            }
+        }
+    }
+
+    // MARK: Hardware Stealth & Power
+
+    func setLED(_ on: Bool) {
+        ledOn = on
+        lastUserAdjust = Date()
+        sendAsync { c in
+            _ = try? c.soap(path: "/DeviceProperties/Control", service: "DeviceProperties", action: "SetLEDState",
+                            body: "<DesiredLEDState>\(on ? "On" : "Off")</DesiredLEDState>")
+        }
+    }
+
+    func setButtonLock(_ locked: Bool) {
+        buttonsLocked = locked
+        lastUserAdjust = Date()
+        sendAsync { c in
+            _ = try? c.soap(path: "/DeviceProperties/Control", service: "DeviceProperties", action: "SetButtonLockState",
+                            body: "<DesiredButtonLockState>\(locked ? "On" : "Off")</DesiredButtonLockState>")
+        }
+    }
+
+    func setIRRepeater(_ on: Bool) {
+        irRepeaterOn = on
+        lastUserAdjust = Date()
+        sendAsync { c in
+            _ = try? c.soap(path: "/HTControl/Control", service: "HTControl", action: "SetIRRepeaterState",
+                            body: "<DesiredIRRepeaterState>\(on ? "On" : "Off")</DesiredIRRepeaterState>")
+        }
+    }
+
+    func setIRLedFeedback(_ on: Bool) {
+        irLedFeedbackOn = on
+        lastUserAdjust = Date()
+        sendAsync { c in
+            _ = try? c.soap(path: "/HTControl/Control", service: "HTControl", action: "SetLEDFeedbackState",
+                            body: "<LEDFeedbackState>\(on ? "On" : "Off")</LEDFeedbackState>")
+        }
+    }
+
+    func setTVAutoplay(_ on: Bool) {
+        tvAutoplay = on
+        lastUserAdjust = Date()
+        sendAsync { c in
+            let uuid = on ? c.rincon : ""
+            _ = try? c.soap(path: "/DeviceProperties/Control", service: "DeviceProperties", action: "SetAutoplayRoomUUID",
+                            body: "<RoomUUID>\(uuid)</RoomUUID><Source>TV</Source>")
+        }
+    }
+
+    func setSleepTimer(_ duration: String) {
+        sleepTimer = duration
+        lastUserAdjust = Date()
+        sendAsync { c in
+            _ = try? c.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "ConfigureSleepTimer",
+                            body: "<InstanceID>0</InstanceID><NewSleepTimerDuration>\(duration)</NewSleepTimerDuration>")
+        }
+    }
+
+    func setAutoMuteOnSleep(_ on: Bool) {
+        autoMuteOnSleep = on
+        MacAudioHelper.updateConfig { cfg in
+            cfg["auto_mute_on_sleep"] = on
+        }
+    }
+
+    func setCaptureVolumeKeys(_ on: Bool) {
+        captureVolumeKeys = on
+        MacAudioHelper.updateConfig { cfg in
+            cfg["capture_volume_keys"] = on
+        }
+        DistributedNotificationCenter.default().postNotificationName(
+            NSNotification.Name("us.thisness.beam.configChanged"),
+            object: nil,
+            userInfo: nil,
+            deliverImmediately: true
+        )
+    }
+
+    func commitRename() {
+        let trimmed = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        isRenaming = false
+        guard !trimmed.isEmpty, trimmed != roomName else { return }
+        roomName = trimmed
+        let escaped = SonosUPnPClient.xmlEscape(trimmed)
+        sendAsync { c in
+            _ = try? c.soap(path: "/DeviceProperties/Control", service: "DeviceProperties", action: "SetZoneAttributes",
+                            body: "<DesiredZoneName>\(escaped)</DesiredZoneName><DesiredIcon>x-rincon-roomicon:living</DesiredIcon><DesiredConfiguration>1</DesiredConfiguration>")
+            MacAudioHelper.updateConfig { cfg in cfg["beam_room"] = trimmed }
+            DispatchQueue.main.async { self.refresh() }
+        }
+    }
+
+    func switchOutput(_ mode: String) {
+        if mode == "tv" {
+            if !macAudio.spdifConnected && link.peerHasSpdif {
+                linkEngine.setMode(.auto, syncPeer: true)
+                link = linkEngine.snapshot()
+                if online && !isTVSource { returnToOpticalTV() }
+                onStatusBarNeedsUpdate?()
+                return
+            }
+            if !macAudio.spdifDeviceName.isEmpty {
+                let spdifName = macAudio.spdifDeviceName
+                let needOptical = online && !isTVSource
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    MacAudioHelper.switchMacOutput(spdifName, unmuteIfSafe: false)
+                    self?.linkEngine.notifyDefaultOutputChanged()
+                    DispatchQueue.main.async {
+                        if needOptical { self?.returnToOpticalTV() }
+                        else { self?.refresh() }
+                    }
+                }
+                return
+            }
+        }
+        if mode == "speakers", !macAudio.speakersDeviceName.isEmpty {
+            let spkName = macAudio.speakersDeviceName
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                MacAudioHelper.switchMacOutput(spkName, unmuteIfSafe: false)
+                self?.linkEngine.notifyDefaultOutputChanged()
+                DispatchQueue.main.async { self?.refresh() }
+            }
+            return
+        }
+        if mode == "headphones", !macAudio.headphonesDeviceName.isEmpty {
+            let hpName = macAudio.headphonesDeviceName
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                MacAudioHelper.switchMacOutput(hpName, unmuteIfSafe: true)
+                self?.linkEngine.notifyDefaultOutputChanged()
+                DispatchQueue.main.async { self?.refresh() }
+            }
+            return
+        }
+        MacAudioHelper.runCLI([mode]) { [weak self] in
+            self?.linkEngine.notifyDefaultOutputChanged()
+            self?.refresh()
+        }
+    }
+
+    func switchOutputByName(_ name: String) {
+        let isHp = MacAudioState.isHeadphoneName(name)
+        let isSpdif = BeamLinkEngine.isSpdifName(name)
+        let needOptical = isSpdif && online && !isTVSource
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            MacAudioHelper.switchMacOutput(name, unmuteIfSafe: isHp)
+            self?.linkEngine.notifyDefaultOutputChanged()
+            DispatchQueue.main.async {
+                if needOptical { self?.returnToOpticalTV() }
+                else { self?.refresh() }
+            }
+        }
+    }
+
+    func toggleKeepAlive() {
+        MacAudioHelper.runCLI(["keepalive", "toggle"]) { [weak self] in
+            self?.refresh()
+        }
+    }
+
+    // MARK: BeamLink Controls
+
+    func setLinkMode(_ mode: BeamLinkMode) {
+        linkEngine.setMode(mode, syncPeer: (mode != .off))
+        link = linkEngine.snapshot()
+        onStatusBarNeedsUpdate?()
+    }
+
+    func setHostOutputMode(_ mode: String) {
+        linkEngine.setHostOutputMode(mode)
+        link = linkEngine.snapshot()
+        pixelAudio = pixelAudioBridge.snapshot()
+        onStatusBarNeedsUpdate?()
+    }
+
+    func pullPeerToHeadphones() {
+        linkEngine.setHostOutputMode("follow")
+        linkEngine.setMode(.host, syncPeer: true)
+        link = linkEngine.snapshot()
+        onStatusBarNeedsUpdate?()
+    }
+
+    func swapLinkRoles() {
+        linkEngine.swapRoles()
+        link = linkEngine.snapshot()
+        onStatusBarNeedsUpdate?()
+    }
+
+    func setLinkBufferMs(_ ms: Int) {
+        linkEngine.setTargetBufferMs(ms)
+        link = linkEngine.snapshot()
+    }
+
+    func setLinkRemoteGain(_ gain: Double) {
+        linkEngine.setRemoteGain(gain)
+        link = linkEngine.snapshot()
+    }
+
+    func toggleLinkRemoteMute() {
+        linkEngine.setRemoteMuted(!link.remoteMuted)
+        link = linkEngine.snapshot()
+    }
+
+    // MARK: Native Android / Pixel Audio Pass-Through Controls
+
+    func togglePixelAudio() {
+        pixelAudioBridge.toggle()
+        pixelAudio = pixelAudioBridge.snapshot()
+        onStatusBarNeedsUpdate?()
+    }
+
+    func setPixelGain(_ gain: Double) {
+        pixelAudioBridge.setGain(gain)
+        pixelAudio = pixelAudioBridge.snapshot()
+    }
+
+    func togglePixelMute() {
+        pixelAudioBridge.setMuted(!pixelAudio.muted)
+        pixelAudio = pixelAudioBridge.snapshot()
+    }
+
+    func setPixelBufferMs(_ ms: Int) {
+        pixelAudioBridge.setTargetBufferMs(ms)
+        pixelAudio = pixelAudioBridge.snapshot()
+    }
+
+    func togglePixelDup() {
+        pixelAudioBridge.setDuplicateOnPixel(!pixelAudio.duplicateOnPixel)
+        pixelAudio = pixelAudioBridge.snapshot()
+    }
+}
+
+// MARK: - Unified Cross-Platform Controls (1:1 Match with Windows BeamWindow.xaml)
+
+struct BeamSlider: View {
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    let step: Double
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = max(1, geo.size.width)
+            let thumbD: CGFloat = 15
+            let usable = max(1, w - thumbD)
+            let span = max(0.0001, range.upperBound - range.lowerBound)
+            let norm = min(1, max(0, (value - range.lowerBound) / span))
+            let fillW = thumbD / 2 + usable * CGFloat(norm)
+
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.white.opacity(0.18))
+                    .frame(height: 4)
+                Capsule()
+                    .fill(BeamTheme.accentLight)
+                    .frame(width: fillW, height: 4)
+                ZStack {
+                    Circle()
+                        .fill(Color(red: 0x2A / 255.0, green: 0x2F / 255.0, blue: 0x3A / 255.0))
+                        .overlay(Circle().strokeBorder(Color.white.opacity(0.38), lineWidth: 1))
+                    Circle()
+                        .fill(BeamTheme.accentLight)
+                        .frame(width: 8, height: 8)
+                }
+                .frame(width: thumbD, height: thumbD)
+                .offset(x: usable * CGFloat(norm))
+            }
+            .frame(height: 20)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { g in
+                        let ratio = min(1, max(0, Double((g.location.x - thumbD / 2) / usable)))
+                        let raw = range.lowerBound + ratio * span
+                        let snapped = step > 0 ? (raw / step).rounded() * step : raw
+                        let clamped = min(range.upperBound, max(range.lowerBound, snapped))
+                        if abs(clamped - value) >= max(0.0001, step * 0.25) {
+                            value = clamped
+                        }
+                    }
+            )
+        }
+        .frame(height: 20)
+    }
+}
+
+struct BeamToggleSwitch: View {
+    @Binding var isOn: Bool
+
+    var body: some View {
+        Button {
+            isOn.toggle()
+        } label: {
+            ZStack(alignment: isOn ? .trailing : .leading) {
+                Capsule()
+                    .fill(isOn ? BeamTheme.accent : Color.white.opacity(0.16))
+                    .overlay(
+                        Capsule().strokeBorder(isOn ? BeamTheme.accentLight : Color.white.opacity(0.21), lineWidth: 1)
+                    )
+                    .frame(width: 34, height: 18)
+                Circle()
+                    .fill(isOn ? Color.white : Color(red: 0xE5 / 255.0, green: 0xE9 / 255.0, blue: 0xF0 / 255.0))
+                    .frame(width: 12, height: 12)
+                    .padding(.horizontal, 3)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+// MARK: - Unified Dark Control Center Panel View (1:1 Match with Windows BeamWin)
+
+struct BeamControlCenterView: View {
+    @ObservedObject var vm: BeamViewModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            headerRow
+            outputRow
+            volumeCard
+            tabBar
+            tabBody
+            footerRow
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 13)
+        .frame(width: 352)
+        .fixedSize(horizontal: true, vertical: true)
+        .foregroundStyle(BeamTheme.textPrimary)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(BeamTheme.panelSurface)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(BeamTheme.panelBorder, lineWidth: 1)
+        )
+        .preferredColorScheme(.dark)
+        .tint(BeamTheme.accent)
+    }
+
+    // MARK: 1. Header Row
+    private var headerRow: some View {
+        HStack(spacing: 10) {
+            ZStack {
+                Circle()
+                    .fill(vm.online ? BeamTheme.accentSoft : BeamTheme.dangerSoft)
+                    .frame(width: 34, height: 34)
+                Image(systemName: vm.muted ? "speaker.slash.fill" : "hifispeaker.fill")
+                    .font(.system(size: 14.5, weight: .semibold))
+                    .foregroundStyle(vm.online ? BeamTheme.accentLight : BeamTheme.danger)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                if vm.isRenaming {
+                    HStack(spacing: 5) {
+                        TextField("Speaker name", text: $vm.renameDraft)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(BeamTheme.textPrimary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3.5)
+                            .frame(width: 130)
+                            .background(Color.black.opacity(0.24), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Color.white.opacity(0.20), lineWidth: 1))
+                            .onSubmit { vm.commitRename() }
+                        Button { vm.commitRename() } label: {
+                            Text("OK")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3.5)
+                                .background(BeamTheme.accent, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .foregroundStyle(.white)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                } else {
+                    HStack(spacing: 5) {
+                        Text(vm.roomName)
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(BeamTheme.textPrimary)
+                        Button {
+                            vm.renameDraft = vm.roomName
+                            vm.isRenaming = true
+                        } label: {
+                            Image(systemName: "pencil")
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundStyle(BeamTheme.textSecondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Rename speaker")
+                    }
+                }
+
+                if vm.isEditingIp {
+                    HStack(spacing: 5) {
+                        TextField("192.168.1.50", text: $vm.ipDraft)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(BeamTheme.textPrimary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .frame(width: 125)
+                            .background(Color.black.opacity(0.24), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Color.white.opacity(0.20), lineWidth: 1))
+                            .onSubmit { vm.commitManualIp() }
+                        Button { vm.commitManualIp() } label: {
+                            Text("Set")
+                                .font(.system(size: 10, weight: .semibold))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(BeamTheme.accent, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .foregroundStyle(.white)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                } else {
+                    Button {
+                        vm.ipDraft = vm.ip
+                        vm.isEditingIp = true
+                    } label: {
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(vm.liveBadgeColor)
+                                .frame(width: 7, height: 7)
+                            Text(vm.ip.isEmpty ? "Discovering Sonos Beam…" : "\(vm.liveBadgeText) · \(vm.ip)")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(BeamTheme.textSecondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .help("Click to set Beam IP manually")
+                }
+            }
+            Spacer()
+            Button {
+                if vm.online { vm.refresh() } else { vm.discoverSpeaker(force: true) }
+            } label: {
+                Image(systemName: vm.online ? "arrow.clockwise" : "antenna.radiowaves.left.and.right")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(BeamTheme.textPrimary)
+                    .frame(width: 26, height: 26)
+            }
+            .buttonStyle(.plain)
+            .background(BeamTheme.pillBg, in: Circle())
+            .help(vm.online ? "Refresh state" : "Scan Wi-Fi & Ethernet for Beam")
+        }
+    }
+
+    // MARK: 2. Output Capsule Row
+    private var outputRow: some View {
+        HStack(spacing: 5) {
+            HStack(spacing: 3) {
+                outputPill("Beam", icon: "hifispeaker.fill", active: vm.isBeamSelectedOnMac) { vm.switchOutput("tv") }
+                    .help(vm.macAudio.spdifConnected ? "Route Mac to Sonos Beam (\(vm.macAudio.spdifDeviceName))" : "Route Mac via BeamLink to \(vm.link.peerName) → Sonos Beam")
+                outputPill("Mac", icon: "laptopcomputer", active: vm.macAudio.isSpeakersSelected) { vm.switchOutput("speakers") }
+                    .help("Switch output to \(vm.macAudio.speakersDeviceName)")
+                if vm.macAudio.hasHeadphones {
+                    outputPill("Phones", icon: "headphones", active: vm.macAudio.isHeadphonesSelected) { vm.switchOutput("headphones") }
+                        .help("Switch Mac + \(vm.link.peerName) + Pixel output to \(vm.macAudio.headphonesDeviceName)")
+                }
+            }
+            .padding(3)
+            .background(BeamTheme.cardBg, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+            Button { vm.onOpenOutputPicker?() } label: {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(BeamTheme.textSecondary)
+                    .frame(width: 26, height: 28)
+            }
+            .buttonStyle(.plain)
+            .background(BeamTheme.pillBg, in: Circle())
+            .help("Choose any Mac audio output device (\(vm.link.peerName) + Pixel follow)")
+
+            Button { vm.returnToOpticalTV() } label: {
+                Image(systemName: "tv")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .frame(width: 28, height: 28)
+            }
+            .buttonStyle(.plain)
+            .background(vm.isTVSource ? BeamTheme.accentSoft : BeamTheme.pillBg, in: Circle())
+            .foregroundStyle(vm.isTVSource ? BeamTheme.accentLight : BeamTheme.textPrimary)
+            .help("Switch Beam to Optical TV input")
+
+            Button { vm.toggleKeepAlive() } label: {
+                Image(systemName: "wave.3.right")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .frame(width: 28, height: 28)
+            }
+            .buttonStyle(.plain)
+            .background(vm.macAudio.keepAliveRunning ? BeamTheme.greenSoft : BeamTheme.pillBg, in: Circle())
+            .foregroundStyle(vm.macAudio.keepAliveRunning ? BeamTheme.green : BeamTheme.textSecondary)
+            .help(vm.macAudio.keepAliveRunning ? "Optical Keep-Alive ON (click to stop)" : "Optical Keep-Alive OFF (click to start)")
+        }
+    }
+
+    private func outputPill(_ title: String, icon: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: icon).font(.system(size: 10.5))
+                Text(title).font(.system(size: 11, weight: .medium))
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 5)
+            .frame(maxWidth: .infinity)
+            .background(active ? BeamTheme.accent : Color.clear, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .foregroundStyle(active ? .white : BeamTheme.textPrimary)
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: 3. Context-Aware Volume Control Center Card
+    private var volumeCard: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Button { vm.toggleActiveMute() } label: {
+                    Image(systemName: vm.activeVolumeSymbol)
+                        .font(.system(size: 12, weight: .semibold))
+                        .frame(width: 26, height: 26)
+                        .foregroundStyle(vm.activeMuted ? BeamTheme.danger : BeamTheme.textPrimary)
+                        .background(vm.activeMuted ? BeamTheme.dangerSoft : BeamTheme.pillBg, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .help("Toggle Mute")
+
+                BeamSlider(
+                    value: Binding(get: { vm.activeVolume }, set: { vm.setActiveVolume($0) }),
+                    range: 0...100,
+                    step: 1
+                )
+
+                Text(vm.activeVolumeText)
+                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                    .frame(width: 38, alignment: .trailing)
+                    .foregroundStyle(vm.activeMuted ? BeamTheme.danger : BeamTheme.textPrimary)
+
+                if vm.isSonosVolumeActive {
+                    Button { vm.rampVolume(to: max(12, Int(vm.volume.rounded()))) } label: {
+                        Image(systemName: "chart.line.uptrend.xyaxis")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(BeamTheme.textPrimary)
+                            .frame(width: 24, height: 24)
+                            .background(BeamTheme.pillBg, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Smooth hardware volume ramp")
+                } else {
+                    Button { vm.toggleMute() } label: {
+                        Text(vm.beamQuickLabel)
+                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3.5)
+                            .background(vm.muted ? BeamTheme.dangerSoft : BeamTheme.pillBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .foregroundStyle(vm.muted ? BeamTheme.danger : BeamTheme.textPrimary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Click to mute/unmute Sonos Beam")
+                }
+            }
+            Text(vm.volumeHintText)
+                .font(.system(size: 9.5))
+                .foregroundStyle(BeamTheme.textSecondary)
+                .lineLimit(1)
+                .padding(.leading, 2)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
+        .background(BeamTheme.cardBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    // MARK: 4. Segmented Tab Bar
+    private var tabBar: some View {
+        HStack(spacing: 3) {
+            ForEach(BeamTab.allCases, id: \.self) { tab in
+                Button {
+                    vm.selectedTab = tab
+                    if tab == .link {
+                        vm.link = vm.linkEngine.snapshot()
+                        vm.pixelAudio = vm.pixelAudioBridge.snapshot()
+                    }
+                    DispatchQueue.main.async { vm.onLayoutSizeChanged?() }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(tab.rawValue)
+                            .font(.system(size: 11, weight: .medium))
+                        if tab == .link && (vm.link.mode != .off || vm.pixelAudio.isStreaming || vm.pixelAudio.isConnecting) {
+                            Circle()
+                                .fill((vm.link.peerOnline || vm.pixelAudio.isStreaming) ? BeamTheme.green : (vm.pixelAudio.isConnecting ? BeamTheme.cyan : (vm.link.activeRole == .host ? BeamTheme.orange : BeamTheme.textSecondary)))
+                                .frame(width: 5.5, height: 5.5)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 5)
+                    .background(vm.selectedTab == tab ? BeamTheme.activeTabBg : Color.clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .foregroundStyle(vm.selectedTab == tab ? BeamTheme.textPrimary : BeamTheme.textSecondary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(3)
+        .background(BeamTheme.cardBg, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+    }
+
+    // MARK: Active Tab Body
+    @ViewBuilder
+    private var tabBody: some View {
+        switch vm.selectedTab {
+        case .dsp:
+            dspTabView
+        case .link:
+            linkTabView
+        case .push:
+            pushTabView
+        case .hardware:
+            hardwareTabView
+        }
+    }
+
+    // MARK: 5A. Tab 1 — DSP & EQ
+    private var dspTabView: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 4) {
+                ForEach(vm.presets) { p in
+                    let isActive = (vm.activePresetId == p.id)
+                    Button { vm.applyPreset(p) } label: {
+                        VStack(spacing: 2) {
+                            Image(systemName: p.icon).font(.system(size: 11.5))
+                            Text(p.name).font(.system(size: 9.5, weight: .medium))
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .background(isActive ? BeamTheme.accent : BeamTheme.pillBg, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .foregroundStyle(isActive ? .white : BeamTheme.textPrimary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            VStack(spacing: 5) {
+                eqSliderRow("Bass", value: vm.bass, range: -10...10) { vm.setBass($0) }
+                eqSliderRow("Treble", value: vm.treble, range: -10...10) { vm.setTreble($0) }
+                eqSliderRow("Height", value: vm.heightLevel, range: -10...10) { vm.setHeight($0) }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(BeamTheme.cardBg, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+
+            HStack(spacing: 8) {
+                Text("Dialog Sync")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(BeamTheme.textSecondary)
+                Spacer()
+                HStack(spacing: 2) {
+                    ForEach(0..<6, id: \.self) { step in
+                        Button(step == 0 ? "0ms" : "+\(step)") { vm.setDialogSync(step) }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(vm.dialogSync == step ? BeamTheme.accent : Color.clear, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            .foregroundStyle(vm.dialogSync == step ? .white : BeamTheme.textSecondary)
+                    }
+                }
+                .padding(2)
+                .background(BeamTheme.cardBg, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            }
+
+            HStack(spacing: 6) {
+                togglePill("Loudness", icon: "dial.high", on: vm.loudness) { vm.setLoudness(!vm.loudness) }
+                togglePill("Night", icon: "moon.fill", on: vm.nightMode) { vm.setNightMode(!vm.nightMode) }
+                togglePill("Speech", icon: "waveform", on: vm.speechEnhancement) { vm.setSpeech(!vm.speechEnhancement) }
+            }
+        }
+    }
+
+    private func eqSliderRow(_ label: String, value: Double, range: ClosedRange<Double>, onChange: @escaping (Double) -> Void) -> some View {
+        HStack(spacing: 8) {
+            Text(label)
+                .font(.system(size: 11.5))
+                .foregroundStyle(BeamTheme.textPrimary)
+                .frame(width: 44, alignment: .leading)
+            BeamSlider(value: Binding(get: { value }, set: onChange), range: range, step: 1)
+            Text(String(format: "%+d", Int(value.rounded())))
+                .font(.system(size: 11, design: .monospaced))
+                .frame(width: 28, alignment: .trailing)
+                .foregroundStyle(BeamTheme.textSecondary)
+        }
+    }
+
+    private func togglePill(_ title: String, icon: String, on: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: icon).font(.system(size: 10.5))
+                Text(title).font(.system(size: 11, weight: .medium))
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 6.5)
+            .background(on ? BeamTheme.accent : BeamTheme.pillBg, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .foregroundStyle(on ? .white : BeamTheme.textPrimary)
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: 5B. Tab 2 — BeamLink Dual-Computer Live Audio Pass-Through
+    private var linkTabView: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            // Peer Status & Live Role Card
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(vm.link.peerOnline ? BeamTheme.green : BeamTheme.orange)
+                        .frame(width: 7, height: 7)
+                    Text("Peer: \(vm.link.peerName)")
+                        .font(.system(size: 11.5, weight: .semibold))
+                    Spacer()
+                    if vm.link.peerOnline {
+                        Text(String(format: "%.1f ms · %@", vm.link.rttMs, vm.link.activeRouteLabel))
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .foregroundStyle(BeamTheme.textSecondary)
+                    } else {
+                        Text(vm.link.activeRouteLabel)
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .foregroundStyle(BeamTheme.textSecondary)
+                    }
+                }
+
+                HStack(spacing: 6) {
+                    let roleText: String = {
+                        switch vm.link.activeRole {
+                        case .host: return "PRIMARY · → \(vm.link.activeOutDeviceShortName)"
+                        case .client: return "SECONDARY · → \(vm.link.peerName)"
+                        case .idle: return vm.pixelAudio.isStreaming ? "LOCAL MIX · → \(vm.link.activeOutDeviceShortName)" : "STANDBY"
+                        }
+                    }()
+                    let roleFg: Color = {
+                        switch vm.link.activeRole {
+                        case .host: return vm.link.isOutputtingToSpdif ? BeamTheme.green : BeamTheme.accentLight
+                        case .client: return BeamTheme.cyan
+                        case .idle: return vm.pixelAudio.isStreaming ? BeamTheme.accentLight : BeamTheme.textSecondary
+                        }
+                    }()
+                    let roleBg: Color = {
+                        switch vm.link.activeRole {
+                        case .host: return vm.link.isOutputtingToSpdif ? BeamTheme.greenSoft : BeamTheme.accentSoft
+                        case .client: return BeamTheme.cyanSoft
+                        case .idle: return vm.pixelAudio.isStreaming ? BeamTheme.accentSoft : BeamTheme.pillBg
+                        }
+                    }()
+
+                    Text(roleText)
+                        .font(.system(size: 10, weight: .semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(roleBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .foregroundStyle(roleFg)
+
+                    Spacer()
+
+                    Button { vm.swapLinkRoles() } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.left.arrow.right")
+                                .font(.system(size: 9.5, weight: .semibold))
+                            Text("Swap Roles")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(BeamTheme.accentSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .foregroundStyle(BeamTheme.accentLight)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Swap Primary (Host) and Secondary (Client) between paired computers")
+                }
+
+                // Live RMS Audio Level Bar
+                let activeRms = vm.link.activeRole == .client ? vm.link.txRms : vm.link.rxRms
+                let meterFill = min(1.0, max(0.0, Double(activeRms) * 4.2))
+                HStack(spacing: 6) {
+                    Text(vm.link.activeRole == .client ? "TX" : "RX")
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(BeamTheme.textSecondary)
+                        .frame(width: 18, alignment: .leading)
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.white.opacity(0.14))
+                        Capsule()
+                            .fill(vm.link.activeRole == .client ? BeamTheme.cyan : BeamTheme.green)
+                            .frame(width: 86 * meterFill)
+                    }
+                    .frame(width: 86, height: 5)
+                    Spacer(minLength: 4)
+                    Text(vm.link.statusDetail)
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(BeamTheme.textSecondary)
+                        .lineLimit(1)
+                }
+
+                // 1-click shortcut when on Headphones in Secondary mode
+                if vm.link.activeRole == .client && vm.link.peerOnline && vm.macAudio.isHeadphonesSelected {
+                    Button { vm.pullPeerToHeadphones() } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "headphones").font(.system(size: 10.5, weight: .semibold))
+                            Text("Pull \(vm.link.peerName) + Pixel into Headphones")
+                                .font(.system(size: 10.5, weight: .semibold))
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 5)
+                        .background(BeamTheme.accent, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .foregroundStyle(.white)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Make this Mac Primary so \(vm.link.peerName) + Android audio play into your Headphones")
+                }
+            }
+            .padding(10)
+            .background(BeamTheme.cardBg, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+
+            // Role Mode + Mix Output Selector
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 3) {
+                    ForEach(BeamLinkMode.allCases, id: \.self) { m in
+                        Button { vm.setLinkMode(m) } label: {
+                            Text(m.label)
+                                .font(.system(size: 10.5, weight: .medium))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 4.5)
+                                .background(vm.link.mode == m ? BeamTheme.accent : Color.clear, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                .foregroundStyle(vm.link.mode == m ? .white : BeamTheme.textSecondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(3)
+                .background(BeamTheme.cardBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                HStack(spacing: 6) {
+                    Text("Mix Output")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(BeamTheme.textSecondary)
+                        .padding(.leading, 2)
+                    Spacer()
+                    HStack(spacing: 2) {
+                        Button("Follow Selected") { vm.setHostOutputMode("follow") }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 9.5, weight: .medium))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(vm.link.hostOutputMode != "spdif" ? BeamTheme.accent : Color.clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .foregroundStyle(vm.link.hostOutputMode != "spdif" ? .white : BeamTheme.textSecondary)
+                        Button("Pin Beam") { vm.setHostOutputMode("spdif") }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 9.5, weight: .medium))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(vm.link.hostOutputMode == "spdif" ? BeamTheme.accent : Color.clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .foregroundStyle(vm.link.hostOutputMode == "spdif" ? .white : BeamTheme.textSecondary)
+                    }
+                    .padding(2)
+                    .background(BeamTheme.cardBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+
+                Text(vm.linkModeHintText)
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(BeamTheme.textSecondary)
+                    .lineLimit(1)
+                    .padding(.leading, 2)
+            }
+
+            // Peer Mix Volume + Jitter Buffer Card
+            VStack(spacing: 7) {
+                HStack(spacing: 7) {
+                    Button { vm.toggleLinkRemoteMute() } label: {
+                        Image(systemName: vm.link.remoteMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .frame(width: 22, height: 22)
+                            .foregroundStyle(vm.link.remoteMuted ? BeamTheme.danger : BeamTheme.textPrimary)
+                            .background(vm.link.remoteMuted ? BeamTheme.dangerSoft : BeamTheme.pillBg, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Mute / unmute peer audio mix")
+
+                    Text("Peer Mix")
+                        .font(.system(size: 11))
+                        .frame(width: 50, alignment: .leading)
+
+                    BeamSlider(
+                        value: Binding(get: { vm.link.remoteGain }, set: { vm.setLinkRemoteGain($0) }),
+                        range: 0.0...1.5,
+                        step: 0.05
+                    )
+
+                    Text("\(Int((vm.link.remoteGain * 100).rounded()))%")
+                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .frame(width: 36, alignment: .trailing)
+                        .foregroundStyle(vm.link.remoteMuted ? BeamTheme.danger : BeamTheme.textPrimary)
+                }
+
+                HStack(spacing: 6) {
+                    Text("Buffer")
+                        .font(.system(size: 11))
+                        .foregroundStyle(BeamTheme.textSecondary)
+                    HStack(spacing: 2) {
+                        ForEach([6, 10, 16], id: \.self) { ms in
+                            Button("\(ms)ms") { vm.setLinkBufferMs(ms) }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2.5)
+                                .background(vm.link.targetBufferMs == ms ? BeamTheme.accent : Color.clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .foregroundStyle(vm.link.targetBufferMs == ms ? .white : BeamTheme.textSecondary)
+                        }
+                    }
+                    .padding(2)
+                    .background(BeamTheme.cardBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                    Spacer()
+
+                    Text(String(format: "Fill %.1fms · %llu drop", vm.link.currentBufferMs, vm.link.underruns))
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .foregroundStyle(BeamTheme.textSecondary)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(BeamTheme.cardBg, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+
+            // Android / Pixel Native CoreAudio Raw-PCM Mixer Card
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 6) {
+                    let pxDotColor: Color = {
+                        switch vm.pixelAudio.state {
+                        case .streaming: return BeamTheme.green
+                        case .connecting: return BeamTheme.cyan
+                        case .error: return BeamTheme.orange
+                        case .idle: return BeamTheme.textSecondary.opacity(0.6)
+                        }
+                    }()
+                    Circle()
+                        .fill(pxDotColor)
+                        .frame(width: 7, height: 7)
+                    Text("Android / Pixel")
+                        .font(.system(size: 11.5, weight: .semibold))
+                    Spacer()
+                    Text(vm.pixelAudio.isStreaming
+                         ? "\(vm.pixelAudio.transportLabel) \(vm.pixelAudio.outputRouteLabel)"
+                         : vm.pixelAudio.outputRouteLabel)
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .foregroundStyle(BeamTheme.textSecondary)
+                        .lineLimit(1)
+                    Button { vm.togglePixelAudio() } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: vm.pixelAudio.isStreaming ? "stop.fill" : "play.fill")
+                                .font(.system(size: 8.5, weight: .bold))
+                            Text(vm.pixelAudio.isStreaming ? "Stop" : (vm.pixelAudio.isConnecting ? "…" : "Stream"))
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(
+                            vm.pixelAudio.isStreaming ? BeamTheme.dangerSoft : BeamTheme.greenSoft,
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        )
+                        .foregroundStyle(vm.pixelAudio.isStreaming ? BeamTheme.danger : BeamTheme.green)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Stream Pixel 48 kHz raw PCM directly into active mixer")
+                }
+
+                // Live Pixel RX RMS Level Bar
+                let pxFill = min(1.0, max(0.0, Double(vm.pixelAudio.rxRms) * 4.2))
+                HStack(spacing: 6) {
+                    Text("RX")
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(BeamTheme.textSecondary)
+                        .frame(width: 18, alignment: .leading)
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.white.opacity(0.14))
+                        Capsule()
+                            .fill(BeamTheme.cyan)
+                            .frame(width: 90 * pxFill)
+                    }
+                    .frame(width: 90, height: 5)
+                    Spacer(minLength: 4)
+                    Text(vm.pixelAudio.statusDetail)
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(vm.pixelAudio.state == .error ? BeamTheme.orange : BeamTheme.textSecondary)
+                        .lineLimit(1)
+                }
+
+                // Pixel Independent Mix Volume Slider + Mute
+                HStack(spacing: 7) {
+                    Button { vm.togglePixelMute() } label: {
+                        Image(systemName: vm.pixelAudio.muted ? "speaker.slash.fill" : "iphone.gen3")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .frame(width: 22, height: 22)
+                            .foregroundStyle(vm.pixelAudio.muted ? BeamTheme.danger : BeamTheme.textPrimary)
+                            .background(vm.pixelAudio.muted ? BeamTheme.dangerSoft : BeamTheme.pillBg, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Mute / unmute Pixel audio mix")
+
+                    Text("Pixel Mix")
+                        .font(.system(size: 11))
+                        .frame(width: 50, alignment: .leading)
+
+                    BeamSlider(
+                        value: Binding(get: { vm.pixelAudio.gain }, set: { vm.setPixelGain($0) }),
+                        range: 0.0...1.5,
+                        step: 0.05
+                    )
+
+                    Text("\(Int((vm.pixelAudio.gain * 100).rounded()))%")
+                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .frame(width: 36, alignment: .trailing)
+                        .foregroundStyle(vm.pixelAudio.muted ? BeamTheme.danger : BeamTheme.textPrimary)
+                }
+
+                // Buffer Pills + Speaker Duplicate Toggle + Fill Readout
+                HStack(spacing: 5) {
+                    HStack(spacing: 2) {
+                        ForEach([35, 50, 80], id: \.self) { ms in
+                            Button("\(ms)ms") { vm.setPixelBufferMs(ms) }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                .padding(.horizontal, 5.5)
+                                .padding(.vertical, 2.5)
+                                .background(vm.pixelAudio.targetBufferMs == ms ? BeamTheme.accent : Color.clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .foregroundStyle(vm.pixelAudio.targetBufferMs == ms ? .white : BeamTheme.textSecondary)
+                        }
+                    }
+                    .padding(2)
+                    .background(BeamTheme.cardBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                    Button { vm.togglePixelDup() } label: {
+                        HStack(spacing: 3.5) {
+                            Image(systemName: vm.pixelAudio.duplicateOnPixel ? "speaker.wave.2.fill" : "speaker.slash")
+                                .font(.system(size: 8.5, weight: .semibold))
+                            Text("Dup")
+                                .font(.system(size: 9.5, weight: .semibold))
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(vm.pixelAudio.duplicateOnPixel ? BeamTheme.accentSoft : BeamTheme.pillBg, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .foregroundStyle(vm.pixelAudio.duplicateOnPixel ? BeamTheme.accentLight : BeamTheme.textSecondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Keep playing on Pixel speakers too (--audio-dup)")
+
+                    Spacer()
+
+                    if vm.pixelAudio.isStreaming {
+                        Text(String(format: "%.0fms · %llu drop", vm.pixelAudio.currentBufferMs, vm.pixelAudio.underruns))
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .foregroundStyle(BeamTheme.textSecondary)
+                    } else {
+                        Text("48kHz Raw")
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .foregroundStyle(BeamTheme.textSecondary)
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(BeamTheme.cardBg, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        }
+    }
+
+    // MARK: 5C. Tab 3 — Local Lossless Ethernet Stream Push (AVTransport)
+    private var pushTabView: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            // Bit-Perfect File Push Card
+            VStack(alignment: .leading, spacing: 7) {
+                HStack {
+                    Label("Bit-Perfect Stream Push", systemImage: "cable.connector.horizontal")
+                        .font(.system(size: 11.5, weight: .semibold))
+                    Spacer()
+                    Text(vm.localStreamIP)
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .foregroundStyle(BeamTheme.textSecondary)
+                }
+
+                Button { vm.chooseAndPushFile() } label: {
+                    Label("Choose FLAC / WAV / ALAC…", systemImage: "folder.fill")
+                        .font(.system(size: 11, weight: .medium))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .background(BeamTheme.accentSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .foregroundStyle(BeamTheme.accentLight)
+                }
+                .buttonStyle(.plain)
+
+                if vm.isPushActive || !vm.pushedTitle.isEmpty {
+                    HStack(spacing: 6) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(vm.pushedTitle.isEmpty ? "Ethernet Stream" : vm.pushedTitle)
+                                .font(.system(size: 11, weight: .medium))
+                                .lineLimit(1)
+                            Text("\(vm.pushedFormat) · \(vm.transportState.capitalized)")
+                                .font(.system(size: 9.5, design: .monospaced))
+                                .foregroundStyle(BeamTheme.textSecondary)
+                        }
+                        Spacer()
+                        Button { vm.togglePushPlayPause() } label: {
+                            Image(systemName: vm.transportState == "PLAYING" ? "pause.fill" : "play.fill")
+                                .font(.system(size: 11))
+                                .frame(width: 26, height: 26)
+                                .background(BeamTheme.pillBg, in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        Button { vm.returnToOpticalTV() } label: {
+                            Text("Optical")
+                                .font(.system(size: 10, weight: .semibold))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(BeamTheme.accent, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .foregroundStyle(.white)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Stop Ethernet stream & return to low-latency Optical TV")
+                    }
+                    .padding(.top, 2)
+                } else {
+                    Text("Drop any lossless file here to bypass CoreAudio & USB.")
+                        .font(.system(size: 10))
+                        .foregroundStyle(BeamTheme.textSecondary)
+                }
+            }
+            .padding(10)
+            .background(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(vm.isDropTargeted ? BeamTheme.accentSoft : BeamTheme.cardBg)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .strokeBorder(vm.isDropTargeted ? BeamTheme.accentLight : Color.white.opacity(0.13), lineWidth: 1)
+                    )
+            )
+            .onDrop(of: [.fileURL], isTargeted: $vm.isDropTargeted) { providers in
+                guard let prov = providers.first else { return false }
+                _ = prov.loadObject(ofClass: URL.self) { url, _ in
+                    if let u = url {
+                        DispatchQueue.main.async { vm.pushLocalFile(url: u) }
+                    }
+                }
+                return true
+            }
+
+            // Side-Channel TTS & Alert Card
+            VStack(alignment: .leading, spacing: 7) {
+                HStack {
+                    Label("Side-Channel Alert / TTS", systemImage: "megaphone.fill")
+                        .font(.system(size: 11.5, weight: .semibold))
+                    Spacer()
+                    Button { vm.pushChime() } label: {
+                        Label("Chime", systemImage: "bell.fill")
+                            .font(.system(size: 10, weight: .medium))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(BeamTheme.pillBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .foregroundStyle(BeamTheme.textPrimary)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                HStack(spacing: 6) {
+                    TextField(
+                        "",
+                        text: $vm.ttsText,
+                        prompt: Text("Speak on Beam (even on headphones)…").foregroundColor(BeamTheme.textSecondary.opacity(0.65))
+                    )
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 11))
+                        .foregroundStyle(BeamTheme.textPrimary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5.5)
+                        .background(Color.black.opacity(0.24), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Color.white.opacity(0.20), lineWidth: 1))
+                        .onSubmit { vm.pushTTS(vm.ttsText) }
+
+                    let canSpeak = !vm.ttsText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    Button { vm.pushTTS(vm.ttsText) } label: {
+                        Text("Speak")
+                            .font(.system(size: 11, weight: .semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(BeamTheme.accent.opacity(canSpeak ? 1.0 : 0.45), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .foregroundStyle(.white)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canSpeak)
+                }
+
+                if !vm.pushStatusNote.isEmpty {
+                    Text(vm.pushStatusNote)
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(BeamTheme.accentLight)
+                        .lineLimit(1)
+                }
+
+                HStack {
+                    Text("Auto-return to Optical TV after playback")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(BeamTheme.textSecondary)
+                    Spacer()
+                    BeamToggleSwitch(isOn: Binding(get: { vm.autoReturnToOptical }, set: { vm.setAutoReturnToOptical($0) }))
+                }
+            }
+            .padding(10)
+            .background(BeamTheme.cardBg, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        }
+    }
+
+    // MARK: 5D. Tab 4 — Hardware Stealth & Automation
+    private var hardwareTabView: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            VStack(spacing: 7) {
+                switchRow("Touch Button Lock", icon: "hand.raised.slash.fill", isOn: Binding(get: { vm.buttonsLocked }, set: { vm.setButtonLock($0) }))
+                switchRow("Status LED", icon: "lightbulb.fill", isOn: Binding(get: { vm.ledOn }, set: { vm.setLED($0) }))
+                switchRow("IR Repeater", icon: "dot.radiowaves.right", isOn: Binding(get: { vm.irRepeaterOn }, set: { vm.setIRRepeater($0) }))
+                switchRow("IR LED Feedback", icon: "sparkles", isOn: Binding(get: { vm.irLedFeedbackOn }, set: { vm.setIRLedFeedback($0) }))
+                switchRow("TV Autoplay (Optical)", icon: "play.tv", isOn: Binding(get: { vm.tvAutoplay }, set: { vm.setTVAutoplay($0) }))
+                switchRow("Capture Volume Keys", icon: "keyboard", isOn: Binding(get: { vm.captureVolumeKeys }, set: { vm.setCaptureVolumeKeys($0) }))
+                switchRow("Auto-Mute on Mac Sleep", icon: "moon.zzz.fill", isOn: Binding(get: { vm.autoMuteOnSleep }, set: { vm.setAutoMuteOnSleep($0) }))
+                switchRow("Launch at Login", icon: "power", isOn: Binding(get: { vm.launchAtLogin }, set: { vm.setLaunchAtLogin($0) }))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(BeamTheme.cardBg, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+
+            HStack(spacing: 8) {
+                Text(vm.sleepTimer.isEmpty ? "Sleep Timer" : "Sleep \(vm.sleepTimer)")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(vm.sleepTimer.isEmpty ? BeamTheme.textSecondary : BeamTheme.orange)
+                Spacer()
+                HStack(spacing: 2) {
+                    ForEach([("Off", ""), ("15m", "00:15:00"), ("30m", "00:30:00"), ("60m", "01:00:00")], id: \.0) { label, dur in
+                        let active = vm.sleepTimerMatches(dur)
+                        Button(label) { vm.setSleepTimer(dur) }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 10, weight: .medium))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3.5)
+                            .background(active ? BeamTheme.accent : Color.clear, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            .foregroundStyle(active ? .white : BeamTheme.textSecondary)
+                    }
+                }
+                .padding(2)
+                .background(BeamTheme.cardBg, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            }
+        }
+    }
+
+    private func switchRow(_ title: String, icon: String, isOn: Binding<Bool>) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: icon)
+                .font(.system(size: 11))
+                .foregroundStyle(BeamTheme.textSecondary)
+                .frame(width: 18)
+            Text(title)
+                .font(.system(size: 11.5))
+                .foregroundStyle(BeamTheme.textPrimary)
+            Spacer()
+            BeamToggleSwitch(isOn: isOn)
+        }
+    }
+
+    // MARK: 6. Footer Row
+    private var footerRow: some View {
+        HStack(spacing: 6) {
+            Text("\(vm.macAudio.spdifSampleRate / 1000)kHz/\(vm.macAudio.spdifBits)b · FW \(vm.firmware.split(separator: "-").first ?? "98.0") · \(vm.connectionModeLabel)")
+                .font(.system(size: 9.5, design: .monospaced))
+                .foregroundStyle(BeamTheme.textSecondary)
+            Spacer()
+            Button("Quit") { NSApplication.shared.terminate(nil) }
+                .buttonStyle(.plain)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(BeamTheme.textSecondary)
+        }
+    }
+}
+
+// MARK: - macOS Floating Panel (1:1 Matched with Windows BeamWin)
+
+final class BeamFloatingPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+@MainActor
+final class BeamAppDelegate: NSObject, NSApplicationDelegate {
+    private var statusItem: NSStatusItem!
+    private var panel: BeamFloatingPanel!
+    private var hostingView: NSHostingView<BeamControlCenterView>!
+    private var vm: BeamViewModel!
+    private var globalMonitor: Any?
+    private var localMonitor: Any?
+    private var suppressDismiss = false
+    private var lastStatusBarKey: String = ""
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+
+        vm = BeamViewModel()
+        vm.onStatusBarNeedsUpdate = { [weak self] in self?.updateStatusButton() }
+        vm.onLayoutSizeChanged = { [weak self] in self?.resizeAndPositionPanel(animate: false) }
+        vm.onBeginFileDialog = { [weak self] in self?.suppressDismiss = true }
+        vm.onEndFileDialog = { [weak self] in
+            self?.suppressDismiss = false
+            self?.panel.makeKeyAndOrderFront(nil)
+        }
+        vm.onOpenOutputPicker = { [weak self] in self?.showOutputPickerMenu() }
+
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        statusItem.autosaveName = "us.thisness.beam.statusitem"
+        statusItem.isVisible = true
+
+        if let btn = statusItem.button {
+            btn.action = #selector(togglePanel(_:))
+            btn.target = self
+            btn.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        }
+        updateStatusButton()
+
+        hostingView = NSHostingView(rootView: BeamControlCenterView(vm: vm))
+        hostingView.translatesAutoresizingMaskIntoConstraints = true
+        hostingView.autoresizingMask = [.width, .height]
+
+        panel = BeamFloatingPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 352, height: 420),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.appearance = NSAppearance(named: .darkAqua)
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.level = .popUpMenu
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        panel.hidesOnDeactivate = false
+
+        let container: NSView
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView(frame: NSRect(x: 0, y: 0, width: 352, height: 420))
+            glass.cornerRadius = 16
+            hostingView.frame = glass.bounds
+            glass.contentView = hostingView
+            container = glass
+        } else {
+            let vfx = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: 352, height: 420))
+            vfx.material = .hudWindow
+            vfx.state = .active
+            vfx.blendingMode = .behindWindow
+            vfx.wantsLayer = true
+            vfx.layer?.cornerRadius = 16
+            vfx.layer?.masksToBounds = true
+            hostingView.frame = vfx.bounds
+            vfx.addSubview(hostingView)
+            container = vfx
+        }
+        panel.contentView = container
+
+        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            guard let self = self, !self.suppressDismiss, self.panel.isVisible else { return }
+            if let btnWin = self.statusItem.button?.window, btnWin.frame.contains(NSEvent.mouseLocation) {
+                return
+            }
+            self.panel.orderOut(nil)
+            self.vm.setPanelOpen(false)
+        }
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
+            if event.keyCode == 53 /* Esc */, let p = self?.panel, p.isVisible {
+                p.orderOut(nil)
+                self?.vm.setPanelOpen(false)
+                return nil
+            }
+            return event
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        vm?.shutdown()
+    }
+
+    // 1:1 matched icon + tooltip with Windows TrayIconRenderer.cs / App.xaml.cs
+    private func updateStatusButton() {
+        guard let btn = statusItem?.button else { return }
+        let kind = vm.activeTrayOutputKind
+        let activeMuted = vm.activeMuted
+        let activeVol = Int(vm.activeVolume.rounded())
+        let mixActive = vm.isLiveMixActive
+
+        let outPart = vm.isLocalOutputVolumeActive
+            ? "\(vm.macAudio.defaultShortName) · \(activeMuted ? "Mute" : "\(activeVol)%")"
+            : "\(vm.roomName) · \(activeMuted ? "Mute" : "\(activeVol)%")"
+        let srcPart = (vm.link.peerOnline && vm.link.peerRole == "client" ? " · \(vm.link.peerName)" : "")
+            + (vm.pixelAudio.isStreaming ? " · Pixel" : "")
+        let tip = vm.online
+            ? "\(outPart)\(srcPart)"
+            : "Beam · Offline (\(vm.ip)) · \(outPart)\(srcPart)"
+        btn.toolTip = tip
+
+        let key = "\(kind.rawValue)|\(vm.online)|\(activeMuted)|\(vm.isPushActive)|\(mixActive)|\(activeVol)"
+        if key == lastStatusBarKey { return }
+        lastStatusBarKey = key
+
+        let img = BeamTrayIconRenderer.renderImage(
+            pointSize: 18,
+            scale: 2,
+            outputKind: kind,
+            online: vm.online,
+            muted: activeMuted,
+            pushActive: vm.isPushActive,
+            mixActive: mixActive,
+            volume: activeVol
+        )
+        btn.image = img
+        btn.imagePosition = .imageOnly
+        btn.title = ""
+        btn.appearsDisabled = false
+    }
+
+    private func buildAudioOutputMenu() -> NSMenu {
+        let menu = NSMenu()
+        let fresh = MacAudioHelper.inspect()
+        let devices = fresh.outputDevices.filter { !$0.isVirtual }
+        if devices.isEmpty {
+            let empty = NSMenuItem(title: "(No audio devices)", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            menu.addItem(empty)
+        } else {
+            for dev in devices {
+                let item = NSMenuItem(title: dev.name, action: #selector(menuSelectAudioOutput(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = dev.name
+                item.state = dev.isDefault ? .on : .off
+                menu.addItem(item)
+            }
+        }
+        return menu
+    }
+
+    private func showOutputPickerMenu() {
+        suppressDismiss = true
+        let menu = buildAudioOutputMenu()
+        if let cv = panel.contentView {
+            let loc = panel.convertPoint(fromScreen: NSEvent.mouseLocation)
+            menu.popUp(positioning: nil, at: NSPoint(x: max(12, min(loc.x - 16, cv.bounds.width - 140)), y: loc.y - 6), in: cv)
+        }
+        suppressDismiss = false
+    }
+
+    private func buildStatusContextMenu() -> NSMenu {
+        let menu = NSMenu()
+
+        let openItem = NSMenuItem(title: "Open Beam Control Center", action: #selector(menuOpenPanel), keyEquivalent: "")
+        openItem.target = self
+        menu.addItem(openItem)
+        menu.addItem(.separator())
+
+        let outputItem = NSMenuItem(title: "Audio Output (\(vm.link.peerName) + Pixel + Mac)", action: nil, keyEquivalent: "")
+        outputItem.submenu = buildAudioOutputMenu()
+        menu.addItem(outputItem)
+
+        let targetName = vm.isLocalOutputVolumeActive ? vm.macAudio.defaultShortName : vm.roomName
+        let muteItem = NSMenuItem(
+            title: vm.activeMuted ? "Unmute (\(targetName))" : "Mute (\(targetName))",
+            action: #selector(menuToggleActiveMute),
+            keyEquivalent: ""
+        )
+        muteItem.target = self
+        menu.addItem(muteItem)
+
+        let opticalItem = NSMenuItem(title: "Switch Beam to Optical TV", action: #selector(menuOpticalTv), keyEquivalent: "")
+        opticalItem.target = self
+        menu.addItem(opticalItem)
+
+        let roleName: String = {
+            switch vm.link.activeRole {
+            case .host: return "Primary"
+            case .client: return "Secondary"
+            case .idle: return "Standby"
+            }
+        }()
+        let swapItem = NSMenuItem(title: "BeamLink: Swap Roles (\(roleName))", action: #selector(menuSwapLinkRoles), keyEquivalent: "")
+        swapItem.target = self
+        menu.addItem(swapItem)
+
+        let pxTitle = vm.pixelAudio.isStreaming
+            ? "Android / Pixel: Stop Audio (\(vm.pixelAudio.transportLabel))"
+            : (vm.pixelAudio.isConnecting ? "Android / Pixel: Cancel Connect" : "Android / Pixel: Stream Audio")
+        let pxItem = NSMenuItem(title: pxTitle, action: #selector(menuTogglePixelAudio), keyEquivalent: "")
+        pxItem.target = self
+        pxItem.state = vm.pixelAudio.isStreaming ? .on : .off
+        menu.addItem(pxItem)
+
+        let presetsItem = NSMenuItem(title: "EQ Presets", action: nil, keyEquivalent: "")
+        let presetsSub = NSMenu()
+        for p in vm.presets {
+            let pi = NSMenuItem(title: p.name, action: #selector(menuApplyPreset(_:)), keyEquivalent: "")
+            pi.target = self
+            pi.representedObject = p.id
+            pi.state = (vm.activePresetId == p.id) ? .on : .off
+            presetsSub.addItem(pi)
+        }
+        presetsItem.submenu = presetsSub
+        menu.addItem(presetsItem)
+
+        let chimeItem = NSMenuItem(title: "Play Harmonic Chime", action: #selector(menuPushChime), keyEquivalent: "")
+        chimeItem.target = self
+        menu.addItem(chimeItem)
+
+        let rescanItem = NSMenuItem(title: "Rescan Network for Beam", action: #selector(menuRescanNetwork), keyEquivalent: "")
+        rescanItem.target = self
+        menu.addItem(rescanItem)
+
+        menu.addItem(.separator())
+        let quitItem = NSMenuItem(title: "Quit Beam", action: #selector(menuQuit), keyEquivalent: "q")
+        quitItem.target = self
+        menu.addItem(quitItem)
+        return menu
+    }
+
+    @objc private func menuOpenPanel() {
+        vm.setPanelOpen(true)
+        vm.refresh(full: true)
+        resizeAndPositionPanel(animate: false)
+        NSApp.activate(ignoringOtherApps: true)
+        panel.makeKeyAndOrderFront(nil)
+    }
+
+    @objc private func menuSelectAudioOutput(_ sender: NSMenuItem) {
+        if let name = sender.representedObject as? String {
+            vm.switchOutputByName(name)
+        }
+    }
+
+    @objc private func menuToggleActiveMute() { vm.toggleActiveMute() }
+    @objc private func menuOpticalTv() { vm.returnToOpticalTV() }
+    @objc private func menuSwapLinkRoles() { vm.swapLinkRoles() }
+    @objc private func menuTogglePixelAudio() { vm.togglePixelAudio() }
+
+    @objc private func menuApplyPreset(_ sender: NSMenuItem) {
+        if let pid = sender.representedObject as? String, let p = vm.presets.first(where: { $0.id == pid }) {
+            vm.applyPreset(p)
+        }
+    }
+
+    @objc private func menuPushChime() { vm.pushChime() }
+    @objc private func menuRescanNetwork() { vm.discoverSpeaker(force: true) }
+    @objc private func menuQuit() { NSApplication.shared.terminate(nil) }
+
+    private func resizeAndPositionPanel(animate: Bool) {
+        hostingView.invalidateIntrinsicContentSize()
+        hostingView.layoutSubtreeIfNeeded()
+        let fit = hostingView.fittingSize
+        let width = max(352, ceil(fit.width))
+        let height = max(260, ceil(fit.height))
+
+        let screen = statusItem.button?.window?.screen ?? NSScreen.main ?? NSScreen.screens.first!
+        let sf = screen.frame
+        let vf = screen.visibleFrame
+
+        // Anchor safely BELOW the menu bar (handles both standard and Auto-Hide menu bars without ever clipping top!)
+        let btnRect = statusItem.button?.window?.frame ?? NSRect(x: sf.maxX - 180, y: sf.maxY - 28, width: 32, height: 24)
+        let menuBarFloor = min(btnRect.minY, vf.maxY)
+        let safeTopY = min(menuBarFloor - 6, sf.maxY - 36)
+
+        let rawX = btnRect.midX - width / 2.0
+        let clampedX = max(sf.minX + 10, min(rawX, sf.maxX - width - 10))
+        let clampedY = max(vf.minY + 10, safeTopY - height)
+
+        let targetFrame = NSRect(x: clampedX.rounded(), y: clampedY.rounded(), width: width, height: height)
+        panel.setFrame(targetFrame, display: true, animate: animate)
+        if let cv = panel.contentView {
+            cv.frame = NSRect(origin: .zero, size: targetFrame.size)
+            hostingView.frame = cv.bounds
+            hostingView.needsLayout = true
+            hostingView.layoutSubtreeIfNeeded()
+        }
+    }
+
+    @objc private func togglePanel(_ sender: AnyObject?) {
+        if let ev = NSApp.currentEvent, ev.type == .rightMouseUp || ev.modifierFlags.contains(.control) {
+            if panel.isVisible {
+                panel.orderOut(nil)
+                vm.setPanelOpen(false)
+            }
+            if let btn = statusItem.button {
+                let menu = buildStatusContextMenu()
+                menu.popUp(positioning: nil, at: NSPoint(x: 0, y: btn.bounds.height + 4), in: btn)
+            }
+            return
+        }
+
+        if panel.isVisible {
+            panel.orderOut(nil)
+            vm.setPanelOpen(false)
+        } else {
+            vm.setPanelOpen(true)
+            vm.refresh(full: true)
+            resizeAndPositionPanel(animate: false)
+            NSApp.activate(ignoringOtherApps: true)
+            panel.makeKeyAndOrderFront(nil)
+        }
+    }
+}
+
+@MainActor
+private func renderMacPreview(to outDir: String) {
+    try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
+    let app = NSApplication.shared
+    app.setActivationPolicy(.prohibited)
+
+    let vm = BeamViewModel(startEngines: false)
+    vm.refresh(full: true)
+
+    // Pull live BeamLink snapshot from already-running Beam.app (:18420) if active
+    if let url = URL(string: "http://127.0.0.1:18420/beamlink"),
+       let data = try? Data(contentsOf: url),
+       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+        var snap = vm.link
+        if let m = obj["mode"] as? String, let parsed = BeamLinkMode(rawValue: m) { snap.mode = parsed }
+        if let r = obj["active_role"] as? String, let ar = BeamLinkActiveRole(rawValue: r) { snap.activeRole = ar }
+        if let ho = obj["host_output_mode"] as? String { snap.hostOutputMode = ho }
+        if let pn = obj["remote_peer"] as? String { snap.peerName = pn }
+        if let po = obj["peer_online"] as? Bool { snap.peerOnline = po }
+        if let pr = obj["peer_role"] as? String { snap.peerRole = pr }
+        if let rl = obj["route_label"] as? String { snap.activeRouteLabel = rl }
+        if let rtt = obj["rtt_ms"] as? Double { snap.rttMs = rtt }
+        if let dev = obj["output_short"] as? String { snap.activeOutDeviceShortName = dev }
+        if let sp = obj["output_is_spdif"] as? Bool { snap.isOutputtingToSpdif = sp }
+        if let sd = obj["status_detail"] as? String { snap.statusDetail = sd }
+        if let bh = obj["blackhole_ready"] as? Bool { snap.blackHoleReady = bh }
+        if let rg = obj["remote_gain"] as? Double { snap.remoteGain = rg }
+        if let tb = obj["target_buffer_ms"] as? Int { snap.targetBufferMs = tb }
+        vm.link = snap
+    }
+
+    let deadline = Date().addingTimeInterval(5.0)
+    while Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        if vm.online {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+            break
+        }
+    }
+
+    let hosting = NSHostingView(rootView: BeamControlCenterView(vm: vm))
+    let win = NSWindow(
+        contentRect: NSRect(x: -32000, y: -32000, width: 352, height: 520),
+        styleMask: [.borderless],
+        backing: .buffered,
+        defer: false
+    )
+    win.appearance = NSAppearance(named: .darkAqua)
+    win.isOpaque = false
+    win.backgroundColor = .clear
+    win.contentView = hosting
+    win.orderBack(nil)
+
+    let tabs: [(BeamTab, String)] = [
+        (.dsp, "mac_tab_dsp.png"),
+        (.link, "mac_tab_link.png"),
+        (.push, "mac_tab_push.png"),
+        (.hardware, "mac_tab_hw.png"),
+    ]
+    for (tab, fileName) in tabs {
+        vm.selectedTab = tab
+        RunLoop.main.run(until: Date().addingTimeInterval(0.12))
+        hosting.invalidateIntrinsicContentSize()
+        hosting.layoutSubtreeIfNeeded()
+        let fit = hosting.fittingSize
+        let w = max(352, ceil(fit.width))
+        let h = max(260, ceil(fit.height))
+        win.setFrame(NSRect(x: -32000, y: -32000, width: w, height: h), display: true)
+        hosting.frame = NSRect(x: 0, y: 0, width: w, height: h)
+        hosting.needsLayout = true
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.10))
+
+        let pxW = Int(w * 2)
+        let pxH = Int(h * 2)
+        if let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: pxW,
+            pixelsHigh: pxH,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) {
+            rep.size = NSSize(width: w, height: h)
+            hosting.cacheDisplay(in: hosting.bounds, to: rep)
+            if let png = rep.representation(using: .png, properties: [:]) {
+                try? png.write(to: URL(fileURLWithPath: (outDir as NSString).appendingPathComponent(fileName)))
+            }
+        }
+    }
+    win.orderOut(nil)
+    BeamTrayIconRenderer.savePreviewIcons(to: outDir)
+}
+
+@main
+struct BeamMenuBarMain {
+    static func main() {
+        let args = CommandLine.arguments
+        if let idx = args.firstIndex(of: "--render-preview"), idx + 1 < args.count {
+            let outDir = args[idx + 1]
+            MainActor.assumeIsolated {
+                renderMacPreview(to: outDir)
+            }
+            return
+        }
+        let app = NSApplication.shared
+        let delegate = BeamAppDelegate()
+        app.delegate = delegate
+        app.run()
+    }
+}

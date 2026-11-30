@@ -1,0 +1,997 @@
+<Window x:Class="BeamWin.UI.BeamWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:ui="clr-namespace:BeamWin.UI"
+        Title="Beam"
+        Width="376"
+        SizeToContent="Height"
+        ResizeMode="NoResize"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        ShowInTaskbar="False"
+        Topmost="True"
+        Background="Transparent"
+        Foreground="#F3F5F8"
+        FontFamily="Segoe UI Variable Text, Segoe UI"
+        UseLayoutRounding="True"
+        SnapsToDevicePixels="True"
+        TextOptions.TextFormattingMode="Ideal"
+        PreviewKeyDown="Window_PreviewKeyDown">
+
+    <Window.Resources>
+        <SolidColorBrush x:Key="AccentBrush" Color="#0078D4"/>
+        <SolidColorBrush x:Key="AccentLightBrush" Color="#60CDFF"/>
+        <SolidColorBrush x:Key="AccentSoftBrush" Color="#3060CDFF"/>
+        <SolidColorBrush x:Key="CardBgBrush" Color="#15FFFFFF"/>
+        <SolidColorBrush x:Key="PillBgBrush" Color="#1AFFFFFF"/>
+        <SolidColorBrush x:Key="TextPrimaryBrush" Color="#F5F7FA"/>
+        <SolidColorBrush x:Key="TextSecondaryBrush" Color="#A6B0BE"/>
+        <SolidColorBrush x:Key="DangerBrush" Color="#FF6B6B"/>
+        <SolidColorBrush x:Key="DangerSoftBrush" Color="#33FF6B6B"/>
+        <SolidColorBrush x:Key="GreenBrush" Color="#4CDF7A"/>
+        <SolidColorBrush x:Key="GreenSoftBrush" Color="#334CDF7A"/>
+        <SolidColorBrush x:Key="WhiteBrush" Color="#FFFFFF"/>
+
+        <ui:BoolToVisibilityConverter x:Key="BoolVis"/>
+        <ui:BoolToVisibilityConverter x:Key="InvBoolVis" Invert="True"/>
+
+        <ui:BoolToBrushConverter x:Key="ActivePillBg" TrueBrush="{StaticResource AccentBrush}" FalseBrush="Transparent"/>
+        <ui:BoolToBrushConverter x:Key="ActiveTabBg" TrueBrush="#28FFFFFF" FalseBrush="Transparent"/>
+        <ui:BoolToBrushConverter x:Key="ActiveTabFg" TrueBrush="{StaticResource TextPrimaryBrush}" FalseBrush="{StaticResource TextSecondaryBrush}"/>
+        <ui:BoolToBrushConverter x:Key="TogglePillBg" TrueBrush="{StaticResource AccentBrush}" FalseBrush="{StaticResource PillBgBrush}"/>
+        <ui:BoolToBrushConverter x:Key="ActiveFg" TrueBrush="{StaticResource WhiteBrush}" FalseBrush="{StaticResource TextPrimaryBrush}"/>
+        <ui:BoolToBrushConverter x:Key="OnlineBadgeBg" TrueBrush="{StaticResource AccentSoftBrush}" FalseBrush="{StaticResource DangerSoftBrush}"/>
+        <ui:BoolToBrushConverter x:Key="OnlineBadgeFg" TrueBrush="{StaticResource AccentLightBrush}" FalseBrush="{StaticResource DangerBrush}"/>
+        <ui:BoolToBrushConverter x:Key="MuteBg" TrueBrush="{StaticResource DangerSoftBrush}" FalseBrush="{StaticResource PillBgBrush}"/>
+        <ui:BoolToBrushConverter x:Key="MuteFg" TrueBrush="{StaticResource DangerBrush}" FalseBrush="{StaticResource TextPrimaryBrush}"/>
+        <ui:BoolToBrushConverter x:Key="TvBg" TrueBrush="{StaticResource AccentSoftBrush}" FalseBrush="{StaticResource PillBgBrush}"/>
+        <ui:BoolToBrushConverter x:Key="TvFg" TrueBrush="{StaticResource AccentLightBrush}" FalseBrush="{StaticResource TextPrimaryBrush}"/>
+        <ui:BoolToBrushConverter x:Key="KeepAliveBg" TrueBrush="{StaticResource GreenSoftBrush}" FalseBrush="{StaticResource PillBgBrush}"/>
+        <ui:BoolToBrushConverter x:Key="KeepAliveFg" TrueBrush="{StaticResource GreenBrush}" FalseBrush="{StaticResource TextSecondaryBrush}"/>
+        <ui:BoolToBrushConverter x:Key="DropBorderBrush" TrueBrush="{StaticResource AccentLightBrush}" FalseBrush="#22FFFFFF"/>
+        <ui:BoolToBrushConverter x:Key="DropBgBrush" TrueBrush="#2E60CDFF" FalseBrush="{StaticResource CardBgBrush}"/>
+
+        <ui:IntEqualsToBrushConverter x:Key="IntActiveBg" MatchBrush="{StaticResource AccentBrush}" NormalBrush="Transparent"/>
+        <ui:IntEqualsToBrushConverter x:Key="IntActiveFg" MatchBrush="{StaticResource WhiteBrush}" NormalBrush="{StaticResource TextSecondaryBrush}"/>
+        <ui:StringEqualsToBrushConverter x:Key="PresetActiveBg" MatchBrush="{StaticResource AccentBrush}" NormalBrush="{StaticResource PillBgBrush}"/>
+        <ui:StringEqualsToBrushConverter x:Key="PresetActiveFg" MatchBrush="{StaticResource WhiteBrush}" NormalBrush="{StaticResource TextPrimaryBrush}"/>
+        <ui:SleepMatchToBrushConverter x:Key="SleepActiveBg" MatchBrush="{StaticResource AccentBrush}" NormalBrush="Transparent"/>
+        <ui:SleepMatchToBrushConverter x:Key="SleepActiveFg" MatchBrush="{StaticResource WhiteBrush}" NormalBrush="{StaticResource TextSecondaryBrush}"/>
+
+        <!-- Clean Flat Button with typed CornerProps.Radius -->
+        <Style x:Key="FlatBtn" TargetType="Button">
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="Foreground" Value="{StaticResource TextPrimaryBrush}"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="ui:CornerProps.Radius" Value="8"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd"
+                                Background="{TemplateBinding Background}"
+                                CornerRadius="{Binding Path=(ui:CornerProps.Radius), RelativeSource={RelativeSource TemplatedParent}}"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.86"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.68"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.45"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Slim Fluent Audio Meter Bar -->
+        <Style x:Key="AudioMeterBar" TargetType="ProgressBar">
+            <Setter Property="Minimum" Value="0"/>
+            <Setter Property="Maximum" Value="1"/>
+            <Setter Property="Height" Value="5"/>
+            <Setter Property="Background" Value="#24FFFFFF"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ProgressBar">
+                        <Grid x:Name="TemplateRoot">
+                            <Border x:Name="PART_Track" Background="{TemplateBinding Background}" CornerRadius="2.5"/>
+                            <Border x:Name="PART_Indicator" Background="{TemplateBinding Foreground}" CornerRadius="2.5" HorizontalAlignment="Left"/>
+                        </Grid>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Slim Fluent Slider -->
+        <Style x:Key="FluentSlider" TargetType="Slider">
+            <Setter Property="IsMoveToPointEnabled" Value="True"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+            <Setter Property="Focusable" Value="False"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Slider">
+                        <Grid VerticalAlignment="Center" Height="20">
+                            <Border Height="4" CornerRadius="2" Background="#2EFFFFFF" VerticalAlignment="Center"/>
+                            <Track x:Name="PART_Track" VerticalAlignment="Center">
+                                <Track.DecreaseRepeatButton>
+                                    <RepeatButton Command="Slider.DecreaseLarge" Focusable="False">
+                                        <RepeatButton.Template>
+                                            <ControlTemplate TargetType="RepeatButton">
+                                                <Border Height="4" CornerRadius="2" Background="{StaticResource AccentLightBrush}" VerticalAlignment="Center"/>
+                                            </ControlTemplate>
+                                        </RepeatButton.Template>
+                                    </RepeatButton>
+                                </Track.DecreaseRepeatButton>
+                                <Track.IncreaseRepeatButton>
+                                    <RepeatButton Command="Slider.IncreaseLarge" Focusable="False">
+                                        <RepeatButton.Template>
+                                            <ControlTemplate TargetType="RepeatButton">
+                                                <Border Height="16" Background="Transparent"/>
+                                            </ControlTemplate>
+                                        </RepeatButton.Template>
+                                    </RepeatButton>
+                                </Track.IncreaseRepeatButton>
+                                <Track.Thumb>
+                                    <Thumb Cursor="Hand">
+                                        <Thumb.Template>
+                                            <ControlTemplate TargetType="Thumb">
+                                                <Grid Width="15" Height="15">
+                                                    <Ellipse Fill="#2A2F3A" Stroke="#60FFFFFF" StrokeThickness="1"/>
+                                                    <Ellipse x:Name="InnerDot" Width="8" Height="8" Fill="{StaticResource AccentLightBrush}"/>
+                                                </Grid>
+                                                <ControlTemplate.Triggers>
+                                                    <Trigger Property="IsMouseOver" Value="True">
+                                                        <Setter TargetName="InnerDot" Property="Width" Value="10"/>
+                                                        <Setter TargetName="InnerDot" Property="Height" Value="10"/>
+                                                    </Trigger>
+                                                </ControlTemplate.Triggers>
+                                            </ControlTemplate>
+                                        </Thumb.Template>
+                                    </Thumb>
+                                </Track.Thumb>
+                            </Track>
+                        </Grid>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Fluent Pill Toggle Switch -->
+        <Style x:Key="FluentSwitch" TargetType="CheckBox">
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="CheckBox">
+                        <Border x:Name="Track" Width="34" Height="18" CornerRadius="9" Background="#2AFFFFFF" BorderBrush="#35FFFFFF" BorderThickness="1">
+                            <Ellipse x:Name="Knob" Width="12" Height="12" Fill="#E5E9F0" HorizontalAlignment="Left" Margin="2,0,0,0"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="Track" Property="Background" Value="{StaticResource AccentBrush}"/>
+                                <Setter TargetName="Track" Property="BorderBrush" Value="{StaticResource AccentLightBrush}"/>
+                                <Setter TargetName="Knob" Property="HorizontalAlignment" Value="Right"/>
+                                <Setter TargetName="Knob" Property="Margin" Value="0,0,2,0"/>
+                                <Setter TargetName="Knob" Property="Fill" Value="#FFFFFF"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Compact Dark TextBox -->
+        <Style x:Key="DarkTextBox" TargetType="TextBox">
+            <Setter Property="Background" Value="#30000000"/>
+            <Setter Property="Foreground" Value="{StaticResource TextPrimaryBrush}"/>
+            <Setter Property="CaretBrush" Value="{StaticResource AccentLightBrush}"/>
+            <Setter Property="BorderBrush" Value="#33FFFFFF"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="7,4"/>
+            <Setter Property="FontSize" Value="11.5"/>
+            <Setter Property="VerticalContentAlignment" Value="Center"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="TextBox">
+                        <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="7">
+                            <ScrollViewer x:Name="PART_ContentHost" VerticalAlignment="Center" Margin="2,0"/>
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+
+    <!-- Outer padding for smooth drop shadow -->
+    <Grid Margin="12">
+        <Border x:Name="RootCard" CornerRadius="16" Background="#F2181B23" BorderBrush="#2EFFFFFF" BorderThickness="1" Padding="14,13">
+            <Border.Effect>
+                <DropShadowEffect BlurRadius="18" ShadowDepth="4" Direction="270" Color="#000000" Opacity="0.55"/>
+            </Border.Effect>
+
+            <StackPanel>
+                <!-- 1. HEADER ROW -->
+                <Grid Margin="0,0,0,10">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+
+                    <Border Grid.Column="0" Width="34" Height="34" CornerRadius="17"
+                            Background="{Binding Online, Converter={StaticResource OnlineBadgeBg}}"
+                            Margin="0,0,10,0">
+                        <TextBlock Text="{Binding HeaderGlyph}"
+                                   FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                                   FontSize="15"
+                                   Foreground="{Binding Online, Converter={StaticResource OnlineBadgeFg}}"
+                                   HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Border>
+
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                        <!-- Room Name / Inline Rename -->
+                        <StackPanel Orientation="Horizontal" Visibility="{Binding IsRenaming, Converter={StaticResource InvBoolVis}}">
+                            <TextBlock Text="{Binding RoomName}" FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" VerticalAlignment="Center"/>
+                            <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="6" Padding="5,2" Margin="4,0,0,0" Click="RenameStart_Click" ToolTip="Rename speaker">
+                                <TextBlock Text="&#xE70F;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="10" Foreground="{StaticResource TextSecondaryBrush}"/>
+                            </Button>
+                        </StackPanel>
+
+                        <StackPanel Orientation="Horizontal" Visibility="{Binding IsRenaming, Converter={StaticResource BoolVis}}">
+                            <TextBox x:Name="RenameBox" Style="{StaticResource DarkTextBox}" Width="130" Height="24"
+                                     Text="{Binding RenameDraft, UpdateSourceTrigger=PropertyChanged}"
+                                     KeyDown="RenameBox_KeyDown"/>
+                            <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="6" Background="{StaticResource AccentBrush}" Padding="8,3" Margin="5,0,0,0"
+                                    Content="OK" FontSize="10.5" FontWeight="SemiBold" Click="RenameCommit_Click"/>
+                        </StackPanel>
+
+                        <!-- Status Dot + Live Badge + IP (click to edit IP) -->
+                        <StackPanel Orientation="Horizontal" Margin="0,2,0,0" Visibility="{Binding IsEditingIp, Converter={StaticResource InvBoolVis}}">
+                            <Ellipse Width="7" Height="7" Fill="{Binding LiveBadgeBrush}" VerticalAlignment="Center" Margin="0,0,5,0"/>
+                            <TextBlock Text="{Binding HeaderSubtitle}" FontSize="10.5" Foreground="{StaticResource TextSecondaryBrush}"
+                                       TextTrimming="CharacterEllipsis" MaxWidth="225" Cursor="Hand"
+                                       ToolTip="Click to set Beam IP manually" MouseLeftButtonUp="IpEditStart_Click"/>
+                        </StackPanel>
+
+                        <StackPanel Orientation="Horizontal" Margin="0,3,0,0" Visibility="{Binding IsEditingIp, Converter={StaticResource BoolVis}}">
+                            <TextBox x:Name="IpBox" Style="{StaticResource DarkTextBox}" Width="125" Height="22"
+                                     Text="{Binding IpDraft, UpdateSourceTrigger=PropertyChanged}"
+                                     KeyDown="IpBox_KeyDown"/>
+                            <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="6" Background="{StaticResource AccentBrush}" Padding="7,2" Margin="5,0,0,0"
+                                    Content="Set" FontSize="10" FontWeight="SemiBold" Click="IpCommit_Click"/>
+                        </StackPanel>
+                    </StackPanel>
+
+                    <Button Grid.Column="2" Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="13" Width="26" Height="26"
+                            Background="{StaticResource PillBgBrush}" ToolTip="{Binding RefreshTooltip}" Click="Refresh_Click">
+                        <TextBlock Text="{Binding RefreshGlyph}" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11.5" Foreground="{StaticResource TextPrimaryBrush}"/>
+                    </Button>
+                </Grid>
+
+                <!-- 2. OUTPUT CAPSULE ROW -->
+                <Grid Margin="0,0,0,10">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+
+                    <Border Grid.Column="0" Background="{StaticResource CardBgBrush}" CornerRadius="14" Padding="3">
+                        <UniformGrid Rows="1">
+                            <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="11" Padding="6,5"
+                                    Background="{Binding IsBeamSelectedOnPc, Converter={StaticResource ActivePillBg}}"
+                                    Foreground="{Binding IsBeamSelectedOnPc, Converter={StaticResource ActiveFg}}"
+                                    Click="OutputBeam_Click" ToolTip="{Binding BeamTooltip}">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="&#xE7F5;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                                    <TextBlock Text="Beam" FontSize="11" FontWeight="Medium" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </Button>
+
+                            <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="11" Padding="6,5"
+                                    Background="{Binding IsSpeakersSelectedOnPc, Converter={StaticResource ActivePillBg}}"
+                                    Foreground="{Binding IsSpeakersSelectedOnPc, Converter={StaticResource ActiveFg}}"
+                                    Click="OutputPc_Click" ToolTip="{Binding SpeakersTooltip}">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="&#xE7F8;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                                    <TextBlock Text="PC" FontSize="11" FontWeight="Medium" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </Button>
+
+                            <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="11" Padding="6,5"
+                                    Visibility="{Binding HasHeadphones, Converter={StaticResource BoolVis}}"
+                                    Background="{Binding IsHeadphonesSelectedOnPc, Converter={StaticResource ActivePillBg}}"
+                                    Foreground="{Binding IsHeadphonesSelectedOnPc, Converter={StaticResource ActiveFg}}"
+                                    Click="OutputPhones_Click" ToolTip="{Binding HeadphonesTooltip}">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="&#xE7F6;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                                    <TextBlock Text="Phones" FontSize="11" FontWeight="Medium" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </Button>
+                        </UniformGrid>
+                    </Border>
+
+                    <Button Grid.Column="1" Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="14" Width="26" Height="28" Margin="5,0,0,0"
+                            Background="{StaticResource PillBgBrush}" Foreground="{StaticResource TextSecondaryBrush}"
+                            Click="OutputPicker_Click" ToolTip="Choose any Windows audio output device (Peer + Android follow)">
+                        <TextBlock Text="&#xE70D;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="9.5"/>
+                    </Button>
+
+                    <Button Grid.Column="2" Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="14" Width="28" Height="28" Margin="5,0,0,0"
+                            Background="{Binding IsTvSource, Converter={StaticResource TvBg}}"
+                            Foreground="{Binding IsTvSource, Converter={StaticResource TvFg}}"
+                            Click="OpticalTv_Click" ToolTip="Switch Beam to Optical TV input">
+                        <TextBlock Text="&#xE7F4;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="12"/>
+                    </Button>
+
+                    <Button Grid.Column="3" Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="14" Width="28" Height="28" Margin="5,0,0,0"
+                            Background="{Binding KeepAliveRunning, Converter={StaticResource KeepAliveBg}}"
+                            Foreground="{Binding KeepAliveRunning, Converter={StaticResource KeepAliveFg}}"
+                            Click="KeepAlive_Click" ToolTip="Toggle Optical SPDIF Keep-Alive stream">
+                        <TextBlock Text="&#xE958;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="12"/>
+                    </Button>
+                </Grid>
+
+                <!-- 3. VOLUME CONTROL CENTER CARD (Output-Aware: Sonos Beam or Active Headphones/PC) -->
+                <Border Background="{StaticResource CardBgBrush}" CornerRadius="12" Padding="10,9" Margin="0,0,0,10">
+                    <StackPanel>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="42"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+
+                            <Button Grid.Column="0" Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="13" Width="26" Height="26" Margin="0,0,8,0"
+                                    Background="{Binding ActiveMuted, Converter={StaticResource MuteBg}}"
+                                    Foreground="{Binding ActiveMuted, Converter={StaticResource MuteFg}}"
+                                    Click="Mute_Click" ToolTip="Toggle Mute">
+                                <TextBlock Text="{Binding ActiveVolumeGlyph}" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="12.5"/>
+                            </Button>
+
+                            <Slider Grid.Column="1" Style="{StaticResource FluentSlider}" Minimum="0" Maximum="100" SmallChange="1" LargeChange="5"
+                                    Value="{Binding ActiveVolume, Mode=TwoWay}"/>
+
+                            <TextBlock Grid.Column="2" Text="{Binding ActiveVolumeText}" FontFamily="Cascadia Mono, Consolas" FontSize="11.5" FontWeight="SemiBold"
+                                       HorizontalAlignment="Right" VerticalAlignment="Center" Margin="4,0,6,0"
+                                       Foreground="{Binding ActiveMuted, Converter={StaticResource MuteFg}}"/>
+
+                            <Button Grid.Column="3" Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="12" Width="24" Height="24"
+                                    Visibility="{Binding IsSonosVolumeActive, Converter={StaticResource BoolVis}}"
+                                    Background="{StaticResource PillBgBrush}" Click="Ramp_Click" ToolTip="Smooth hardware volume ramp">
+                                <TextBlock Text="&#xE9D9;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11"/>
+                            </Button>
+
+                            <Button Grid.Column="3" Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="10" Padding="7,3"
+                                    Visibility="{Binding IsLocalOutputVolumeActive, Converter={StaticResource BoolVis}}"
+                                    Background="{Binding Muted, Converter={StaticResource MuteBg}}"
+                                    Foreground="{Binding Muted, Converter={StaticResource MuteFg}}"
+                                    Click="BeamQuickMute_Click" ToolTip="Click to mute/unmute Sonos Beam">
+                                <TextBlock Text="{Binding BeamQuickLabel}" FontFamily="Cascadia Mono, Consolas" FontSize="9.5" FontWeight="SemiBold"/>
+                            </Button>
+                        </Grid>
+                        <TextBlock Text="{Binding VolumeHintText}" FontSize="9.5"
+                                   Foreground="{StaticResource TextSecondaryBrush}" Margin="2,4,0,0"
+                                   TextTrimming="CharacterEllipsis"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- 4. SEGMENTED TAB BAR (4 TABS) -->
+                <Border Background="{StaticResource CardBgBrush}" CornerRadius="13" Padding="3" Margin="0,0,0,10">
+                    <UniformGrid Rows="1" Columns="4">
+                        <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="10" Padding="0,5" Content="DSP &amp; EQ" FontSize="11" FontWeight="Medium"
+                                Background="{Binding IsDspTab, Converter={StaticResource ActiveTabBg}}"
+                                Foreground="{Binding IsDspTab, Converter={StaticResource ActiveTabFg}}" Click="TabDsp_Click"/>
+                        <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="10" Padding="0,5"
+                                Background="{Binding IsLinkTab, Converter={StaticResource ActiveTabBg}}"
+                                Foreground="{Binding IsLinkTab, Converter={StaticResource ActiveTabFg}}" Click="TabLink_Click">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock Text="Link" FontSize="11" FontWeight="Medium" VerticalAlignment="Center"/>
+                                <Ellipse Width="5.5" Height="5.5" Fill="{Binding LinkTabDotBrush}" Margin="4,0,0,0" VerticalAlignment="Center"
+                                         Visibility="{Binding ShowLinkTabDot, Converter={StaticResource BoolVis}}"/>
+                            </StackPanel>
+                        </Button>
+                        <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="10" Padding="0,5" Content="Push" FontSize="11" FontWeight="Medium"
+                                Background="{Binding IsPushTab, Converter={StaticResource ActiveTabBg}}"
+                                Foreground="{Binding IsPushTab, Converter={StaticResource ActiveTabFg}}" Click="TabPush_Click"/>
+                        <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="10" Padding="0,5" Content="Hardware" FontSize="11" FontWeight="Medium"
+                                Background="{Binding IsHardwareTab, Converter={StaticResource ActiveTabBg}}"
+                                Foreground="{Binding IsHardwareTab, Converter={StaticResource ActiveTabFg}}" Click="TabHardware_Click"/>
+                    </UniformGrid>
+                </Border>
+
+                <!-- 5A. TAB 1: DSP & EQ -->
+                <StackPanel Visibility="{Binding IsDspTab, Converter={StaticResource BoolVis}}">
+                    <!-- 5 EQ Presets -->
+                    <ItemsControl ItemsSource="{Binding Presets}" Margin="0,0,0,9">
+                        <ItemsControl.ItemsPanel>
+                            <ItemsPanelTemplate>
+                                <UniformGrid Rows="1" Columns="5"/>
+                            </ItemsPanelTemplate>
+                        </ItemsControl.ItemsPanel>
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="9"
+                                        Padding="0,6" Margin="2,0" Click="Preset_Click" DataContext="{Binding}">
+                                    <Button.Background>
+                                        <MultiBinding Converter="{StaticResource PresetActiveBg}">
+                                            <Binding Path="Id"/>
+                                            <Binding Path="DataContext.ActivePresetId" RelativeSource="{RelativeSource AncestorType=Window}"/>
+                                        </MultiBinding>
+                                    </Button.Background>
+                                    <Button.Foreground>
+                                        <MultiBinding Converter="{StaticResource PresetActiveFg}">
+                                            <Binding Path="Id"/>
+                                            <Binding Path="DataContext.ActivePresetId" RelativeSource="{RelativeSource AncestorType=Window}"/>
+                                        </MultiBinding>
+                                    </Button.Foreground>
+                                    <StackPanel HorizontalAlignment="Center">
+                                        <TextBlock Text="{Binding Glyph}" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="12" HorizontalAlignment="Center"/>
+                                        <TextBlock Text="{Binding Name}" FontSize="9.5" FontWeight="Medium" HorizontalAlignment="Center" Margin="0,2,0,0"/>
+                                    </StackPanel>
+                                </Button>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+
+                    <!-- Bass / Treble / Height Sliders -->
+                    <Border Background="{StaticResource CardBgBrush}" CornerRadius="11" Padding="10,8" Margin="0,0,0,9">
+                        <StackPanel>
+                            <Grid Margin="0,0,0,5">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="46"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="28"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Text="Bass" FontSize="11.5" VerticalAlignment="Center"/>
+                                <Slider Grid.Column="1" Style="{StaticResource FluentSlider}" Minimum="-10" Maximum="10" Value="{Binding Bass, Mode=TwoWay}"/>
+                                <TextBlock Grid.Column="2" Text="{Binding BassText}" FontFamily="Cascadia Mono, Consolas" FontSize="11" Foreground="{StaticResource TextSecondaryBrush}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                            </Grid>
+
+                            <Grid Margin="0,0,0,5">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="46"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="28"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Text="Treble" FontSize="11.5" VerticalAlignment="Center"/>
+                                <Slider Grid.Column="1" Style="{StaticResource FluentSlider}" Minimum="-10" Maximum="10" Value="{Binding Treble, Mode=TwoWay}"/>
+                                <TextBlock Grid.Column="2" Text="{Binding TrebleText}" FontFamily="Cascadia Mono, Consolas" FontSize="11" Foreground="{StaticResource TextSecondaryBrush}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                            </Grid>
+
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="46"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="28"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Text="Height" FontSize="11.5" VerticalAlignment="Center"/>
+                                <Slider Grid.Column="1" Style="{StaticResource FluentSlider}" Minimum="-10" Maximum="10" Value="{Binding HeightLevel, Mode=TwoWay}"/>
+                                <TextBlock Grid.Column="2" Text="{Binding HeightText}" FontFamily="Cascadia Mono, Consolas" FontSize="11" Foreground="{StaticResource TextSecondaryBrush}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                            </Grid>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Dialog Sync Row -->
+                    <Grid Margin="0,0,0,9">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="Dialog Sync" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center"/>
+                        <Border Grid.Column="1" Background="{StaticResource CardBgBrush}" CornerRadius="11" Padding="2">
+                            <StackPanel Orientation="Horizontal">
+                                <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="9" Padding="7,3" Content="0ms" FontFamily="Cascadia Mono, Consolas" FontSize="10" FontWeight="Medium" CommandParameter="0" Click="DialogSync_Click"
+                                        Background="{Binding DialogSync, Converter={StaticResource IntActiveBg}, ConverterParameter=0}" Foreground="{Binding DialogSync, Converter={StaticResource IntActiveFg}, ConverterParameter=0}"/>
+                                <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="9" Padding="7,3" Content="+1" FontFamily="Cascadia Mono, Consolas" FontSize="10" FontWeight="Medium" CommandParameter="1" Click="DialogSync_Click"
+                                        Background="{Binding DialogSync, Converter={StaticResource IntActiveBg}, ConverterParameter=1}" Foreground="{Binding DialogSync, Converter={StaticResource IntActiveFg}, ConverterParameter=1}"/>
+                                <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="9" Padding="7,3" Content="+2" FontFamily="Cascadia Mono, Consolas" FontSize="10" FontWeight="Medium" CommandParameter="2" Click="DialogSync_Click"
+                                        Background="{Binding DialogSync, Converter={StaticResource IntActiveBg}, ConverterParameter=2}" Foreground="{Binding DialogSync, Converter={StaticResource IntActiveFg}, ConverterParameter=2}"/>
+                                <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="9" Padding="7,3" Content="+3" FontFamily="Cascadia Mono, Consolas" FontSize="10" FontWeight="Medium" CommandParameter="3" Click="DialogSync_Click"
+                                        Background="{Binding DialogSync, Converter={StaticResource IntActiveBg}, ConverterParameter=3}" Foreground="{Binding DialogSync, Converter={StaticResource IntActiveFg}, ConverterParameter=3}"/>
+                                <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="9" Padding="7,3" Content="+4" FontFamily="Cascadia Mono, Consolas" FontSize="10" FontWeight="Medium" CommandParameter="4" Click="DialogSync_Click"
+                                        Background="{Binding DialogSync, Converter={StaticResource IntActiveBg}, ConverterParameter=4}" Foreground="{Binding DialogSync, Converter={StaticResource IntActiveFg}, ConverterParameter=4}"/>
+                                <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="9" Padding="7,3" Content="+5" FontFamily="Cascadia Mono, Consolas" FontSize="10" FontWeight="Medium" CommandParameter="5" Click="DialogSync_Click"
+                                        Background="{Binding DialogSync, Converter={StaticResource IntActiveBg}, ConverterParameter=5}" Foreground="{Binding DialogSync, Converter={StaticResource IntActiveFg}, ConverterParameter=5}"/>
+                            </StackPanel>
+                        </Border>
+                    </Grid>
+
+                    <!-- Loudness / Night / Speech Toggle Pills -->
+                    <UniformGrid Rows="1" Columns="3">
+                        <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="9" Padding="0,6.5" Margin="0,0,3,0"
+                                Background="{Binding Loudness, Converter={StaticResource TogglePillBg}}"
+                                Foreground="{Binding Loudness, Converter={StaticResource ActiveFg}}" Click="Loudness_Click">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="&#xE9E9;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="10.5" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                                <TextBlock Text="Loudness" FontSize="11" FontWeight="Medium"/>
+                            </StackPanel>
+                        </Button>
+                        <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="9" Padding="0,6.5" Margin="3,0,3,0"
+                                Background="{Binding NightMode, Converter={StaticResource TogglePillBg}}"
+                                Foreground="{Binding NightMode, Converter={StaticResource ActiveFg}}" Click="Night_Click">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="&#xE708;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="10.5" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                                <TextBlock Text="Night" FontSize="11" FontWeight="Medium"/>
+                            </StackPanel>
+                        </Button>
+                        <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="9" Padding="0,6.5" Margin="3,0,0,0"
+                                Background="{Binding SpeechEnhancement, Converter={StaticResource TogglePillBg}}"
+                                Foreground="{Binding SpeechEnhancement, Converter={StaticResource ActiveFg}}" Click="Speech_Click">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="&#xE720;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="10.5" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                                <TextBlock Text="Speech" FontSize="11" FontWeight="Medium"/>
+                            </StackPanel>
+                        </Button>
+                    </UniformGrid>
+                </StackPanel>
+
+                <!-- 5B. TAB 2: LINK (Symmetrical Low-Latency Dual-PC Audio Bridge) -->
+                <StackPanel Visibility="{Binding IsLinkTab, Converter={StaticResource BoolVis}}">
+                    <!-- Peer Status & Live Role Card -->
+                    <Border Background="{StaticResource CardBgBrush}" CornerRadius="11" Padding="10" Margin="0,0,0,9">
+                        <StackPanel>
+                            <Grid Margin="0,0,0,7">
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <Ellipse Width="7" Height="7" Fill="{Binding LinkPeerDotBrush}" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                    <TextBlock Text="{Binding LinkPeerHeader}" FontSize="11.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                </StackPanel>
+                                <TextBlock Text="{Binding LinkRouteText}" FontFamily="Cascadia Mono, Consolas" FontSize="9.5"
+                                           Foreground="{StaticResource TextSecondaryBrush}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                            </Grid>
+
+                            <Grid Margin="0,0,0,7">
+                                <Border Background="{Binding LinkRoleBadgeBg}" CornerRadius="10" Padding="8,3.5" HorizontalAlignment="Left">
+                                    <TextBlock Text="{Binding LinkRoleBadgeText}" FontSize="10" FontWeight="SemiBold" Foreground="{Binding LinkRoleBadgeFg}"/>
+                                </Border>
+                                <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="10" Background="{StaticResource AccentSoftBrush}"
+                                        Foreground="{StaticResource AccentLightBrush}" Padding="8,3.5" HorizontalAlignment="Right"
+                                        Click="LinkSwapRoles_Click" ToolTip="Swap Primary (Host) and Secondary (Client) between paired computers">
+                                    <StackPanel Orientation="Horizontal">
+                                        <TextBlock Text="&#xE8AB;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="10" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                                        <TextBlock Text="Swap Roles" FontSize="10" FontWeight="SemiBold"/>
+                                    </StackPanel>
+                                </Button>
+                            </Grid>
+
+                            <!-- Live RMS Audio Level Bar -->
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="20"/>
+                                    <ColumnDefinition Width="86"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="{Binding LinkMeterLabel}" FontFamily="Cascadia Mono, Consolas" FontSize="9.5" FontWeight="SemiBold"
+                                           Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center"/>
+                                <ProgressBar Grid.Column="1" Style="{StaticResource AudioMeterBar}" Value="{Binding LinkMeterValue, Mode=OneWay}"
+                                             Foreground="{Binding LinkMeterBrush}" VerticalAlignment="Center" Margin="2,0,8,0"/>
+                                <TextBlock Grid.Column="2" Text="{Binding LinkStatusDetail}" FontSize="9.5" Foreground="{StaticResource TextSecondaryBrush}"
+                                           TextTrimming="CharacterEllipsis" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                            </Grid>
+
+                            <!-- 1-click shortcut when on Headphones in Secondary mode -->
+                            <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="9" Background="{StaticResource AccentBrush}" Foreground="#FFFFFF"
+                                    Padding="8,4.5" Margin="0,7,0,0"
+                                    Visibility="{Binding ShowPullPeerToHeadphones, Converter={StaticResource BoolVis}}"
+                                    Click="LinkPullToPhones_Click"
+                                    ToolTip="{Binding PullPeerTooltip}">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="&#xE7F6;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="10.5" VerticalAlignment="Center" Margin="0,0,5,0"/>
+                                    <TextBlock Text="{Binding PullPeerButtonText}" FontSize="10.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </Button>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Role Mode + Host Output Routing Selector -->
+                    <Border Background="{StaticResource CardBgBrush}" CornerRadius="12" Padding="3" Margin="0,0,0,5">
+                        <UniformGrid Rows="1" Columns="4">
+                            <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="9" Padding="0,4.5" Content="Auto" FontSize="10.5" FontWeight="Medium"
+                                    CommandParameter="auto" Click="LinkMode_Click"
+                                    Background="{Binding IsLinkModeAuto, Converter={StaticResource ActivePillBg}}"
+                                    Foreground="{Binding LinkModeAutoFg}"/>
+                            <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="9" Padding="0,4.5" Content="Primary" FontSize="10.5" FontWeight="Medium"
+                                    CommandParameter="host" Click="LinkMode_Click"
+                                    Background="{Binding IsLinkModeHost, Converter={StaticResource ActivePillBg}}"
+                                    Foreground="{Binding LinkModeHostFg}"/>
+                            <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="9" Padding="0,4.5" Content="Secondary" FontSize="10.5" FontWeight="Medium"
+                                    CommandParameter="client" Click="LinkMode_Click"
+                                    Background="{Binding IsLinkModeClient, Converter={StaticResource ActivePillBg}}"
+                                    Foreground="{Binding LinkModeClientFg}"/>
+                            <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="9" Padding="0,4.5" Content="Off" FontSize="10.5" FontWeight="Medium"
+                                    CommandParameter="off" Click="LinkMode_Click"
+                                    Background="{Binding IsLinkModeOff, Converter={StaticResource ActivePillBg}}"
+                                    Foreground="{Binding LinkModeOffFg}"/>
+                        </UniformGrid>
+                    </Border>
+
+                    <Grid Margin="0,0,0,4">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="Mix Output" FontSize="10.5" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="2,0,0,0"/>
+                        <Border Grid.Column="1" Background="{StaticResource CardBgBrush}" CornerRadius="10" Padding="2">
+                            <StackPanel Orientation="Horizontal">
+                                <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="8" Padding="8,3" Content="Follow Selected" FontSize="9.5" FontWeight="Medium"
+                                        CommandParameter="follow" Click="LinkHostOutput_Click"
+                                        Background="{Binding IsHostOutputFollow, Converter={StaticResource ActivePillBg}}"
+                                        Foreground="{Binding HostOutputFollowFg}"
+                                        ToolTip="Pipe Peer + Android audio into whichever output you select (Headphones, Beam, or PC)"/>
+                                <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="8" Padding="8,3" Content="Pin Beam" FontSize="9.5" FontWeight="Medium"
+                                        CommandParameter="spdif" Click="LinkHostOutput_Click"
+                                        Background="{Binding IsHostOutputSpdif, Converter={StaticResource ActivePillBg}}"
+                                        Foreground="{Binding HostOutputSpdifFg}"
+                                        ToolTip="Always route Peer + Android audio to USB SPDIF (Sonos Beam)"/>
+                            </StackPanel>
+                        </Border>
+                    </Grid>
+                    <TextBlock Text="{Binding LinkModeHintText}" FontSize="9.5" Foreground="{StaticResource TextSecondaryBrush}" Margin="2,0,0,8" TextTrimming="CharacterEllipsis"/>
+
+                    <!-- Peer Mix Volume & Jitter Buffer Card -->
+                    <Border Background="{StaticResource CardBgBrush}" CornerRadius="11" Padding="10,8" Margin="0,0,0,9">
+                        <StackPanel>
+                            <Grid Margin="0,0,0,7">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="52"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="38"/>
+                                </Grid.ColumnDefinitions>
+                                <Button Grid.Column="0" Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="11" Width="22" Height="22" Margin="0,0,7,0"
+                                        Background="{Binding LinkRemoteMuted, Converter={StaticResource MuteBg}}"
+                                        Foreground="{Binding LinkRemoteMuted, Converter={StaticResource MuteFg}}"
+                                        Click="LinkRemoteMute_Click" ToolTip="Mute / unmute peer audio mix">
+                                    <TextBlock Text="{Binding LinkRemoteMuteGlyph}" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="10.5"/>
+                                </Button>
+                                <TextBlock Grid.Column="1" Text="Peer Mix" FontSize="11" VerticalAlignment="Center"/>
+                                <Slider Grid.Column="2" Style="{StaticResource FluentSlider}" Minimum="0" Maximum="1.5" SmallChange="0.05" LargeChange="0.1"
+                                        Value="{Binding LinkRemoteGain, Mode=TwoWay}"/>
+                                <TextBlock Grid.Column="3" Text="{Binding LinkRemoteGainText}" FontFamily="Cascadia Mono, Consolas" FontSize="10.5"
+                                           Foreground="{Binding LinkRemoteMuted, Converter={StaticResource MuteFg}}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                            </Grid>
+
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="Buffer" FontSize="11" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                <Border Grid.Column="1" Background="{StaticResource CardBgBrush}" CornerRadius="10" Padding="2">
+                                    <StackPanel Orientation="Horizontal">
+                                        <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="8" Padding="6,2.5" Content="6ms" FontFamily="Cascadia Mono, Consolas" FontSize="9.5" FontWeight="Medium" CommandParameter="6" Click="LinkBuffer_Click"
+                                                Background="{Binding LinkTargetBufferMs, Converter={StaticResource IntActiveBg}, ConverterParameter=6}" Foreground="{Binding LinkTargetBufferMs, Converter={StaticResource IntActiveFg}, ConverterParameter=6}"/>
+                                        <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="8" Padding="6,2.5" Content="10ms" FontFamily="Cascadia Mono, Consolas" FontSize="9.5" FontWeight="Medium" CommandParameter="10" Click="LinkBuffer_Click"
+                                                Background="{Binding LinkTargetBufferMs, Converter={StaticResource IntActiveBg}, ConverterParameter=10}" Foreground="{Binding LinkTargetBufferMs, Converter={StaticResource IntActiveFg}, ConverterParameter=10}"/>
+                                        <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="8" Padding="6,2.5" Content="16ms" FontFamily="Cascadia Mono, Consolas" FontSize="9.5" FontWeight="Medium" CommandParameter="16" Click="LinkBuffer_Click"
+                                                Background="{Binding LinkTargetBufferMs, Converter={StaticResource IntActiveBg}, ConverterParameter=16}" Foreground="{Binding LinkTargetBufferMs, Converter={StaticResource IntActiveFg}, ConverterParameter=16}"/>
+                                    </StackPanel>
+                                </Border>
+                                <TextBlock Grid.Column="2" Text="{Binding LinkTelemetryText}" FontFamily="Cascadia Mono, Consolas" FontSize="9.5"
+                                           Foreground="{StaticResource TextSecondaryBrush}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                            </Grid>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Android / Pixel Native WASAPI Raw-PCM Mixer Card -->
+                    <Border Background="{StaticResource CardBgBrush}" CornerRadius="11" Padding="10,8">
+                        <StackPanel>
+                            <!-- Header Row: Status Dot + Title + Route + Stream/Stop Button -->
+                            <Grid Margin="0,0,0,7">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+
+                                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                                    <Ellipse Width="7" Height="7" Fill="{Binding PixelDotBrush}" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                    <TextBlock Text="Android / Pixel" FontSize="11.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                </StackPanel>
+
+                                <TextBlock Grid.Column="1" Text="{Binding PixelRouteText}" FontFamily="Cascadia Mono, Consolas" FontSize="9.5"
+                                           Foreground="{StaticResource TextSecondaryBrush}" TextTrimming="CharacterEllipsis"
+                                           HorizontalAlignment="Right" VerticalAlignment="Center" Margin="6,0,7,0"/>
+
+                                <Button Grid.Column="2" Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="10"
+                                        Background="{Binding PixelStreamButtonBg}" Foreground="{Binding PixelStreamButtonFg}"
+                                        Padding="8,3.5" Click="PixelToggle_Click"
+                                        ToolTip="Stream Pixel 48 kHz raw PCM directly into active mixer">
+                                    <StackPanel Orientation="Horizontal">
+                                        <TextBlock Text="{Binding PixelStreamButtonGlyph}" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="9" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                                        <TextBlock Text="{Binding PixelStreamButtonText}" FontSize="10" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                    </StackPanel>
+                                </Button>
+                            </Grid>
+
+                            <!-- Live Pixel RX RMS Level Bar -->
+                            <Grid Margin="0,0,0,7">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="20"/>
+                                    <ColumnDefinition Width="90"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="RX" FontFamily="Cascadia Mono, Consolas" FontSize="9.5" FontWeight="SemiBold"
+                                           Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center"/>
+                                <ProgressBar Grid.Column="1" Style="{StaticResource AudioMeterBar}" Value="{Binding PixelMeterValue, Mode=OneWay}"
+                                             Foreground="#38D9F5" VerticalAlignment="Center" Margin="2,0,8,0"/>
+                                <TextBlock Grid.Column="2" Text="{Binding PixelStatusDetail}" FontSize="9.5" Foreground="{Binding PixelStatusFg}"
+                                           TextTrimming="CharacterEllipsis" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                            </Grid>
+
+                            <!-- Pixel Independent Mix Volume Slider + Mute -->
+                            <Grid Margin="0,0,0,7">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="52"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="38"/>
+                                </Grid.ColumnDefinitions>
+                                <Button Grid.Column="0" Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="11" Width="22" Height="22" Margin="0,0,7,0"
+                                        Background="{Binding PixelMuted, Converter={StaticResource MuteBg}}"
+                                        Foreground="{Binding PixelMuted, Converter={StaticResource MuteFg}}"
+                                        Click="PixelMute_Click" ToolTip="Mute / unmute Pixel audio mix">
+                                    <TextBlock Text="{Binding PixelMuteGlyph}" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="10.5"/>
+                                </Button>
+                                <TextBlock Grid.Column="1" Text="Pixel Mix" FontSize="11" VerticalAlignment="Center"/>
+                                <Slider Grid.Column="2" Style="{StaticResource FluentSlider}" Minimum="0" Maximum="1.5" SmallChange="0.05" LargeChange="0.1"
+                                        Value="{Binding PixelGain, Mode=TwoWay}"/>
+                                <TextBlock Grid.Column="3" Text="{Binding PixelGainText}" FontFamily="Cascadia Mono, Consolas" FontSize="10.5"
+                                           Foreground="{Binding PixelMuted, Converter={StaticResource MuteFg}}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                            </Grid>
+
+                            <!-- Buffer Pills + Speaker Duplicate Toggle + Fill Readout -->
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <Border Grid.Column="0" Background="{StaticResource CardBgBrush}" CornerRadius="10" Padding="2">
+                                    <StackPanel Orientation="Horizontal">
+                                        <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="8" Padding="5.5,2.5" Content="35ms" FontFamily="Cascadia Mono, Consolas" FontSize="9.5" FontWeight="Medium" CommandParameter="35" Click="PixelBuffer_Click"
+                                                Background="{Binding PixelTargetBufferMs, Converter={StaticResource IntActiveBg}, ConverterParameter=35}" Foreground="{Binding PixelTargetBufferMs, Converter={StaticResource IntActiveFg}, ConverterParameter=35}"/>
+                                        <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="8" Padding="5.5,2.5" Content="50ms" FontFamily="Cascadia Mono, Consolas" FontSize="9.5" FontWeight="Medium" CommandParameter="50" Click="PixelBuffer_Click"
+                                                Background="{Binding PixelTargetBufferMs, Converter={StaticResource IntActiveBg}, ConverterParameter=50}" Foreground="{Binding PixelTargetBufferMs, Converter={StaticResource IntActiveFg}, ConverterParameter=50}"/>
+                                        <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="8" Padding="5.5,2.5" Content="80ms" FontFamily="Cascadia Mono, Consolas" FontSize="9.5" FontWeight="Medium" CommandParameter="80" Click="PixelBuffer_Click"
+                                                Background="{Binding PixelTargetBufferMs, Converter={StaticResource IntActiveBg}, ConverterParameter=80}" Foreground="{Binding PixelTargetBufferMs, Converter={StaticResource IntActiveFg}, ConverterParameter=80}"/>
+                                    </StackPanel>
+                                </Border>
+
+                                <Button Grid.Column="1" Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="9"
+                                        Background="{Binding PixelDupBg}" Foreground="{Binding PixelDupFg}"
+                                        Padding="7,2.5" Margin="6,0,0,0" Click="PixelDup_Click"
+                                        ToolTip="Keep playing on Pixel speakers too (audio_dup=true)">
+                                    <StackPanel Orientation="Horizontal">
+                                        <TextBlock Text="{Binding PixelDupGlyph}" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="9" VerticalAlignment="Center" Margin="0,0,3.5,0"/>
+                                        <TextBlock Text="Dup" FontSize="9.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                    </StackPanel>
+                                </Button>
+
+                                <TextBlock Grid.Column="2" Text="{Binding PixelTelemetryText}" FontFamily="Cascadia Mono, Consolas" FontSize="9.5"
+                                           Foreground="{StaticResource TextSecondaryBrush}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                            </Grid>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+
+                <!-- 5C. TAB 3: PUSH (Lossless Stream & Side-Channel TTS/Chime) -->
+                <StackPanel Visibility="{Binding IsPushTab, Converter={StaticResource BoolVis}}">
+                    <!-- Bit-Perfect File Push Drop Card -->
+                    <Border CornerRadius="11" Padding="10" Margin="0,0,0,9"
+                            Background="{Binding IsDropTargeted, Converter={StaticResource DropBgBrush}}"
+                            BorderBrush="{Binding IsDropTargeted, Converter={StaticResource DropBorderBrush}}"
+                            BorderThickness="1"
+                            AllowDrop="True" DragEnter="DropCard_DragEnter" DragOver="DropCard_DragEnter" DragLeave="DropCard_DragLeave" Drop="DropCard_Drop">
+                        <StackPanel>
+                            <Grid Margin="0,0,0,7">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="&#xE839;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="12" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                    <TextBlock Text="Bit-Perfect Stream Push" FontSize="11.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                </StackPanel>
+                                <TextBlock Text="{Binding LocalStreamIp}" FontFamily="Cascadia Mono, Consolas" FontSize="9.5"
+                                           Foreground="{StaticResource TextSecondaryBrush}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                            </Grid>
+
+                            <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="8" Background="{StaticResource AccentSoftBrush}"
+                                    Foreground="{StaticResource AccentLightBrush}" Padding="0,6" Click="ChooseFile_Click">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="&#xE8B7;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11.5" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                    <TextBlock Text="Choose FLAC / WAV / ALAC…" FontSize="11" FontWeight="Medium"/>
+                                </StackPanel>
+                            </Button>
+
+                            <!-- Active stream controls -->
+                            <Grid Margin="0,8,0,0" Visibility="{Binding ShowPushControls, Converter={StaticResource BoolVis}}">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                                    <TextBlock Text="{Binding PushedTitle}" FontSize="11" FontWeight="Medium" TextTrimming="CharacterEllipsis"/>
+                                    <TextBlock Text="{Binding PushSubtitle}" FontFamily="Cascadia Mono, Consolas" FontSize="9.5" Foreground="{StaticResource TextSecondaryBrush}"/>
+                                </StackPanel>
+                                <Button Grid.Column="1" Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="13" Width="26" Height="26" Margin="6,0,0,0"
+                                        Background="{StaticResource PillBgBrush}" Click="PushPlayPause_Click">
+                                    <TextBlock Text="{Binding PlayPauseGlyph}" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11"/>
+                                </Button>
+                                <Button Grid.Column="2" Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="10" Background="{StaticResource AccentBrush}"
+                                        Foreground="#FFFFFF" Padding="9,4" Margin="6,0,0,0" Content="Optical" FontSize="10" FontWeight="SemiBold"
+                                        Click="OpticalTv_Click" ToolTip="Stop stream &amp; return to Optical TV"/>
+                            </Grid>
+
+                            <TextBlock Text="Drop any lossless file here to bypass Windows audio &amp; USB."
+                                       FontSize="10" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,7,0,0"
+                                       Visibility="{Binding ShowPushControls, Converter={StaticResource InvBoolVis}}"/>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Side-Channel Alert / TTS Card -->
+                    <Border Background="{StaticResource CardBgBrush}" CornerRadius="11" Padding="10">
+                        <StackPanel>
+                            <Grid Margin="0,0,0,7">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="&#xE789;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11.5" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                    <TextBlock Text="Side-Channel Alert / TTS" FontSize="11.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                </StackPanel>
+                                <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="10" Background="{StaticResource PillBgBrush}"
+                                        Padding="8,3" HorizontalAlignment="Right" Click="Chime_Click">
+                                    <StackPanel Orientation="Horizontal">
+                                        <TextBlock Text="&#xEA8F;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="10" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                                        <TextBlock Text="Chime" FontSize="10" FontWeight="Medium"/>
+                                    </StackPanel>
+                                </Button>
+                            </Grid>
+
+                            <Grid Margin="0,0,0,8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <Grid Grid.Column="0">
+                                    <TextBox x:Name="TtsBox" Style="{StaticResource DarkTextBox}" Height="26"
+                                             Text="{Binding TtsText, UpdateSourceTrigger=PropertyChanged}"
+                                             ToolTip="Speak on Beam (even on headphones)" KeyDown="TtsBox_KeyDown"/>
+                                    <TextBlock Text="Speak on Beam (even on headphones)…" FontSize="11"
+                                               Foreground="#66A6B0BE" Margin="9,0,6,0" VerticalAlignment="Center"
+                                               IsHitTestVisible="False">
+                                        <TextBlock.Style>
+                                            <Style TargetType="TextBlock">
+                                                <Setter Property="Visibility" Value="Collapsed"/>
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding Text, ElementName=TtsBox}" Value="">
+                                                        <Setter Property="Visibility" Value="Visible"/>
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </TextBlock.Style>
+                                    </TextBlock>
+                                </Grid>
+                                <Button Grid.Column="1" Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="7" Background="{StaticResource AccentBrush}"
+                                        Foreground="#FFFFFF" Padding="10,4" Margin="6,0,0,0" Content="Speak" FontSize="11" FontWeight="SemiBold"
+                                        IsEnabled="{Binding CanSpeak}" Click="Speak_Click"/>
+                            </Grid>
+
+                            <TextBlock Text="{Binding PushStatusNote}" FontSize="9.5" Foreground="{StaticResource AccentLightBrush}"
+                                       Margin="2,0,0,6" TextTrimming="CharacterEllipsis"
+                                       Visibility="{Binding ShowPushStatusNote, Converter={StaticResource BoolVis}}"/>
+
+                            <Grid>
+                                <TextBlock Text="Auto-return to Optical TV after playback" FontSize="10.5" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center"/>
+                                <CheckBox Style="{StaticResource FluentSwitch}" HorizontalAlignment="Right" IsChecked="{Binding AutoReturnToOptical, Mode=TwoWay}"/>
+                            </Grid>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+
+                <!-- 5D. TAB 4: HARDWARE STEALTH & AUTOMATION -->
+                <StackPanel Visibility="{Binding IsHardwareTab, Converter={StaticResource BoolVis}}">
+                    <Border Background="{StaticResource CardBgBrush}" CornerRadius="11" Padding="10,8" Margin="0,0,0,9">
+                        <StackPanel>
+                            <Grid Margin="0,0,0,7">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="&#xE72E;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" Width="20" VerticalAlignment="Center"/>
+                                    <TextBlock Text="Touch Button Lock" FontSize="11.5" VerticalAlignment="Center"/>
+                                </StackPanel>
+                                <CheckBox Style="{StaticResource FluentSwitch}" HorizontalAlignment="Right" IsChecked="{Binding ButtonsLocked, Mode=TwoWay}"/>
+                            </Grid>
+
+                            <Grid Margin="0,0,0,7">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="&#xEA80;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" Width="20" VerticalAlignment="Center"/>
+                                    <TextBlock Text="Status LED" FontSize="11.5" VerticalAlignment="Center"/>
+                                </StackPanel>
+                                <CheckBox Style="{StaticResource FluentSwitch}" HorizontalAlignment="Right" IsChecked="{Binding LedOn, Mode=TwoWay}"/>
+                            </Grid>
+
+                            <Grid Margin="0,0,0,7">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="&#xE701;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" Width="20" VerticalAlignment="Center"/>
+                                    <TextBlock Text="IR Repeater" FontSize="11.5" VerticalAlignment="Center"/>
+                                </StackPanel>
+                                <CheckBox Style="{StaticResource FluentSwitch}" HorizontalAlignment="Right" IsChecked="{Binding IrRepeaterOn, Mode=TwoWay}"/>
+                            </Grid>
+
+                            <Grid Margin="0,0,0,7">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="&#xE734;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" Width="20" VerticalAlignment="Center"/>
+                                    <TextBlock Text="IR LED Feedback" FontSize="11.5" VerticalAlignment="Center"/>
+                                </StackPanel>
+                                <CheckBox Style="{StaticResource FluentSwitch}" HorizontalAlignment="Right" IsChecked="{Binding IrLedFeedbackOn, Mode=TwoWay}"/>
+                            </Grid>
+
+                            <Grid Margin="0,0,0,7">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="&#xE7F4;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" Width="20" VerticalAlignment="Center"/>
+                                    <TextBlock Text="TV Autoplay (Optical)" FontSize="11.5" VerticalAlignment="Center"/>
+                                </StackPanel>
+                                <CheckBox Style="{StaticResource FluentSwitch}" HorizontalAlignment="Right" IsChecked="{Binding TvAutoplay, Mode=TwoWay}"/>
+                            </Grid>
+
+                            <Grid Margin="0,0,0,7">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="&#xE708;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" Width="20" VerticalAlignment="Center"/>
+                                    <TextBlock Text="Auto-Mute on PC Sleep" FontSize="11.5" VerticalAlignment="Center"/>
+                                </StackPanel>
+                                <CheckBox Style="{StaticResource FluentSwitch}" HorizontalAlignment="Right" IsChecked="{Binding AutoMuteOnSleep, Mode=TwoWay}"/>
+                            </Grid>
+
+                            <Grid Margin="0,0,0,7">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="&#xE765;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" Width="20" VerticalAlignment="Center"/>
+                                    <TextBlock Text="Capture Volume Keys" FontSize="11.5" VerticalAlignment="Center"/>
+                                </StackPanel>
+                                <CheckBox Style="{StaticResource FluentSwitch}" HorizontalAlignment="Right" IsChecked="{Binding CaptureVolumeKeys, Mode=TwoWay}"/>
+                            </Grid>
+
+                            <Grid>
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="&#xE7E8;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" Width="20" VerticalAlignment="Center"/>
+                                    <TextBlock Text="Start with Windows" FontSize="11.5" VerticalAlignment="Center"/>
+                                </StackPanel>
+                                <CheckBox Style="{StaticResource FluentSwitch}" HorizontalAlignment="Right" IsChecked="{Binding StartWithWindows, Mode=TwoWay}"/>
+                            </Grid>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Sleep Timer Row -->
+                    <Grid>
+                        <TextBlock Text="{Binding SleepTimerLabel}" FontSize="11.5" Foreground="{Binding SleepTimerLabelBrush}" VerticalAlignment="Center"/>
+                        <Border Background="{StaticResource CardBgBrush}" CornerRadius="11" Padding="2" HorizontalAlignment="Right">
+                            <StackPanel Orientation="Horizontal">
+                                <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="9" Padding="8,3.5" Content="Off" FontSize="10" FontWeight="Medium" CommandParameter="" Click="SleepTimer_Click"
+                                        Background="{Binding SleepTimer, Converter={StaticResource SleepActiveBg}, ConverterParameter=''}" Foreground="{Binding SleepTimer, Converter={StaticResource SleepActiveFg}, ConverterParameter=''}"/>
+                                <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="9" Padding="8,3.5" Content="15m" FontSize="10" FontWeight="Medium" CommandParameter="00:15:00" Click="SleepTimer_Click"
+                                        Background="{Binding SleepTimer, Converter={StaticResource SleepActiveBg}, ConverterParameter=00:15:00}" Foreground="{Binding SleepTimer, Converter={StaticResource SleepActiveFg}, ConverterParameter=00:15:00}"/>
+                                <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="9" Padding="8,3.5" Content="30m" FontSize="10" FontWeight="Medium" CommandParameter="00:30:00" Click="SleepTimer_Click"
+                                        Background="{Binding SleepTimer, Converter={StaticResource SleepActiveBg}, ConverterParameter=00:30:00}" Foreground="{Binding SleepTimer, Converter={StaticResource SleepActiveFg}, ConverterParameter=00:30:00}"/>
+                                <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="9" Padding="8,3.5" Content="60m" FontSize="10" FontWeight="Medium" CommandParameter="01:00:00" Click="SleepTimer_Click"
+                                        Background="{Binding SleepTimer, Converter={StaticResource SleepActiveBg}, ConverterParameter=01:00:00}" Foreground="{Binding SleepTimer, Converter={StaticResource SleepActiveFg}, ConverterParameter=01:00:00}"/>
+                            </StackPanel>
+                        </Border>
+                    </Grid>
+                </StackPanel>
+
+                <!-- 6. FOOTER ROW -->
+                <Grid Margin="0,10,0,0">
+                    <TextBlock Text="{Binding FooterTelemetry}" FontFamily="Cascadia Mono, Consolas" FontSize="9.5"
+                               Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center"/>
+                    <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="6" Content="Quit" FontSize="10.5" FontWeight="Medium"
+                            Foreground="{StaticResource TextSecondaryBrush}" Padding="6,2" HorizontalAlignment="Right" Click="Quit_Click"/>
+                </Grid>
+            </StackPanel>
+        </Border>
+    </Grid>
+</Window>

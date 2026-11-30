@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.BeamPixel" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="colorPrimary">@color/beam_accent</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="colorSecondary">@color/beam_accent_light</item>
+        <item name="android:windowBackground">@color/beam_bg</item>
+        <item name="android:statusBarColor">@color/beam_bg</item>
+        <item name="android:navigationBarColor">@color/beam_bg</item>
+    </style>
+
+    <style name="Theme.BeamPixel.Transparent" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowContentOverlay">@null</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:backgroundDimEnabled">false</item>
+    </style>
+</resources>

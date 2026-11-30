@@ -1,0 +1,24 @@
+* text=auto
+
+# Keep Unix scripts & macOS/Android sources LF regardless of checkout OS
+*.sh text eol=lf
+macos/cli/sonos-beam text eol=lf
+*.plist text eol=lf
+*.swift text eol=lf
+*.c text eol=lf
+*.lua text eol=lf
+*.kt text eol=lf
+*.kts text eol=lf
+*.gradle text eol=lf
+*.properties text eol=lf
+*.xml text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+
+# Windows scripts
+*.ps1 text eol=crlf
+
+# Binary assets
+*.ico binary
+*.png binary
+*.jar binary

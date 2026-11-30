@@ -1,0 +1,1376 @@
+#!/usr/bin/env python3
+"""
+sonos-beam — Zero-Sonos-App Low-Latency Switcher & Local UPnP Controller for macOS + Sonos Beam.
+
+Controls both halves of the chain:
+  1. macOS CoreAudio / SwitchAudioSource -> locks USB SPDIF Adapter to 48 kHz / 24-bit Stereo LPCM
+  2. Sonos Beam local LAN UPnP SOAP (port 1400) -> switches to TV/Optical (x-sonos-htastream:spdif),
+     ungroups multi-room delay, locks TV Dialog Sync = 0ms, controls volume/mute/Night/Speech/Autoplay.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import ctypes
+import http.client
+import http.server
+import ipaddress
+import json
+import math
+import os
+import re
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+CONFIG_DIR = Path.home() / ".config" / "sonos-beam"
+CONFIG_FILE = CONFIG_DIR / "config.json"
+KEEPALIVE_PID_FILE = CONFIG_DIR / "keepalive.pid"
+KEEPALIVE_BIN = Path.home() / ".local" / "bin" / "sonos-spdif-keepalive"
+SWITCH_AUDIO = shutil.which("SwitchAudioSource") or "/opt/homebrew/bin/SwitchAudioSource"
+
+DEFAULT_SPDIF_NAME = "USB SPDIF Adapter"
+DEFAULT_SPEAKERS_NAME = "MacBook Pro Speakers"
+DEFAULT_MIC_NAME = "MacBook Pro Microphone"
+
+HT_AUDIO_IN_MAP = {
+    0: "No Input / Disconnected",
+    2: "Stereo PCM 2.0",
+    7: "Dolby Digital 2.0",
+    18: "Dolby Digital 5.1",
+    21: "Not Listening (Other Source Active)",
+    22: "Silence / No Optical Signal",
+    33554434: "Stereo PCM 2.0 (eARC)",
+    33554450: "Dolby Digital 5.1 (eARC)",
+    33554454: "Silence (eARC)",
+    50331650: "Multichannel PCM 5.1",
+    50331654: "Multichannel PCM 7.1",
+    67108866: "Dolby Digital Plus 2.0",
+    67108882: "Dolby Digital Plus 5.1",
+    83886098: "Dolby Atmos (DD+)",
+    100663314: "Dolby TrueHD",
+    117440530: "Dolby Atmos (TrueHD)",
+    134217746: "Dolby MAT 2.0",
+    150994962: "Dolby Atmos (MAT)",
+}
+
+
+# ---------------------------------------------------------------------------
+# Config persistence
+# ---------------------------------------------------------------------------
+
+def load_config() -> dict:
+    try:
+        if CONFIG_FILE.exists():
+            return json.loads(CONFIG_FILE.read_text())
+    except Exception:
+        pass
+    return {}
+
+
+def save_config(cfg: dict) -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    CONFIG_FILE.write_text(json.dumps(cfg, indent=2) + "\n")
+
+
+# ---------------------------------------------------------------------------
+# macOS CoreAudio helpers (ctypes)
+# ---------------------------------------------------------------------------
+
+class AudioObjectPropertyAddress(ctypes.Structure):
+    _fields_ = [
+        ("mSelector", ctypes.c_uint32),
+        ("mScope", ctypes.c_uint32),
+        ("mElement", ctypes.c_uint32),
+    ]
+
+
+class AudioStreamBasicDescription(ctypes.Structure):
+    _fields_ = [
+        ("mSampleRate", ctypes.c_double),
+        ("mFormatID", ctypes.c_uint32),
+        ("mFormatFlags", ctypes.c_uint32),
+        ("mBytesPerPacket", ctypes.c_uint32),
+        ("mFramesPerPacket", ctypes.c_uint32),
+        ("mBytesPerFrame", ctypes.c_uint32),
+        ("mChannelsPerFrame", ctypes.c_uint32),
+        ("mBitsPerChannel", ctypes.c_uint32),
+        ("mReserved", ctypes.c_uint32),
+    ]
+
+
+_ca = None
+_cf = None
+
+
+def _load_coreaudio():
+    global _ca, _cf
+    if _ca is None:
+        _ca = ctypes.CDLL("/System/Library/Frameworks/CoreAudio.framework/CoreAudio")
+        _cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        _cf.CFStringGetCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]
+        _cf.CFStringGetCString.restype = ctypes.c_bool
+        _cf.CFRelease.argtypes = [ctypes.c_void_p]
+    return _ca, _cf
+
+
+def _fourcc(s: str) -> int:
+    return struct.unpack(">I", s.encode("ascii"))[0]
+
+
+def _ca_get_u32(obj: int, sel: str, scope: str, elem: int = 0):
+    ca, _ = _load_coreaudio()
+    addr = AudioObjectPropertyAddress(_fourcc(sel), _fourcc(scope), elem)
+    val = ctypes.c_uint32(0)
+    sz = ctypes.c_uint32(4)
+    if ca.AudioObjectGetPropertyData(obj, ctypes.byref(addr), 0, None, ctypes.byref(sz), ctypes.byref(val)) == 0:
+        return val.value
+    return None
+
+
+def _ca_get_f64(obj: int, sel: str, scope: str, elem: int = 0):
+    ca, _ = _load_coreaudio()
+    addr = AudioObjectPropertyAddress(_fourcc(sel), _fourcc(scope), elem)
+    val = ctypes.c_double(0.0)
+    sz = ctypes.c_uint32(8)
+    if ca.AudioObjectGetPropertyData(obj, ctypes.byref(addr), 0, None, ctypes.byref(sz), ctypes.byref(val)) == 0:
+        return val.value
+    return None
+
+
+def _ca_get_cfstr(obj: int, sel: str, scope: str, elem: int = 0):
+    ca, cf = _load_coreaudio()
+    addr = AudioObjectPropertyAddress(_fourcc(sel), _fourcc(scope), elem)
+    ref = ctypes.c_void_p(0)
+    sz = ctypes.c_uint32(ctypes.sizeof(ctypes.c_void_p))
+    if ca.AudioObjectGetPropertyData(obj, ctypes.byref(addr), 0, None, ctypes.byref(sz), ctypes.byref(ref)) != 0 or not ref.value:
+        return None
+    buf = ctypes.create_string_buffer(512)
+    ok = cf.CFStringGetCString(ref, buf, 512, 0x08000100)
+    cf.CFRelease(ref)
+    return buf.value.decode("utf-8", errors="replace") if ok else None
+
+
+def list_output_devices() -> list[dict]:
+    ca, _ = _load_coreaudio()
+    addr = AudioObjectPropertyAddress(_fourcc("dev#"), _fourcc("glob"), 0)
+    sz = ctypes.c_uint32(0)
+    if ca.AudioObjectGetPropertyDataSize(1, ctypes.byref(addr), 0, None, ctypes.byref(sz)) != 0:
+        return []
+    n = sz.value // 4
+    devs = (ctypes.c_uint32 * n)()
+    ca.AudioObjectGetPropertyData(1, ctypes.byref(addr), 0, None, ctypes.byref(sz), devs)
+    def_out = _ca_get_u32(1, "dOut", "glob")
+    results = []
+    for d in devs:
+        saddr = AudioObjectPropertyAddress(_fourcc("stm#"), _fourcc("outp"), 0)
+        ssz = ctypes.c_uint32(0)
+        if ca.AudioObjectGetPropertyDataSize(d, ctypes.byref(saddr), 0, None, ctypes.byref(ssz)) != 0 or ssz.value == 0:
+            continue
+        stms = (ctypes.c_uint32 * (ssz.value // 4))()
+        ca.AudioObjectGetPropertyData(d, ctypes.byref(saddr), 0, None, ctypes.byref(ssz), stms)
+        pfmt = AudioStreamBasicDescription()
+        psz = ctypes.c_uint32(ctypes.sizeof(pfmt))
+        paddr = AudioObjectPropertyAddress(_fourcc("pft "), _fourcc("glob"), 0)
+        ca.AudioObjectGetPropertyData(stms[0], ctypes.byref(paddr), 0, None, ctypes.byref(psz), ctypes.byref(pfmt))
+        sr = _ca_get_f64(d, "nsrt", "glob") or 48000.0
+        dev_lat = _ca_get_u32(d, "ltnc", "outp") or 0
+        stm_lat = _ca_get_u32(stms[0], "ltnc", "glob") or 0
+        safe_off = _ca_get_u32(d, "saft", "outp") or 0
+        buf_sz = _ca_get_u32(d, "fsiz", "outp") or 512
+        results.append({
+            "id": int(d),
+            "stream_id": int(stms[0]),
+            "name": _ca_get_cfstr(d, "lnam", "glob") or "",
+            "uid": _ca_get_cfstr(d, "uid ", "glob") or "",
+            "is_default": (d == def_out),
+            "running": bool(_ca_get_u32(d, "gone", "glob")),
+            "muted": bool(_ca_get_u32(d, "mute", "outp", 0) or 0),
+            "sample_rate": sr,
+            "bits": int(pfmt.mBitsPerChannel),
+            "channels": int(pfmt.mChannelsPerFrame),
+            "format_id": struct.pack(">I", pfmt.mFormatID).decode("ascii", errors="replace"),
+            "hw_latency_ms": round((dev_lat + stm_lat + safe_off) / sr * 1000.0, 2),
+            "total_latency_ms": round((dev_lat + stm_lat + safe_off + buf_sz) / sr * 1000.0, 2),
+            "buffer_frames": int(buf_sz),
+        })
+    return results
+
+
+def find_spdif_device(preferred_name: str = DEFAULT_SPDIF_NAME):
+    devs = list_output_devices()
+    for d in devs:
+        if d["name"] == preferred_name:
+            return d
+    for d in devs:
+        if "spdif" in d["name"].lower() or "optical" in d["name"].lower() or "cubilux" in d["name"].lower():
+            return d
+    return None
+
+
+def configure_spdif_device(dev_name: str = DEFAULT_SPDIF_NAME, sample_rate: float = 48000.0, bits: int = 24) -> dict:
+    dev = find_spdif_device(dev_name)
+    if not dev:
+        return {"ok": False, "error": f"Audio device '{dev_name}' not connected"}
+
+    # 1. Switch default output & system output via SwitchAudioSource
+    if os.path.exists(SWITCH_AUDIO):
+        subprocess.run([SWITCH_AUDIO, "-t", "output", "-s", dev["name"]], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run([SWITCH_AUDIO, "-t", "system", "-s", dev["name"]], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    ca, _ = _load_coreaudio()
+    # 2. Ensure unmuted
+    maddr = AudioObjectPropertyAddress(_fourcc("mute"), _fourcc("outp"), 0)
+    if ca.AudioObjectHasProperty(dev["id"], ctypes.byref(maddr)):
+        unmute = ctypes.c_uint32(0)
+        ca.AudioObjectSetPropertyData(dev["id"], ctypes.byref(maddr), 0, None, 4, ctypes.byref(unmute))
+
+    # 3. Lock physical stream format to mixable 48 kHz / 24-bit signed integer packed LPCM (flags=0xc)
+    s = dev["stream_id"]
+    paddr = AudioObjectPropertyAddress(_fourcc("pft#"), _fourcc("glob"), 0)
+    sz = ctypes.c_uint32(0)
+    if ca.AudioObjectGetPropertyDataSize(s, ctypes.byref(paddr), 0, None, ctypes.byref(sz)) == 0 and sz.value > 0:
+        raw = (ctypes.c_ubyte * sz.value)()
+        ca.AudioObjectGetPropertyData(s, ctypes.byref(paddr), 0, None, ctypes.byref(sz), raw)
+        raw_bytes = bytes(raw)
+        chosen = None
+        for target_bits in (bits, 16):
+            for i in range(0, len(raw_bytes), 40):
+                sr, fid, flags, bpp, fpp, bpf, ch, bpc, res = struct.unpack("<dIIIIIIII", raw_bytes[i:i + 40])
+                if sr == sample_rate and fid == _fourcc("lpcm") and ch == 2 and bpc == target_bits and (flags & 0x40) == 0:
+                    chosen = AudioStreamBasicDescription(sr, fid, flags, bpp, fpp, bpf, ch, bpc, res)
+                    break
+            if chosen:
+                break
+        if chosen:
+            set_addr = AudioObjectPropertyAddress(_fourcc("pft "), _fourcc("glob"), 0)
+            ca.AudioObjectSetPropertyData(s, ctypes.byref(set_addr), 0, None, ctypes.sizeof(chosen), ctypes.byref(chosen))
+
+    # 4. Also explicitly set nominal sample rate
+    sr_addr = AudioObjectPropertyAddress(_fourcc("nsrt"), _fourcc("glob"), 0)
+    sr_val = ctypes.c_double(sample_rate)
+    ca.AudioObjectSetPropertyData(dev["id"], ctypes.byref(sr_addr), 0, None, 8, ctypes.byref(sr_val))
+
+    updated = find_spdif_device(dev["name"]) or dev
+    return {"ok": True, "device": updated}
+
+
+def switch_macos_output(target_name: str) -> dict:
+    devs = list_output_devices()
+    match = None
+    for d in devs:
+        if d["name"].lower() == target_name.lower():
+            match = d
+            break
+    if not match:
+        for d in devs:
+            if target_name.lower() in d["name"].lower():
+                match = d
+                break
+    if not match:
+        return {"ok": False, "error": f"Output '{target_name}' not found", "available": [d["name"] for d in devs]}
+    if os.path.exists(SWITCH_AUDIO):
+        subprocess.run([SWITCH_AUDIO, "-t", "output", "-s", match["name"]], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run([SWITCH_AUDIO, "-t", "system", "-s", match["name"]], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return {"ok": True, "device": match["name"]}
+
+
+# ---------------------------------------------------------------------------
+# Sonos UPnP / SOAP local LAN client (Port 1400, zero cloud / zero app)
+# ---------------------------------------------------------------------------
+
+def _get_lan_interfaces() -> list[tuple[str, str, str]]:
+    """Return [(iface, ip, netmask_hex_or_dotted)] for active en* IPv4 interfaces."""
+    out = subprocess.check_output(["/sbin/ifconfig"]).decode("utf-8", errors="ignore")
+    res = []
+    cur = None
+    for line in out.splitlines():
+        if not line.startswith("\t") and ":" in line:
+            cur = line.split(":")[0]
+        elif cur and cur.startswith("en") and "\tinet " in line:
+            m = re.search(r"inet (\d+\.\d+\.\d+\.\d+)\s+netmask\s+(0x[0-9a-fA-F]+|\d+\.\d+\.\d+\.\d+)", line)
+            if m and not m.group(1).startswith("169.254."):
+                ip = m.group(1)
+                nm = m.group(2)
+                if nm.startswith("0x"):
+                    nm_int = int(nm, 16)
+                    nm = socket.inet_ntoa(struct.pack(">I", nm_int))
+                res.append((cur, ip, nm))
+    return res
+
+
+def _iface_for_ip(target_ip: str) -> str | None:
+    """Find the local en* interface whose subnet contains target_ip (handles scoped/no-gateway Ethernet links)."""
+    try:
+        t = ipaddress.ip_address(target_ip)
+    except ValueError:
+        return None
+    for iface, local_ip, nm in _get_lan_interfaces():
+        try:
+            net = ipaddress.ip_network(f"{local_ip}/{nm}", strict=False)
+            if t in net:
+                return iface
+        except ValueError:
+            pass
+    return None
+
+
+class _BoundHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, host, port=1400, timeout=3.0, iface=None):
+        super().__init__(host, port=port, timeout=timeout)
+        self._iface = iface
+
+    def connect(self):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(self.timeout)
+        if self._iface:
+            try:
+                s.setsockopt(socket.IPPROTO_IP, 25, socket.if_nametoindex(self._iface))  # macOS IP_BOUND_IF
+            except OSError:
+                pass
+        s.connect((self.host, self.port))
+        self.sock = s
+
+
+def _http_request(ip: str, method: str, path: str, body: bytes | None = None, headers: dict | None = None, timeout: float = 3.0) -> tuple[int, str]:
+    iface = _iface_for_ip(ip)
+    conn = _BoundHTTPConnection(ip, 1400, timeout=timeout, iface=iface)
+    try:
+        conn.request(method, path, body=body, headers=headers or {})
+        resp = conn.getresponse()
+        data = resp.read().decode("utf-8", errors="replace")
+        return resp.status, data
+    finally:
+        conn.close()
+
+
+def fetch_sonos_device_info(ip: str, timeout: float = 1.5) -> dict | None:
+    try:
+        status, txt = _http_request(ip, "GET", "/xml/device_description.xml", timeout=timeout)
+        if status != 200 or "Sonos" not in txt:
+            return None
+        root = ET.fromstring(txt)
+        ns = {"d": "urn:schemas-upnp-org:device-1-0"}
+        def ft(tag):
+            el = root.find(f".//d:{tag}", ns)
+            return el.text.strip() if (el is not None and el.text) else ""
+        udn = ft("UDN")
+        rincon = udn.replace("uuid:", "") if udn.startswith("uuid:") else udn
+        return {
+            "ip": ip,
+            "room": ft("roomName"),
+            "model": ft("modelName"),
+            "model_number": ft("modelNumber"),
+            "rincon": rincon,
+            "is_soundbar": any(k in ft("modelName").lower() for k in ("beam", "arc", "ray", "playbar", "playbase")),
+        }
+    except Exception:
+        return None
+
+
+def discover_sonos_speakers(subnet_override: str | None = None, quick: bool = False) -> list[dict]:
+    found_ips = set()
+    speakers = []
+
+    # 1. Interface-bound SSDP on every active en* LAN interface (bypasses Tailscale utun multicast hijack)
+    ifaces = _get_lan_interfaces()
+    ssdp_msg = (
+        "M-SEARCH * HTTP/1.1\r\n"
+        "HOST: 239.255.255.250:1900\r\n"
+        "MAN: \"ssdp:discover\"\r\n"
+        "MX: 1\r\n"
+        "ST: urn:schemas-upnp-org:device:ZonePlayer:1\r\n\r\n"
+    ).encode()
+    for iface, local_ip, _ in ifaces:
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                s.setsockopt(socket.IPPROTO_IP, 25, socket.if_nametoindex(iface))  # macOS IP_BOUND_IF
+            except OSError:
+                pass
+            s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(local_ip))
+            s.bind(("0.0.0.0", 0))
+            s.settimeout(1.5)
+            s.sendto(ssdp_msg, ("239.255.255.250", 1900))
+            t_end = time.time() + 1.5
+            while time.time() < t_end:
+                try:
+                    data, addr = s.recvfrom(4096)
+                    if b"Sonos" in data or b"ZonePlayer" in data:
+                        found_ips.add(addr[0])
+                except socket.timeout:
+                    break
+            s.close()
+        except Exception:
+            pass
+
+    # 2. If SSDP found nothing (or explicit subnet scan), scan port 1400 across LAN subnet(s)
+    if not found_ips and not quick:
+        targets = []
+        if subnet_override:
+            net = ipaddress.ip_network(subnet_override, strict=False)
+            targets = [str(h) for h in net.hosts()]
+        else:
+            for _, local_ip, nm in ifaces:
+                net = ipaddress.ip_network(f"{local_ip}/{nm}", strict=False)
+                # Cap scan to /22 (1022 hosts) so it finishes in ~1.2s
+                if net.num_addresses <= 1024:
+                    targets.extend(str(h) for h in net.hosts() if str(h) != local_ip)
+                else:
+                    net24 = ipaddress.ip_network(f"{local_ip}/24", strict=False)
+                    targets.extend(str(h) for h in net24.hosts() if str(h) != local_ip)
+
+        def probe1400(ip):
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.settimeout(0.25)
+            try:
+                ifc = _iface_for_ip(ip)
+                if ifc:
+                    try:
+                        s.setsockopt(socket.IPPROTO_IP, 25, socket.if_nametoindex(ifc))
+                    except OSError:
+                        pass
+                if s.connect_ex((ip, 1400)) == 0:
+                    return ip
+            except Exception:
+                pass
+            finally:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+            return None
+
+        if targets:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=192) as ex:
+                for hit in ex.map(probe1400, targets):
+                    if hit:
+                        found_ips.add(hit)
+
+    for ip in sorted(found_ips):
+        info = fetch_sonos_device_info(ip, timeout=1.5)
+        if info:
+            speakers.append(info)
+
+    # Sort so Beam / soundbars come first
+    speakers.sort(key=lambda d: (0 if "beam" in d["model"].lower() else (1 if d["is_soundbar"] else 2), d["room"]))
+    return speakers
+
+
+def resolve_beam(explicit_ip: str | None = None, allow_scan: bool = True) -> dict | None:
+    cfg = load_config()
+    if explicit_ip:
+        info = fetch_sonos_device_info(explicit_ip, timeout=2.0)
+        if info:
+            cfg["beam_ip"] = info["ip"]
+            cfg["beam_rincon"] = info["rincon"]
+            cfg["beam_room"] = info["room"]
+            cfg["beam_model"] = info["model"]
+            save_config(cfg)
+            return info
+        return None
+
+    cached_ip = cfg.get("beam_ip")
+    if cached_ip:
+        info = fetch_sonos_device_info(cached_ip, timeout=1.0)
+        if info:
+            return info
+
+    if not allow_scan:
+        return None
+
+    speakers = discover_sonos_speakers(quick=False)
+    if speakers:
+        beam = speakers[0]
+        cfg["beam_ip"] = beam["ip"]
+        cfg["beam_rincon"] = beam["rincon"]
+        cfg["beam_room"] = beam["room"]
+        cfg["beam_model"] = beam["model"]
+        save_config(cfg)
+        return beam
+    return None
+
+
+def soap_call(ip: str, path: str, service: str, action: str, body: str = "", timeout: float = 3.0) -> dict:
+    payload = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
+        's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">'
+        "<s:Body>"
+        f'<u:{action} xmlns:u="urn:schemas-upnp-org:service:{service}:1">'
+        f"{body}"
+        f"</u:{action}>"
+        "</s:Body></s:Envelope>"
+    ).encode("utf-8")
+    status, xml_text = _http_request(
+        ip,
+        "POST",
+        path,
+        body=payload,
+        headers={
+            "Content-Type": 'text/xml; charset="utf-8"',
+            "SOAPACTION": f'"urn:schemas-upnp-org:service:{service}:1#{action}"',
+        },
+        timeout=timeout,
+    )
+    if status >= 400:
+        raise RuntimeError(f"SOAP HTTP {status}: {xml_text[:200]}")
+    root = ET.fromstring(xml_text)
+    out = {}
+    for el in root.iter():
+        tag = el.tag.split("}")[-1]
+        if el.text is not None and el.text.strip():
+            out[tag] = el.text.strip()
+    return out
+
+
+def beam_get_status(beam: dict) -> dict:
+    ip = beam["ip"]
+    st = dict(beam)
+    try:
+        ti = soap_call(ip, "/MediaRenderer/AVTransport/Control", "AVTransport", "GetTransportInfo", "<InstanceID>0</InstanceID>")
+        mi = soap_call(ip, "/MediaRenderer/AVTransport/Control", "AVTransport", "GetMediaInfo", "<InstanceID>0</InstanceID>")
+        vol = soap_call(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "GetVolume", "<InstanceID>0</InstanceID><Channel>Master</Channel>")
+        mute = soap_call(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "GetMute", "<InstanceID>0</InstanceID><Channel>Master</Channel>")
+        zi = soap_call(ip, "/DeviceProperties/Control", "DeviceProperties", "GetZoneInfo")
+
+        ht_code = int(zi.get("HTAudioIn", "-1")) if zi.get("HTAudioIn", "").lstrip("-").isdigit() else -1
+        st.update({
+            "transport_state": ti.get("CurrentTransportState", "?"),
+            "current_uri": mi.get("CurrentURI", ""),
+            "is_tv_input": mi.get("CurrentURI", "").startswith("x-sonos-htastream:"),
+            "volume": int(vol.get("CurrentVolume", "0")),
+            "muted": mute.get("CurrentMute", "0") == "1",
+            "ht_audio_in_code": ht_code,
+            "ht_audio_in": HT_AUDIO_IN_MAP.get(ht_code, f"Unknown ({ht_code})"),
+        })
+        for eq_name, key in [("AudioDelay", "tv_dialog_sync"), ("NightMode", "night_mode"), ("DialogLevel", "speech_enhancement")]:
+            try:
+                eq = soap_call(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "GetEQ", f"<InstanceID>0</InstanceID><EQType>{eq_name}</EQType>")
+                val = int(eq.get("CurrentValue", "0"))
+                st[key] = val if key == "tv_dialog_sync" else bool(val)
+            except Exception:
+                pass
+        try:
+            ap = soap_call(ip, "/DeviceProperties/Control", "DeviceProperties", "GetAutoplayRoomUUID", "<Source>TV</Source>")
+            st["tv_autoplay"] = bool(ap.get("RoomUUID", ""))
+        except Exception:
+            pass
+    except Exception as e:
+        st["error"] = str(e)
+    return st
+
+
+def beam_switch_to_tv(beam: dict, zero_delay: bool = True, unmute: bool = True, ungroup: bool = True) -> dict:
+    ip = beam["ip"]
+    rincon = beam["rincon"]
+    actions = []
+    if ungroup:
+        try:
+            soap_call(ip, "/MediaRenderer/AVTransport/Control", "AVTransport", "BecomeCoordinatorOfStandaloneGroup", "<InstanceID>0</InstanceID>")
+            actions.append("ungrouped")
+        except Exception:
+            pass
+    uri = f"x-sonos-htastream:{rincon}:spdif"
+    soap_call(
+        ip,
+        "/MediaRenderer/AVTransport/Control",
+        "AVTransport",
+        "SetAVTransportURI",
+        f"<InstanceID>0</InstanceID><CurrentURI>{uri}</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>",
+    )
+    actions.append("uri->spdif")
+    try:
+        soap_call(ip, "/MediaRenderer/AVTransport/Control", "AVTransport", "Play", "<InstanceID>0</InstanceID><Speed>1</Speed>")
+        actions.append("play")
+    except Exception:
+        pass
+    if unmute:
+        try:
+            soap_call(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetMute", "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>0</DesiredMute>")
+            actions.append("unmuted")
+        except Exception:
+            pass
+    if zero_delay:
+        try:
+            soap_call(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetEQ", "<InstanceID>0</InstanceID><EQType>AudioDelay</EQType><DesiredValue>0</DesiredValue>")
+            actions.append("dialog_sync=0")
+        except Exception:
+            pass
+    time.sleep(0.25)
+    st = beam_get_status(beam)
+    st["actions"] = actions
+    return st
+
+
+# ---------------------------------------------------------------------------
+# Optical Keep-Alive Manager (delegates to tiny native CoreAudio binary)
+# ---------------------------------------------------------------------------
+
+def keepalive_status() -> dict:
+    if KEEPALIVE_PID_FILE.exists():
+        try:
+            pid = int(KEEPALIVE_PID_FILE.read_text().strip())
+            os.kill(pid, 0)
+            return {"running": True, "pid": pid}
+        except Exception:
+            try:
+                KEEPALIVE_PID_FILE.unlink()
+            except Exception:
+                pass
+    return {"running": False, "pid": None}
+
+
+def keepalive_start() -> dict:
+    st = keepalive_status()
+    if st["running"]:
+        return {"ok": True, "already_running": True, **st}
+    if not KEEPALIVE_BIN.exists():
+        return {"ok": False, "error": f"Keep-alive binary not found at {KEEPALIVE_BIN}"}
+    dev = find_spdif_device()
+    if not dev:
+        return {"ok": False, "error": "USB SPDIF Adapter not connected"}
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.Popen(
+        [str(KEEPALIVE_BIN), dev["uid"]],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    KEEPALIVE_PID_FILE.write_text(str(proc.pid))
+    time.sleep(0.15)
+    return {"ok": True, **keepalive_status()}
+
+
+def keepalive_stop() -> dict:
+    st = keepalive_status()
+    if st["running"] and st["pid"]:
+        try:
+            os.kill(st["pid"], signal.SIGTERM)
+        except Exception:
+            pass
+    try:
+        KEEPALIVE_PID_FILE.unlink()
+    except Exception:
+        pass
+    return {"ok": True, "running": False}
+
+
+# ---------------------------------------------------------------------------
+# Beam.app Local Control IPC (:18420) & Ephemeral Local Stream Push (Chime/TTS/File)
+# ---------------------------------------------------------------------------
+
+def _beam_app_api(method: str, path: str, timeout: float = 3.0) -> tuple[int, dict]:
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", 18420, timeout=timeout)
+        conn.request(method, path)
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8", errors="replace")
+        conn.close()
+        try:
+            data = json.loads(raw)
+        except Exception:
+            data = {"raw": raw}
+        return resp.status, data
+    except Exception as e:
+        return 0, {"ok": False, "error": f"Beam.app not reachable on 127.0.0.1:18420 ({e})"}
+
+
+def _local_ip_for_peer(peer_ip: str) -> str:
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect((peer_ip, 1400))
+        local = s.getsockname()[0]
+        s.close()
+        if local and not local.startswith("127."):
+            return local
+    except Exception:
+        pass
+    for _, local_ip, _ in _get_lan_interfaces():
+        return local_ip
+    return "127.0.0.1"
+
+
+def _synthesize_chime_wav() -> bytes:
+    """Warm 0.75s two-tone harmonic chime (C5 -> G5) @ 48 kHz 16-bit stereo PCM."""
+    sr = 48000
+    n_samples = int(sr * 0.75)
+    pcm = bytearray(n_samples * 4)
+    pos = 0
+    for i in range(n_samples):
+        t = i / sr
+        s = 0.0
+        if t < 0.35:
+            env = math.sin(min(1.0, t / 0.015) * math.pi / 2.0) * math.exp(-t * 6.5)
+            s += 0.35 * env * (math.sin(2.0 * math.pi * 523.25 * t) + 0.3 * math.sin(2.0 * math.pi * 1046.5 * t))
+        if t >= 0.16:
+            t2 = t - 0.16
+            env2 = math.sin(min(1.0, t2 / 0.015) * math.pi / 2.0) * math.exp(-t2 * 5.2)
+            s += 0.38 * env2 * (math.sin(2.0 * math.pi * 783.99 * t2) + 0.25 * math.sin(2.0 * math.pi * 1567.98 * t2))
+        v = max(-32767, min(32767, int(s * 32767.0)))
+        struct.pack_into("<hh", pcm, pos, v, v)
+        pos += 4
+    hdr = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF", 36 + len(pcm), b"WAVE",
+        b"fmt ", 16, 1, 2, sr, sr * 4, 4, 16,
+        b"data", len(pcm),
+    )
+    return hdr + bytes(pcm)
+
+
+def _xml_escape(s: str) -> str:
+    return (
+        s.replace("&", "&amp;")
+         .replace("<", "&lt;")
+         .replace(">", "&gt;")
+         .replace('"', "&quot;")
+    )
+
+
+def _push_audio_to_beam(beam: dict, title: str, data: bytes | None = None, file_path: Path | None = None, auto_return: bool = True, max_wait_sec: float = 120.0) -> dict:
+    ip = beam["ip"]
+    ext = "wav"
+    mime = "audio/wav"
+    if file_path is not None:
+        ext = file_path.suffix.lstrip(".").lower() or "wav"
+        mime_map = {
+            "flac": "audio/flac",
+            "wav": "audio/wav",
+            "aif": "audio/aiff",
+            "aiff": "audio/aiff",
+            "m4a": "audio/mp4",
+            "alac": "audio/mp4",
+            "aac": "audio/mp4",
+            "mp3": "audio/mpeg",
+            "ogg": "audio/ogg",
+        }
+        mime = mime_map.get(ext, "application/octet-stream")
+        total_len = file_path.stat().st_size
+    else:
+        assert data is not None
+        total_len = len(data)
+
+    route_key = f"/cli_{uuid.uuid4().hex[:8]}.{ext}"
+
+    class _PushHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def _serve(self, head_only: bool):
+            if self.path.split("?", 1)[0] != route_key:
+                self.send_response(404)
+                self.end_headers()
+                return
+            start, end = 0, max(0, total_len - 1)
+            is_range = False
+            rng = self.headers.get("Range", "")
+            if rng.startswith("bytes="):
+                spec = rng[6:].split("-", 1)
+                if len(spec) == 2:
+                    start = int(spec[0]) if spec[0].isdigit() else 0
+                    if spec[1].isdigit():
+                        end = min(int(spec[1]), max(0, total_len - 1))
+                    is_range = True
+            length = max(0, end - start + 1)
+            self.send_response(206 if is_range else 200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(length))
+            if is_range:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{total_len}")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if head_only or length <= 0:
+                return
+            try:
+                if data is not None:
+                    self.wfile.write(data[start:start + length])
+                elif file_path is not None:
+                    with file_path.open("rb") as fh:
+                        fh.seek(start)
+                        rem = length
+                        while rem > 0:
+                            chunk = fh.read(min(65536, rem))
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                            rem -= len(chunk)
+            except BrokenPipeError:
+                pass
+
+        def do_HEAD(self):
+            self._serve(head_only=True)
+
+        def do_GET(self):
+            self._serve(head_only=False)
+
+    class _ReuseHTTPServer(http.server.ThreadingHTTPServer):
+        allow_reuse_address = True
+
+    srv = _ReuseHTTPServer(("0.0.0.0", 0), _PushHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+
+    local_ip = _local_ip_for_peer(ip)
+    stream_url = f"http://{local_ip}:{port}{route_key}"
+    didl = _xml_escape(
+        '<DIDL-Lite xmlns:dc="http://purl.org/dc/elements/1.1/" '
+        'xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" '
+        'xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/">'
+        f'<item id="1" parentID="0" restricted="1"><dc:title>{_xml_escape(title)}</dc:title>'
+        '<upnp:class>object.item.audioItem.musicTrack</upnp:class></item></DIDL-Lite>'
+    )
+
+    try:
+        soap_call(
+            ip,
+            "/MediaRenderer/AVTransport/Control",
+            "AVTransport",
+            "SetAVTransportURI",
+            f"<InstanceID>0</InstanceID><CurrentURI>{_xml_escape(stream_url)}</CurrentURI><CurrentURIMetaData>{didl}</CurrentURIMetaData>",
+        )
+        soap_call(ip, "/MediaRenderer/AVTransport/Control", "AVTransport", "Play", "<InstanceID>0</InstanceID><Speed>1</Speed>")
+
+        saw_playing = False
+        deadline = time.time() + max_wait_sec
+        ticks = 0
+        while time.time() < deadline:
+            time.sleep(0.5)
+            ticks += 1
+            try:
+                ti = soap_call(ip, "/MediaRenderer/AVTransport/Control", "AVTransport", "GetTransportInfo", "<InstanceID>0</InstanceID>")
+                mi = soap_call(ip, "/MediaRenderer/AVTransport/Control", "AVTransport", "GetMediaInfo", "<InstanceID>0</InstanceID>")
+            except Exception:
+                continue
+            st = ti.get("CurrentTransportState", "")
+            cur = mi.get("CurrentURI", "")
+            if cur != stream_url:
+                break
+            if st in ("PLAYING", "TRANSITIONING"):
+                saw_playing = True
+            elif (saw_playing and st == "STOPPED") or (ticks > 10 and st == "STOPPED"):
+                break
+        if auto_return:
+            beam_switch_to_tv(beam, zero_delay=False, unmute=False, ungroup=False)
+    except KeyboardInterrupt:
+        if auto_return:
+            try:
+                beam_switch_to_tv(beam, zero_delay=False, unmute=False, ungroup=False)
+            except Exception:
+                pass
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    return {"ok": True, "title": title, "url": stream_url, "returned_to_optical": auto_return}
+
+
+# ---------------------------------------------------------------------------
+# CLI Entrypoint
+# ---------------------------------------------------------------------------
+
+def main():
+    parser = argparse.ArgumentParser(prog="sonos-beam", description="Low-latency macOS + Sonos Beam switcher (no Sonos App)")
+    parser.add_argument("--ip", help="Override/pin Sonos Beam LAN IP")
+    parser.add_argument("--json", action="store_true", help="Output JSON")
+    sub = parser.add_subparsers(dest="cmd")
+
+    sub.add_parser("status", help="Show macOS CoreAudio + Sonos Beam status")
+    sub.add_parser("tv", aliases=["mac", "beam", "on"], help="Switch macOS to USB SPDIF (48kHz/24-bit) & Beam to TV/Optical")
+    sub.add_parser("speakers", help="Switch macOS output back to MacBook Pro Speakers")
+    sub.add_parser("headphones", help="Switch macOS output to External Headphones")
+    sub.add_parser("toggle", help="Toggle between Sonos Beam (USB SPDIF) and MacBook Pro Speakers")
+
+    p_out = sub.add_parser("output", aliases=["out"], help="Switch macOS audio output (beam|speakers|headphones|<device name>)")
+    p_out.add_argument("target", nargs="+", help="Target output alias or device name")
+
+    p_link = sub.add_parser("link", aliases=["beamlink"], help="Control BeamLink via Beam.app (:18420)")
+    p_link.add_argument("action", nargs="?", default="status", choices=["status", "swap", "auto", "host", "client", "off", "follow", "spdif"])
+
+    p_px = sub.add_parser("pixel", aliases=["pixel-audio"], help="Control Android/Pixel audio via Beam.app (:18420)")
+    p_px.add_argument("action", nargs="?", default="status", choices=["status", "start", "beam", "stop", "toggle", "gain", "mute", "buffer", "dup"])
+    p_px.add_argument("value", nargs="?", help="Optional argument for gain/mute/buffer/dup")
+
+    sub.add_parser("chime", help="Play a lossless 48 kHz harmonic chime on Sonos Beam")
+
+    p_tts = sub.add_parser("tts", help="Speak text on Sonos Beam via macOS speech synthesis")
+    p_tts.add_argument("text", nargs="+", help="Message to speak")
+
+    p_push = sub.add_parser("push", help="Push a local audio file (FLAC/WAV/ALAC/MP3) over LAN to Sonos Beam")
+    p_push.add_argument("file", help="Path to local audio file")
+    p_push.add_argument("--no-return", action="store_true", help="Do not auto-return to Optical TV after playback")
+
+    p_vol = sub.add_parser("vol", aliases=["volume"], help="Get or set Beam hardware volume (0-100, +5, -5)")
+    p_vol.add_argument("value", nargs="?", help="Target volume or +/- delta")
+
+    p_mute = sub.add_parser("mute", help="Mute/unmute/toggle Sonos Beam")
+    p_mute.add_argument("state", nargs="?", choices=["on", "off", "toggle"], default="toggle")
+
+    p_night = sub.add_parser("night", help="Toggle Night Sound on Sonos Beam")
+    p_night.add_argument("state", nargs="?", choices=["on", "off", "toggle"], default="toggle")
+
+    p_speech = sub.add_parser("speech", help="Toggle Speech Enhancement on Sonos Beam")
+    p_speech.add_argument("state", nargs="?", choices=["on", "off", "toggle"], default="toggle")
+
+    p_dialog = sub.add_parser("dialog", help="Set TV Dialog Sync (0-5; 0 = lowest latency)")
+    p_dialog.add_argument("level", type=int, choices=range(0, 6))
+
+    p_ap = sub.add_parser("autoplay", help="Enable/disable TV Autoplay on Sonos Beam")
+    p_ap.add_argument("state", choices=["on", "off"])
+
+    sub.add_parser("ungroup", help="Ungroup Sonos Beam to remove multi-room delay")
+
+    p_disc = sub.add_parser("discover", help="Discover Sonos speakers on LAN")
+    p_disc.add_argument("--subnet", help="Optional CIDR subnet, e.g. 192.168.1.0/24")
+
+    p_setip = sub.add_parser("set-ip", help="Pin Sonos Beam IP manually")
+    p_setip.add_argument("beam_ip", help="IP address of Sonos Beam")
+
+    p_ka = sub.add_parser("keepalive", help="Control optical S/PDIF keep-alive daemon")
+    p_ka.add_argument("action", nargs="?", choices=["start", "stop", "toggle", "status"], default="status")
+
+    p_ren = sub.add_parser("rename", help="Rename the Sonos Beam room")
+    p_ren.add_argument("new_name", help="New room name")
+
+    p_bass = sub.add_parser("bass", help="Set Bass (-10 to +10)")
+    p_bass.add_argument("value", type=int)
+
+    p_treb = sub.add_parser("treble", help="Set Treble (-10 to +10)")
+    p_treb.add_argument("value", type=int)
+
+    p_hgt = sub.add_parser("height", help="Set Height Channel Level (-10 to +10)")
+    p_hgt.add_argument("value", type=int)
+
+    p_loud = sub.add_parser("loudness", help="Toggle Loudness EQ")
+    p_loud.add_argument("state", choices=["on", "off"])
+
+    p_pre = sub.add_parser("preset", help="Apply DSP EQ preset")
+    p_pre.add_argument("name", choices=["flat", "music", "cinema", "night", "voice"])
+
+    p_led = sub.add_parser("led", help="Set status LED on/off")
+    p_led.add_argument("state", choices=["on", "off"])
+
+    p_btn = sub.add_parser("buttons", help="Lock/unlock top capacitive touch buttons")
+    p_btn.add_argument("state", choices=["lock", "unlock"])
+
+    p_ir = sub.add_parser("ir", help="Enable/disable IR repeater & IR LED feedback")
+    p_ir.add_argument("state", choices=["on", "off"])
+
+    p_ramp = sub.add_parser("ramp", help="Smoothly ramp Beam volume (0-100)")
+    p_ramp.add_argument("target", type=int)
+
+    p_slp = sub.add_parser("sleep", help="Set sleep timer (off or HH:MM:SS)")
+    p_slp.add_argument("duration")
+
+    args = parser.parse_args()
+    cmd = args.cmd or "status"
+
+    def emit(obj, human_lines=None):
+        if args.json:
+            print(json.dumps(obj, indent=2))
+        elif human_lines is not None:
+            for line in human_lines:
+                print(line)
+        else:
+            print(json.dumps(obj, indent=2))
+
+    if cmd == "discover":
+        speakers = discover_sonos_speakers(subnet_override=args.subnet, quick=False)
+        if speakers:
+            cfg = load_config()
+            cfg["beam_ip"] = speakers[0]["ip"]
+            cfg["beam_rincon"] = speakers[0]["rincon"]
+            cfg["beam_room"] = speakers[0]["room"]
+            cfg["beam_model"] = speakers[0]["model"]
+            save_config(cfg)
+        lines = [f"Found {len(speakers)} Sonos speaker(s):"] + [
+            f"  • {s['room']} ({s['model']}) — {s['ip']} [{s['rincon']}]" for s in speakers
+        ]
+        if not speakers:
+            lines.append("  No Sonos speakers responded on port 1400/SSDP on this LAN.")
+            lines.append("  Check that the Beam is powered on and joined to the same Wi-Fi/Ethernet subnet.")
+        emit({"speakers": speakers}, lines)
+        return
+
+    if cmd == "set-ip":
+        info = resolve_beam(explicit_ip=args.beam_ip)
+        if not info:
+            emit({"ok": False, "error": f"No Sonos speaker reachable at {args.beam_ip}:1400"},
+                 [f"✗ No Sonos speaker reachable at http://{args.beam_ip}:1400"])
+            sys.exit(1)
+        emit({"ok": True, "beam": info}, [f"✓ Pinned {info['room']} ({info['model']}) at {info['ip']}"])
+        return
+
+    if cmd == "keepalive":
+        act = args.action
+        if act == "toggle":
+            act = "stop" if keepalive_status()["running"] else "start"
+        if act == "start":
+            res = keepalive_start()
+        elif act == "stop":
+            res = keepalive_stop()
+        else:
+            res = keepalive_status()
+        emit(res, [f"Optical keep-alive: {'RUNNING (PID ' + str(res.get('pid')) + ')' if res.get('running') else 'STOPPED'}"])
+        return
+
+    if cmd == "speakers":
+        res = switch_macos_output(DEFAULT_SPEAKERS_NAME)
+        emit(res, [f"✓ macOS output -> {res.get('device')}" if res.get("ok") else f"✗ {res.get('error')}"])
+        return
+
+    if cmd == "headphones":
+        devs = list_output_devices()
+        hp_tokens = ("headphone", "wh-1000", "wf-1000", "airpods", "headset", "earbud", "buds", "bose", "beats", "sennheiser", "jabra", "shokz", "fiio", "qudelix", "schiit")
+        hp = next((d for d in devs if any(t in d["name"].lower() for t in hp_tokens) and "hands-free" not in d["name"].lower()), None)
+        target = hp["name"] if hp else "External Headphones"
+        res = switch_macos_output(target)
+        emit(res, [f"✓ macOS output -> {res.get('device')}" if res.get("ok") else f"✗ {res.get('error')}"])
+        return
+
+    if cmd in ("output", "out"):
+        raw = " ".join(args.target).strip()
+        low = raw.lower()
+        if low in ("beam", "tv", "spdif", "optical"):
+            cmd = "tv"
+        elif low in ("speakers", "mac", "internal"):
+            res = switch_macos_output(DEFAULT_SPEAKERS_NAME)
+            emit(res, [f"✓ macOS output -> {res.get('device')}" if res.get("ok") else f"✗ {res.get('error')}"])
+            return
+        elif low in ("headphones", "phones", "hp"):
+            devs = list_output_devices()
+            hp_tokens = ("headphone", "wh-1000", "wf-1000", "airpods", "headset", "earbud", "buds", "bose", "beats", "sennheiser", "jabra", "shokz", "fiio", "qudelix", "schiit")
+            hp = next((d for d in devs if any(t in d["name"].lower() for t in hp_tokens) and "hands-free" not in d["name"].lower()), None)
+            target = hp["name"] if hp else "External Headphones"
+            res = switch_macos_output(target)
+            emit(res, [f"✓ macOS output -> {res.get('device')}" if res.get("ok") else f"✗ {res.get('error')}"])
+            return
+        else:
+            res = switch_macos_output(raw)
+            emit(res, [f"✓ macOS output -> {res.get('device')}" if res.get("ok") else f"✗ {res.get('error')}"])
+            if not res.get("ok"):
+                sys.exit(1)
+            return
+
+    if cmd in ("link", "beamlink"):
+        act = args.action
+        if act == "status":
+            code, data = _beam_app_api("GET", "/beamlink")
+        elif act == "swap":
+            code, data = _beam_app_api("POST", "/beamlink/swap")
+        elif act in ("auto", "host", "client", "off"):
+            code, data = _beam_app_api("POST", f"/beamlink/mode/{act}")
+        elif act in ("follow", "spdif"):
+            code, data = _beam_app_api("POST", f"/beamlink/output/{act}")
+        else:
+            code, data = 400, {"ok": False, "error": f"Unknown action: {act}"}
+        if code != 200:
+            emit(data, [f"✗ BeamLink ({act}): {data.get('error', f'HTTP {code}')}"])
+            sys.exit(1)
+        role = data.get("active_role", "idle")
+        peer = data.get("remote_peer", "peer")
+        route = data.get("route_label", "?")
+        rtt = data.get("rtt_ms", 0)
+        out_dev = data.get("output_short", "Output")
+        emit(data, [f"✓ BeamLink: role={role} | mode={data.get('mode')} | output={out_dev} | peer={peer} ({'online' if data.get('peer_online') else 'offline'}, {rtt} ms {route})"])
+        return
+
+    if cmd in ("pixel", "pixel-audio"):
+        act = args.action
+        val = args.value
+        if act == "status":
+            code, data = _beam_app_api("GET", "/pixel-audio")
+        elif act in ("start", "beam", "stop", "toggle"):
+            code, data = _beam_app_api("POST", f"/pixel-audio/{act}")
+        elif act in ("gain", "mute", "buffer", "dup"):
+            if val is None:
+                emit({"ok": False, "error": f"Missing value for pixel {act}"}, [f"✗ Missing value for `sonos-beam pixel {act} <value>`"])
+                sys.exit(1)
+            code, data = _beam_app_api("POST", f"/pixel-audio/{act}/{val}")
+        else:
+            code, data = 400, {"ok": False, "error": f"Unknown action: {act}"}
+        if code != 200:
+            emit(data, [f"✗ Pixel Audio ({act}): {data.get('error', f'HTTP {code}')}"])
+            sys.exit(1)
+        emit(data, [f"✓ Pixel Audio: {data.get('state', '?')} | {data.get('transport', '?')} {data.get('output_route', '')} | {data.get('status', '')}"])
+        return
+
+    if cmd == "toggle":
+        spdif = find_spdif_device()
+        if spdif and spdif["is_default"]:
+            res = switch_macos_output(DEFAULT_SPEAKERS_NAME)
+            emit({"mode": "speakers", **res}, [f"💻 Switched to {DEFAULT_SPEAKERS_NAME}"])
+            return
+        cmd = "tv"  # fall through to tv switch
+
+    if cmd in ("tv", "mac", "beam", "on"):
+        mac_res = configure_spdif_device()
+        beam = resolve_beam(explicit_ip=args.ip, allow_scan=True)
+        beam_res = None
+        if beam:
+            beam_res = beam_switch_to_tv(beam)
+        out = {"mac": mac_res, "beam": beam_res}
+        lines = []
+        if mac_res.get("ok"):
+            d = mac_res["device"]
+            lines.append(
+                f"✓ Mac output -> {d['name']} ({int(d['sample_rate'])} Hz / {d['bits']}-bit {d['format_id'].upper()}, "
+                f"hw {d['hw_latency_ms']} ms, total {d['total_latency_ms']} ms)"
+            )
+        else:
+            lines.append(f"✗ Mac audio: {mac_res.get('error')}")
+        if beam_res:
+            lines.append(
+                f"✓ Sonos {beam_res['room']} ({beam_res['ip']}) -> TV/Optical | "
+                f"Audio In: {beam_res.get('ht_audio_in')} | Vol: {beam_res.get('volume')}% | "
+                f"Dialog Sync: {beam_res.get('tv_dialog_sync', '?')}"
+            )
+        else:
+            lines.append("⚠️ Sonos Beam not reachable on LAN (Mac USB SPDIF is configured & ready; check Beam Wi-Fi/Ethernet or run `sonos-beam set-ip <ip>`).")
+        emit(out, lines)
+        return
+
+    if cmd == "status":
+        spdif = find_spdif_device()
+        devs = list_output_devices()
+        default_dev = next((d for d in devs if d["is_default"]), None)
+        ka = keepalive_status()
+        beam = resolve_beam(explicit_ip=args.ip, allow_scan=False)
+        beam_st = beam_get_status(beam) if beam else None
+        out = {
+            "macos_default": default_dev["name"] if default_dev else None,
+            "spdif": spdif,
+            "keepalive": ka,
+            "beam": beam_st,
+        }
+        lines = [f"macOS Default Output: {out['macos_default']}"]
+        if spdif:
+            lines.append(
+                f"USB SPDIF Adapter:    {'ACTIVE' if spdif['running'] else 'idle'} | "
+                f"{int(spdif['sample_rate'])} Hz / {spdif['bits']}-bit {spdif['format_id'].upper()} | "
+                f"{'MUTED' if spdif['muted'] else 'unmuted'} | "
+                f"CoreAudio {spdif['hw_latency_ms']} ms hw ({spdif['total_latency_ms']} ms @ {spdif['buffer_frames']}f)"
+            )
+        else:
+            lines.append("USB SPDIF Adapter:    NOT CONNECTED")
+        lines.append(f"Optical Keep-Alive:   {'ON (PID ' + str(ka['pid']) + ')' if ka['running'] else 'OFF'}")
+        if beam_st:
+            lines.append(
+                f"Sonos Beam ({beam_st['ip']}): {beam_st['room']} ({beam_st['model']}) | "
+                f"Source: {'TV/Optical' if beam_st.get('is_tv_input') else beam_st.get('current_uri', 'other')} | "
+                f"Audio In: {beam_st.get('ht_audio_in')} | Vol: {beam_st.get('volume')}%{' (MUTED)' if beam_st.get('muted') else ''} | "
+                f"Dialog Sync: {beam_st.get('tv_dialog_sync', '?')} | Autoplay: {'ON' if beam_st.get('tv_autoplay') else 'OFF'}"
+            )
+        else:
+            lines.append("Sonos Beam (LAN):     Not discovered yet (run `sonos-beam discover` or `sonos-beam set-ip <ip>`)")
+        emit(out, lines)
+        return
+
+    # Remaining commands require Sonos LAN reachability
+    beam = resolve_beam(explicit_ip=args.ip, allow_scan=True)
+    if not beam:
+        emit({"ok": False, "error": "Sonos Beam not found on LAN"},
+             ["✗ Sonos Beam not found on this LAN. Ensure it's on the same Wi-Fi/Ethernet, or run `sonos-beam set-ip <ip>`."])
+        sys.exit(1)
+
+    ip = beam["ip"]
+    if cmd in ("vol", "volume"):
+        if args.value is None:
+            v = int(soap_call(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "GetVolume", "<InstanceID>0</InstanceID><Channel>Master</Channel>").get("CurrentVolume", "0"))
+            emit({"volume": v}, [f"Sonos {beam['room']} volume: {v}%"])
+        elif args.value.startswith(("+", "-")):
+            delta = int(args.value)
+            r = soap_call(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetRelativeVolume", f"<InstanceID>0</InstanceID><Channel>Master</Channel><Adjustment>{delta}</Adjustment>")
+            nv = int(r.get("NewVolume", "0"))
+            emit({"volume": nv}, [f"Sonos {beam['room']} volume -> {nv}%"])
+        else:
+            target = max(0, min(100, int(args.value)))
+            soap_call(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetVolume", f"<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>{target}</DesiredVolume>")
+            emit({"volume": target}, [f"Sonos {beam['room']} volume -> {target}%"])
+        return
+
+    if cmd == "mute":
+        cur = soap_call(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "GetMute", "<InstanceID>0</InstanceID><Channel>Master</Channel>").get("CurrentMute") == "1"
+        desired = (not cur) if args.state == "toggle" else (args.state == "on")
+        soap_call(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetMute", f"<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>{1 if desired else 0}</DesiredMute>")
+        emit({"muted": desired}, [f"Sonos {beam['room']} -> {'MUTED' if desired else 'UNMUTED'}"])
+        return
+
+    if cmd in ("night", "speech"):
+        eq_type = "NightMode" if cmd == "night" else "DialogLevel"
+        cur = soap_call(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "GetEQ", f"<InstanceID>0</InstanceID><EQType>{eq_type}</EQType>").get("CurrentValue") == "1"
+        desired = (not cur) if args.state == "toggle" else (args.state == "on")
+        soap_call(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetEQ", f"<InstanceID>0</InstanceID><EQType>{eq_type}</EQType><DesiredValue>{1 if desired else 0}</DesiredValue>")
+        label = "Night Sound" if cmd == "night" else "Speech Enhancement"
+        emit({eq_type: desired}, [f"Sonos {beam['room']} {label} -> {'ON' if desired else 'OFF'}"])
+        return
+
+    if cmd == "dialog":
+        soap_call(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetEQ", f"<InstanceID>0</InstanceID><EQType>AudioDelay</EQType><DesiredValue>{args.level}</DesiredValue>")
+        emit({"tv_dialog_sync": args.level}, [f"Sonos {beam['room']} TV Dialog Sync -> {args.level} ({'0 ms / lowest latency' if args.level == 0 else '+' + str(args.level) + ' step(s)'})"])
+        return
+
+    if cmd == "autoplay":
+        uuid = beam["rincon"] if args.state == "on" else ""
+        soap_call(ip, "/DeviceProperties/Control", "DeviceProperties", "SetAutoplayRoomUUID", f"<RoomUUID>{uuid}</RoomUUID><Source>TV</Source>")
+        emit({"tv_autoplay": args.state == "on"}, [f"Sonos {beam['room']} TV Autoplay -> {args.state.upper()}"])
+        return
+
+    if cmd == "ungroup":
+        soap_call(ip, "/MediaRenderer/AVTransport/Control", "AVTransport", "BecomeCoordinatorOfStandaloneGroup", "<InstanceID>0</InstanceID>")
+        emit({"ok": True, "ungrouped": True}, [f"✓ Ungrouped Sonos {beam['room']} (standalone low-latency mode)"])
+        return
+
+    if cmd == "rename":
+        za = soap_call(ip, "/DeviceProperties/Control", "DeviceProperties", "GetZoneAttributes")
+        icon = za.get("CurrentIcon", "x-rincon-roomicon:living")
+        cfg_val = za.get("CurrentConfiguration", "1")
+        safe_name = args.new_name.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        soap_call(ip, "/DeviceProperties/Control", "DeviceProperties", "SetZoneAttributes",
+                  f"<DesiredZoneName>{safe_name}</DesiredZoneName><DesiredIcon>{icon}</DesiredIcon><DesiredConfiguration>{cfg_val}</DesiredConfiguration>")
+        cfg = load_config()
+        cfg["beam_room"] = args.new_name
+        save_config(cfg)
+        emit({"room": args.new_name}, [f"✓ Renamed Sonos Beam -> {args.new_name}"])
+        return
+
+    if cmd == "bass":
+        v = max(-10, min(10, args.value))
+        soap_call(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetBass", f"<InstanceID>0</InstanceID><DesiredBass>{v}</DesiredBass>")
+        emit({"bass": v}, [f"Sonos {beam['room']} Bass -> {v:+d}"])
+        return
+
+    if cmd == "treble":
+        v = max(-10, min(10, args.value))
+        soap_call(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetTreble", f"<InstanceID>0</InstanceID><DesiredTreble>{v}</DesiredTreble>")
+        emit({"treble": v}, [f"Sonos {beam['room']} Treble -> {v:+d}"])
+        return
+
+    if cmd == "height":
+        v = max(-10, min(10, args.value))
+        soap_call(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetEQ", f"<InstanceID>0</InstanceID><EQType>HeightChannelLevel</EQType><DesiredValue>{v}</DesiredValue>")
+        emit({"height": v}, [f"Sonos {beam['room']} Height -> {v:+d}"])
+        return
+
+    if cmd == "loudness":
+        v = 1 if args.state == "on" else 0
+        soap_call(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetLoudness", f"<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredLoudness>{v}</DesiredLoudness>")
+        emit({"loudness": bool(v)}, [f"Sonos {beam['room']} Loudness -> {args.state.upper()}"])
+        return
+
+    if cmd == "preset":
+        presets = {
+            "flat":   (0, 0, 0, 0, 0, 0),
+            "music":  (2, 2, 0, 1, 0, 0),
+            "cinema": (3, 2, 4, 1, 0, 1),
+            "night":  (-2, 0, 0, 0, 1, 1),
+            "voice":  (-2, 3, 0, 0, 0, 1),
+        }
+        b, t, h, ld, nt, sp = presets[args.name]
+        soap_call(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetBass", f"<InstanceID>0</InstanceID><DesiredBass>{b}</DesiredBass>")
+        soap_call(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetTreble", f"<InstanceID>0</InstanceID><DesiredTreble>{t}</DesiredTreble>")
+        soap_call(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetEQ", f"<InstanceID>0</InstanceID><EQType>HeightChannelLevel</EQType><DesiredValue>{h}</DesiredValue>")
+        soap_call(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetLoudness", f"<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredLoudness>{ld}</DesiredLoudness>")
+        soap_call(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetEQ", f"<InstanceID>0</InstanceID><EQType>NightMode</EQType><DesiredValue>{nt}</DesiredValue>")
+        soap_call(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetEQ", f"<InstanceID>0</InstanceID><EQType>DialogLevel</EQType><DesiredValue>{sp}</DesiredValue>")
+        emit({"preset": args.name, "bass": b, "treble": t, "height": h, "loudness": bool(ld), "night": bool(nt), "speech": bool(sp)},
+             [f"✓ Applied '{args.name}' EQ preset on {beam['room']} (Bass {b:+d}, Treble {t:+d}, Height {h:+d}, Loudness {'ON' if ld else 'OFF'}, Night {'ON' if nt else 'OFF'}, Speech {'ON' if sp else 'OFF'})"])
+        return
+
+    if cmd == "led":
+        val = "On" if args.state == "on" else "Off"
+        soap_call(ip, "/DeviceProperties/Control", "DeviceProperties", "SetLEDState", f"<DesiredLEDState>{val}</DesiredLEDState>")
+        emit({"led": val}, [f"Sonos {beam['room']} Status LED -> {val}"])
+        return
+
+    if cmd == "buttons":
+        val = "On" if args.state == "lock" else "Off"
+        soap_call(ip, "/DeviceProperties/Control", "DeviceProperties", "SetButtonLockState", f"<DesiredButtonLockState>{val}</DesiredButtonLockState>")
+        emit({"buttons_locked": args.state == "lock"}, [f"Sonos {beam['room']} Touch Buttons -> {'LOCKED' if args.state == 'lock' else 'UNLOCKED'}"])
+        return
+
+    if cmd == "ir":
+        val = "On" if args.state == "on" else "Off"
+        soap_call(ip, "/HTControl/Control", "HTControl", "SetIRRepeaterState", f"<DesiredIRRepeaterState>{val}</DesiredIRRepeaterState>")
+        soap_call(ip, "/HTControl/Control", "HTControl", "SetLEDFeedbackState", f"<LEDFeedbackState>{val}</LEDFeedbackState>")
+        emit({"ir": val}, [f"Sonos {beam['room']} IR Repeater & LED Feedback -> {val}"])
+        return
+
+    if cmd == "ramp":
+        target = max(0, min(100, args.target))
+        soap_call(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "RampToVolume",
+                  f"<InstanceID>0</InstanceID><Channel>Master</Channel><RampType>AUTOPLAY_RAMP_TYPE</RampType><DesiredVolume>{target}</DesiredVolume><ResetVolumeAfter>0</ResetVolumeAfter><ProgramURI></ProgramURI>")
+        emit({"ramp_target": target}, [f"Sonos {beam['room']} ramping volume -> {target}%"])
+        return
+
+    if cmd == "sleep":
+        dur = "" if args.duration.lower() == "off" else args.duration
+        soap_call(ip, "/MediaRenderer/AVTransport/Control", "AVTransport", "ConfigureSleepTimer",
+                  f"<InstanceID>0</InstanceID><NewSleepTimerDuration>{dur}</NewSleepTimerDuration>")
+        emit({"sleep_timer": dur or "off"}, [f"Sonos {beam['room']} Sleep Timer -> {dur or 'OFF'}"])
+        return
+
+    if cmd == "chime":
+        wav = _synthesize_chime_wav()
+        res = _push_audio_to_beam(beam, title="Harmonic Chime", data=wav, auto_return=True, max_wait_sec=15.0)
+        emit(res, [f"✓ Played harmonic chime on Sonos {beam['room']} and returned to Optical TV"])
+        return
+
+    if cmd == "tts":
+        msg = " ".join(args.text).strip()
+        if not msg:
+            emit({"ok": False, "error": "Empty TTS text"}, ["✗ Provide text to speak"])
+            sys.exit(1)
+        tmp_path = Path(tempfile.gettempdir()) / f"beam-tts-{uuid.uuid4().hex}.wav"
+        try:
+            r = subprocess.run(
+                ["/usr/bin/say", "-v", "Samantha", "-r", "190", "-o", str(tmp_path), "--file-format=WAVE", "--data-format=LEI16@48000", msg],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if r.returncode != 0 or not tmp_path.exists():
+                emit({"ok": False, "error": f"say failed: {r.stderr.strip()}"}, [f"✗ TTS render failed: {r.stderr.strip()}"])
+                sys.exit(1)
+            wav_bytes = tmp_path.read_bytes()
+        finally:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+        res = _push_audio_to_beam(beam, title="Announcement", data=wav_bytes, auto_return=True, max_wait_sec=60.0)
+        emit(res, [f"✓ Spoke on Sonos {beam['room']}: \"{msg}\""])
+        return
+
+    if cmd == "push":
+        fpath = Path(args.file).expanduser().resolve()
+        if not fpath.is_file():
+            emit({"ok": False, "error": f"File not found: {fpath}"}, [f"✗ File not found: {fpath}"])
+            sys.exit(1)
+        res = _push_audio_to_beam(
+            beam,
+            title=fpath.stem,
+            file_path=fpath,
+            auto_return=(not args.no_return),
+            max_wait_sec=7200.0,
+        )
+        emit(res, [f"✓ Streamed {fpath.name} to Sonos {beam['room']}"])
+        return
+
+
+if __name__ == "__main__":
+    main()

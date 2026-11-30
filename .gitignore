@@ -1,0 +1,41 @@
+# OS & Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# macOS build artifacts
+macos/BeamApp/Beam
+macos/cli/measure_latency
+macos/cli/sonos-spdif-keepalive
+*.dSYM/
+__pycache__/
+*.pyc
+
+# .NET / Windows build artifacts
+windows/BeamWin/bin/
+windows/BeamWin/obj/
+windows/BeamWin/publish/
+windows/BeamWin/publish_stage/
+*.user
+*.suo
+*.cache
+
+# Android / Gradle build artifacts
+android/BeamPixel/.gradle/
+android/BeamPixel/build/
+android/BeamPixel/app/build/
+android/BeamPixel/local.properties
+*.apk
+*.aab
+*.ap_
+
+# Local runtime state / secrets (never commit)
+config.json
+keepalive.pid
+beamwin-status.json
+beamlink-status.json
+*.log
+*.env

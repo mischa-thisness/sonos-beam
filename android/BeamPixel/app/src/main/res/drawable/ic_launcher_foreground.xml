@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Sonos Beam sleek soundbar body -->
+    <path
+        android:fillColor="#0078D4"
+        android:pathData="M24,47 C24,42.5 27.5,39 32,39 L76,39 C80.5,39 84,42.5 84,47 L84,61 C84,65.5 80.5,69 76,69 L32,69 C27.5,69 24,65.5 24,61 Z" />
+    <!-- Top glossy highlight -->
+    <path
+        android:fillColor="#60CDFF"
+        android:pathData="M34,46 L74,46 C75.1,46 76,46.9 76,48 C76,49.1 75.1,50 74,50 L34,50 C32.9,50 32,49.1 32,48 C32,46.9 32.9,46 34,46 Z" />
+    <!-- Center wave arcs -->
+    <path
+        android:strokeColor="#F5F7FA"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round"
+        android:pathData="M44,58 C48,54 60,54 64,58" />
+    <path
+        android:strokeColor="#60CDFF"
+        android:strokeWidth="2.8"
+        android:strokeLineCap="round"
+        android:pathData="M38,31 C46,25 62,25 70,31" />
+    <path
+        android:strokeColor="#4CDF7A"
+        android:strokeWidth="2.6"
+        android:strokeLineCap="round"
+        android:pathData="M45,23 C50,19.5 58,19.5 63,23" />
+</vector>
