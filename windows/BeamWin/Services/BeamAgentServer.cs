@@ -807,6 +807,8 @@ public sealed class BeamAgentServer
                 if (muted != null) _vm.LinkEngine.SetRemoteMuted(muted.Value);
                 var buf = GetInt(args, "buffer_ms");
                 if (buf is 6 or 10 or 16) _vm.SetLinkBufferMs(buf.Value);
+                var autoPull = GetNullableBool(args, "auto_pull_headphones");
+                if (autoPull != null) _vm.SetAutoPullHeadphones(autoPull.Value);
                 break;
             }
             default:
@@ -814,7 +816,7 @@ public sealed class BeamAgentServer
         }
 
         var snap = _vm.LinkEngine.GetSnapshot();
-        return (true, new { ok = true, beamlink = snap });
+        return (true, new { ok = true, beamlink = snap, auto_pull_headphones = _vm.AutoPullHeadphones });
     }
 
     private (bool, object) ExecuteAndroidAudio(JsonObject args)
@@ -848,13 +850,15 @@ public sealed class BeamAgentServer
                 if (buf is 35 or 50 or 80) _vm.SetPixelBufferMs(buf.Value);
                 var dup = GetNullableBool(args, "dup");
                 if (dup != null) _vm.PixelAudioEngine.SetDuplicateOnPixel(dup.Value);
+                var autoHp = GetNullableBool(args, "auto_on_headphones");
+                if (autoHp != null) _vm.SetAutoPixelOnHeadphones(autoHp.Value);
                 break;
             }
             default:
                 return (false, new { ok = false, error = "invalid_action", action });
         }
 
-        return (true, new { ok = true, android_audio = _vm.PixelAudioEngine.GetSnapshot() });
+        return (true, new { ok = true, android_audio = _vm.PixelAudioEngine.GetSnapshot(), auto_on_headphones = _vm.AutoPixelOnHeadphones });
     }
 
     private async Task<(bool, object)> ExecuteAnnounceAsync(JsonObject args)
@@ -1181,6 +1185,7 @@ public sealed class BeamAgentServer
             capture_volume_keys = cfg.CaptureVolumeKeys,
             link_mode = cfg.LinkMode,
             link_host_output = cfg.LinkHostOutput,
+            link_auto_pull_headphones = cfg.LinkAutoPullHeadphones,
             link_buffer_ms = cfg.LinkBufferMs,
             link_remote_gain = cfg.LinkRemoteGain,
             link_local_name = cfg.LinkLocalName,
@@ -1191,6 +1196,7 @@ public sealed class BeamAgentServer
             pixel_muted = cfg.PixelMuted,
             pixel_buffer_ms = cfg.PixelBufferMs,
             pixel_dup = cfg.PixelDup,
+            pixel_auto_on_headphones = cfg.PixelAutoOnHeadphones,
             pixel_allowed_ips = cfg.PixelAllowedIps,
             pixel_control_token = string.IsNullOrWhiteSpace(cfg.PixelControlToken) ? "" : "***REDACTED***",
             agent_mcp_enabled = cfg.AgentMcpEnabled,
@@ -1344,7 +1350,8 @@ public sealed class BeamAgentServer
                     ["host_output"] = Prop("string", "Primary output routing.", new[] { "follow", "spdif" }),
                     ["remote_gain"] = Prop("integer", "Peer audio mix gain percentage (0-150)."),
                     ["remote_mute"] = Prop("boolean", "Mute/unmute incoming peer audio mix."),
-                    ["buffer_ms"] = Prop("integer", "Jitter buffer target in ms (6, 10, or 16).")
+                    ["buffer_ms"] = Prop("integer", "Jitter buffer target in ms (6, 10, or 16)."),
+                    ["auto_pull_headphones"] = Prop("boolean", "Auto-claim Primary (Follow Selected) when Headphones are plugged in/selected and return to Auto on unplug.")
                 },
                 new[] { "action" }, readOnly: false, idempotent: true),
 
@@ -1356,7 +1363,8 @@ public sealed class BeamAgentServer
                     ["gain"] = Prop("integer", "Android audio mix gain percentage (0-150)."),
                     ["mute"] = Prop("boolean", "Mute/unmute Android audio mix."),
                     ["buffer_ms"] = Prop("integer", "Adaptive jitter buffer target in ms (35, 50, or 80)."),
-                    ["dup"] = Prop("boolean", "Also play audio on the phone speaker while streaming.")
+                    ["dup"] = Prop("boolean", "Also play audio on the phone speaker while streaming."),
+                    ["auto_on_headphones"] = Prop("boolean", "Auto-stream Pixel audio into Headphones when Headphones are plugged in/selected (stops on unplug).")
                 },
                 new[] { "action" }, readOnly: false, idempotent: true),
 

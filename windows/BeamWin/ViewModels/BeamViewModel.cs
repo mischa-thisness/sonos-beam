@@ -175,6 +175,72 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
     public MediaBrush HostOutputFollowFg => IsHostOutputFollow ? BrushWhite : BrushGray;
     public MediaBrush HostOutputSpdifFg => IsHostOutputSpdif ? BrushWhite : BrushGray;
 
+    private bool _autoPullHeadphones;
+    public bool AutoPullHeadphones
+    {
+        get => _autoPullHeadphones;
+        set
+        {
+            if (SetField(ref _autoPullHeadphones, value))
+            {
+                OnPropertyChanged(nameof(AutoPullHpBg));
+                OnPropertyChanged(nameof(AutoPullHpFg));
+                BeamConfig.Update(c => c.LinkAutoPullHeadphones = value);
+                if (value)
+                {
+                    _suppressAutoPullUntilHeadphoneChange = false;
+                    _autoPullConsumedForCurrentPlug = false;
+                    EvaluateHeadphoneAutomation(isTransition: false);
+                }
+                else
+                {
+                    _autoPulledHeadphones = false;
+                }
+                BroadcastSseStatus(force: true);
+            }
+        }
+    }
+    public MediaBrush AutoPullHpBg => _autoPullHeadphones ? BrushAccentSoft : BrushGraySoft;
+    public MediaBrush AutoPullHpFg => _autoPullHeadphones ? BrushAccentLight : BrushGray;
+
+    private bool _autoPixelOnHeadphones;
+    public bool AutoPixelOnHeadphones
+    {
+        get => _autoPixelOnHeadphones;
+        set
+        {
+            if (SetField(ref _autoPixelOnHeadphones, value))
+            {
+                OnPropertyChanged(nameof(AutoPixelHpBg));
+                OnPropertyChanged(nameof(AutoPixelHpFg));
+                BeamConfig.Update(c => c.PixelAutoOnHeadphones = value);
+                if (value)
+                {
+                    _suppressAutoPixelUntilHeadphoneChange = false;
+                    _autoPixelAttemptedThisSession = false;
+                    EvaluateHeadphoneAutomation(isTransition: false);
+                }
+                else
+                {
+                    _autoStartedPixelForHeadphones = false;
+                }
+                BroadcastSseStatus(force: true);
+            }
+        }
+    }
+    public MediaBrush AutoPixelHpBg => _autoPixelOnHeadphones ? BrushCyanSoft : BrushGraySoft;
+    public MediaBrush AutoPixelHpFg => _autoPixelOnHeadphones ? BrushCyan : BrushGray;
+
+    private bool _wasHeadphonesSelected;
+    private bool _autoPulledHeadphones;
+    private string _modeBeforeAutoPull = "auto";
+    private string _hostOutputBeforeAutoPull = "follow";
+    private bool _autoPullConsumedForCurrentPlug;
+    private bool _suppressAutoPullUntilHeadphoneChange;
+    private bool _autoStartedPixelForHeadphones;
+    private bool _autoPixelAttemptedThisSession;
+    private bool _suppressAutoPixelUntilHeadphoneChange;
+
     public bool ShowPullPeerToHeadphones =>
         _link.ActiveRole == "client" && _link.PeerOnline && IsHeadphonesSelectedOnPc;
 
@@ -857,6 +923,8 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
         _autoMuteOnSleep = cfg.AutoMuteOnSleep;
         _autoReturnToOptical = cfg.AutoReturnOptical;
         _captureVolumeKeys = cfg.CaptureVolumeKeys;
+        _autoPullHeadphones = cfg.LinkAutoPullHeadphones;
+        _autoPixelOnHeadphones = cfg.PixelAutoOnHeadphones;
         _startWithWindows = BeamConfig.GetStartWithWindows();
         _agentMcpEnabled = cfg.AgentMcpEnabled;
         _agentMaxVolume = Math.Clamp(cfg.AgentMaxVolume, 10, 100);
@@ -877,6 +945,10 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
         {
             ApplyLinkSnapshot(snap);
             if (_isFlyoutVisible) ApplyPixelSnapshot(PixelAudioEngine.GetSnapshot());
+            if (_wasHeadphonesSelected && _autoPullHeadphones && !_autoPullConsumedForCurrentPlug && snap.PeerOnline)
+            {
+                EvaluateHeadphoneAutomation(isTransition: false);
+            }
             TrayNeedsUpdate?.Invoke();
             BroadcastSseStatus();
         });
@@ -886,6 +958,7 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
             _dispatcher.BeginInvoke(() =>
             {
                 PcAudio = fresh;
+                HandleHeadphoneStateChange(fresh.IsHeadphonesSelected);
                 ApplyLinkSnapshot(LinkEngine.GetSnapshot(), force: _isFlyoutVisible);
                 ApplyPixelSnapshot(PixelAudioEngine.GetSnapshot(), force: _isFlyoutVisible);
                 BroadcastSseStatus();
@@ -908,15 +981,24 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
         });
         var initAudio = WindowsAudioHelper.Inspect(KeepAlive.IsRunning);
         _pcAudio = initAudio;
+        _wasHeadphonesSelected = initAudio.IsHeadphonesSelected;
         _localVolume = initAudio.DefaultVolumePercent;
         _localMuted = initAudio.DefaultMuted;
-        LinkEngine.NotifyLocalHardware(initAudio.SpdifConnected, initAudio.HasVirtualCable);
+        LinkEngine.NotifyLocalHardware(initAudio.SpdifConnected, initAudio.HasVirtualCable, initAudio.DefaultOutputName);
         if (startLinkEngine)
         {
             try { LinkEngine.Start(); } catch { }
         }
         _link = LinkEngine.GetSnapshot();
         _pixelAudio = PixelAudioEngine.GetSnapshot();
+        if (initAudio.IsHeadphonesSelected && (_autoPullHeadphones || _autoPixelOnHeadphones))
+        {
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(1200).ConfigureAwait(false);
+                _ = _dispatcher.BeginInvoke(() => EvaluateHeadphoneAutomation(isTransition: false));
+            });
+        }
 
         SystemEvents.PowerModeChanged += OnPowerModeChanged;
         SystemEvents.SessionSwitch += OnSessionSwitch;
@@ -1026,12 +1108,22 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
     // BeamLink actions
     public void SetLinkMode(string mode)
     {
+        if (_wasHeadphonesSelected)
+        {
+            _suppressAutoPullUntilHeadphoneChange = true;
+            _autoPulledHeadphones = false;
+        }
         LinkEngine.SetMode(mode, syncPeer: mode != "off");
         ApplyLinkSnapshot(LinkEngine.GetSnapshot(), force: true);
     }
 
     public void SetHostOutputMode(string mode)
     {
+        if (_wasHeadphonesSelected && mode is "spdif" or "beam")
+        {
+            _suppressAutoPullUntilHeadphoneChange = true;
+            _autoPulledHeadphones = false;
+        }
         LinkEngine.SetHostOutputMode(mode);
         ApplyLinkSnapshot(LinkEngine.GetSnapshot(), force: true);
         ApplyPixelSnapshot(PixelAudioEngine.GetSnapshot(), force: true);
@@ -1039,6 +1131,7 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
 
     public void PullPeerToHeadphones()
     {
+        _suppressAutoPullUntilHeadphoneChange = false;
         LinkEngine.SetHostOutputMode("follow");
         LinkEngine.SetMode("host", syncPeer: true);
         ApplyLinkSnapshot(LinkEngine.GetSnapshot(), force: true);
@@ -1046,8 +1139,120 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
 
     public void SwapLinkRoles()
     {
+        if (_wasHeadphonesSelected)
+        {
+            _suppressAutoPullUntilHeadphoneChange = true;
+            _autoPulledHeadphones = false;
+        }
         LinkEngine.SwapRoles();
         ApplyLinkSnapshot(LinkEngine.GetSnapshot(), force: true);
+    }
+
+    public void ToggleAutoPullHeadphones() => AutoPullHeadphones = !AutoPullHeadphones;
+    public void ToggleAutoPixelOnHeadphones() => AutoPixelOnHeadphones = !AutoPixelOnHeadphones;
+
+    public void SetAutoPullHeadphones(bool enabled)
+    {
+        if (_dispatcher.CheckAccess()) AutoPullHeadphones = enabled;
+        else _dispatcher.BeginInvoke(() => AutoPullHeadphones = enabled);
+    }
+
+    public void SetAutoPixelOnHeadphones(bool enabled)
+    {
+        if (_dispatcher.CheckAccess()) AutoPixelOnHeadphones = enabled;
+        else _dispatcher.BeginInvoke(() => AutoPixelOnHeadphones = enabled);
+    }
+
+    private void HandleHeadphoneStateChange(bool nowSelected)
+    {
+        if (nowSelected == _wasHeadphonesSelected) return;
+        _wasHeadphonesSelected = nowSelected;
+        _suppressAutoPullUntilHeadphoneChange = false;
+        _suppressAutoPixelUntilHeadphoneChange = false;
+        _autoPullConsumedForCurrentPlug = false;
+        _autoPixelAttemptedThisSession = false;
+
+        if (nowSelected)
+        {
+            EvaluateHeadphoneAutomation(isTransition: true);
+        }
+        else
+        {
+            if (_autoStartedPixelForHeadphones)
+            {
+                _autoStartedPixelForHeadphones = false;
+                var px = PixelAudioEngine.GetSnapshot();
+                if (px.IsStreaming || px.IsConnecting)
+                {
+                    PixelAudioEngine.Stop();
+                    ApplyPixelSnapshot(PixelAudioEngine.GetSnapshot(), force: true);
+                }
+            }
+            if (_autoPulledHeadphones)
+            {
+                _autoPulledHeadphones = false;
+                var curLink = LinkEngine.GetSnapshot();
+                if (_hostOutputBeforeAutoPull == "spdif" && curLink.HostOutputMode == "follow")
+                {
+                    LinkEngine.SetHostOutputMode("spdif");
+                }
+                if (curLink.Mode == "host" && _modeBeforeAutoPull != "host")
+                {
+                    LinkEngine.SetMode(_modeBeforeAutoPull, syncPeer: _modeBeforeAutoPull != "off");
+                }
+                ApplyLinkSnapshot(LinkEngine.GetSnapshot(), force: true);
+            }
+        }
+    }
+
+    private void EvaluateHeadphoneAutomation(bool isTransition)
+    {
+        if (!_wasHeadphonesSelected) return;
+
+        if (_autoPullHeadphones && !_suppressAutoPullUntilHeadphoneChange && !_autoPullConsumedForCurrentPlug)
+        {
+            var cur = LinkEngine.GetSnapshot();
+            if (cur.Mode != "off")
+            {
+                if (cur.ActiveRole == "client" && cur.PeerOnline)
+                {
+                    _modeBeforeAutoPull = cur.Mode;
+                    _hostOutputBeforeAutoPull = cur.HostOutputMode;
+                    _autoPulledHeadphones = true;
+                    _autoPullConsumedForCurrentPlug = true;
+                    if (cur.HostOutputMode != "follow") LinkEngine.SetHostOutputMode("follow");
+                    LinkEngine.SetMode("host", syncPeer: true);
+                    ApplyLinkSnapshot(LinkEngine.GetSnapshot(), force: true);
+                }
+                else if (cur.ActiveRole == "host")
+                {
+                    if (cur.HostOutputMode == "spdif")
+                    {
+                        _modeBeforeAutoPull = cur.Mode;
+                        _hostOutputBeforeAutoPull = "spdif";
+                        _autoPulledHeadphones = true;
+                        LinkEngine.SetHostOutputMode("follow");
+                        ApplyLinkSnapshot(LinkEngine.GetSnapshot(), force: true);
+                    }
+                    if (cur.PeerOnline || isTransition)
+                    {
+                        _autoPullConsumedForCurrentPlug = true;
+                    }
+                }
+            }
+        }
+
+        if (_autoPixelOnHeadphones && !_suppressAutoPixelUntilHeadphoneChange && !_autoPixelAttemptedThisSession)
+        {
+            _autoPixelAttemptedThisSession = true;
+            var px = PixelAudioEngine.GetSnapshot();
+            if (!px.IsStreaming && !px.IsConnecting)
+            {
+                _autoStartedPixelForHeadphones = true;
+                PixelAudioEngine.Start();
+                ApplyPixelSnapshot(PixelAudioEngine.GetSnapshot(), force: true);
+            }
+        }
     }
 
     private (int StatusCode, byte[] Body) HandleBeamLinkHttp(string method, string key)
@@ -1136,23 +1341,49 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
         if (key == "pixel-audio/start" || key == "pixel-audio/beam")
         {
             if (!allowMutate) return (405, "{\"ok\":false,\"error\":\"method_not_allowed\"}"u8.ToArray());
-            if (key == "pixel-audio/beam" && PcAudio.SpdifConnected)
+            if (key == "pixel-audio/beam")
             {
-                LinkEngine.SetHostOutputMode("spdif");
-                if (Online && !IsTvSource) _dispatcher.BeginInvoke(ReturnToOpticalTv);
+                var liveAudio = WindowsAudioHelper.Inspect(KeepAlive.IsRunning);
+                var linkSnap = LinkEngine.GetSnapshot();
+                // Guard: never yank audio off active Headphones onto Sonos Beam when HostOutputMode is Follow Selected
+                bool keepHeadphones = linkSnap.HostOutputMode == "follow" && liveAudio.IsHeadphonesSelected;
+                if (!keepHeadphones && liveAudio.SpdifConnected)
+                {
+                    LinkEngine.SetHostOutputMode("spdif");
+                    if (Online && !IsTvSource) _dispatcher.BeginInvoke(ReturnToOpticalTv);
+                }
             }
+            _dispatcher.BeginInvoke(() => _suppressAutoPixelUntilHeadphoneChange = false);
             PixelAudioEngine.Start();
             return (200, PixelAudioEngine.GetStatusJsonBytes());
         }
         if (key == "pixel-audio/stop")
         {
             if (!allowMutate) return (405, "{\"ok\":false,\"error\":\"method_not_allowed\"}"u8.ToArray());
+            _dispatcher.BeginInvoke(() =>
+            {
+                _autoStartedPixelForHeadphones = false;
+                if (_wasHeadphonesSelected) _suppressAutoPixelUntilHeadphoneChange = true;
+            });
             PixelAudioEngine.Stop();
             return (200, PixelAudioEngine.GetStatusJsonBytes());
         }
         if (key == "pixel-audio/toggle")
         {
             if (!allowMutate) return (405, "{\"ok\":false,\"error\":\"method_not_allowed\"}"u8.ToArray());
+            bool stopping = PixelAudioEngine.GetSnapshot().IsStreaming || PixelAudioEngine.GetSnapshot().IsConnecting;
+            _dispatcher.BeginInvoke(() =>
+            {
+                if (stopping)
+                {
+                    _autoStartedPixelForHeadphones = false;
+                    if (_wasHeadphonesSelected) _suppressAutoPixelUntilHeadphoneChange = true;
+                }
+                else
+                {
+                    _suppressAutoPixelUntilHeadphoneChange = false;
+                }
+            });
             PixelAudioEngine.Toggle();
             return (200, PixelAudioEngine.GetStatusJsonBytes());
         }
@@ -1209,6 +1440,16 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
 
     public void TogglePixelAudio()
     {
+        bool stopping = _pixelAudio.IsStreaming || _pixelAudio.IsConnecting;
+        if (stopping)
+        {
+            _autoStartedPixelForHeadphones = false;
+            if (_wasHeadphonesSelected) _suppressAutoPixelUntilHeadphoneChange = true;
+        }
+        else
+        {
+            _suppressAutoPixelUntilHeadphoneChange = false;
+        }
         PixelAudioEngine.Toggle();
         ApplyPixelSnapshot(PixelAudioEngine.GetSnapshot(), force: true);
     }
@@ -1311,7 +1552,7 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
 
             var audio = audioTask.Result;
             var snap = snapTask.Result;
-            LinkEngine.NotifyLocalHardware(audio.SpdifConnected, audio.HasVirtualCable);
+            LinkEngine.NotifyLocalHardware(audio.SpdifConnected, audio.HasVirtualCable, audio.DefaultOutputName);
 
             await _dispatcher.InvokeAsync(() =>
             {
@@ -1319,6 +1560,7 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
                 try
                 {
                     PcAudio = audio;
+                    HandleHeadphoneStateChange(audio.IsHeadphonesSelected);
                     ApplyLinkSnapshot(LinkEngine.GetSnapshot());
                     Online = snap.Online;
                     if (snap.Online)

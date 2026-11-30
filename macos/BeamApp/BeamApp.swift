@@ -1129,6 +1129,8 @@ final class BeamViewModel: ObservableObject {
     @Published var macAudio = MacAudioState()
     @Published var link = BeamLinkSnapshot()
     @Published var pixelAudio = PixelAudioSnapshot()
+    @Published var autoPullHeadphones: Bool = false
+    @Published var autoPixelOnHeadphones: Bool = false
     @Published var statusNote: String = ""
     @Published var isRenaming: Bool = false
     @Published var renameDraft: String = ""
@@ -1150,6 +1152,15 @@ final class BeamViewModel: ObservableObject {
     private var lastAutoDiscover: Date = .distantPast
     private var lastUserAdjust: Date = .distantPast
     private var isDiscovering: Bool = false
+    private var wasHeadphonesSelected: Bool = false
+    private var autoPulledHeadphones: Bool = false
+    private var modeBeforeAutoPull: BeamLinkMode = .auto
+    private var hostOutputBeforeAutoPull: String = "follow"
+    private var autoPullConsumedForCurrentPlug: Bool = false
+    private var suppressAutoPullUntilHeadphoneChange: Bool = false
+    private var autoStartedPixelForHeadphones: Bool = false
+    private var autoPixelAttemptedThisSession: Bool = false
+    private var suppressAutoPixelUntilHeadphoneChange: Bool = false
     private var volumeDebounce: DispatchWorkItem?
     private var localVolumeDebounce: DispatchWorkItem?
     private var bassDebounce: DispatchWorkItem?
@@ -1197,12 +1208,15 @@ final class BeamViewModel: ObservableObject {
         self.autoMuteOnSleep = (cfg["auto_mute_on_sleep"] as? Bool) ?? false
         self.captureVolumeKeys = (cfg["capture_volume_keys"] as? Bool) ?? true
         self.autoReturnToOptical = (cfg["auto_return_optical"] as? Bool) ?? true
+        self.autoPullHeadphones = (cfg["link_auto_pull_headphones"] as? Bool) ?? false
+        self.autoPixelOnHeadphones = (cfg["pixel_auto_on_headphones"] as? Bool) ?? false
         self.launchAtLogin = MacAudioHelper.getLaunchAtLogin()
         self.agentMcpEnabled = BeamAgentServer.isAgentMcpEnabled(cfg: cfg)
         self.agentMaxVolume = Double(BeamAgentServer.agentMaxVolume(cfg: cfg))
 
         let initialMac = MacAudioHelper.inspect()
         self.macAudio = initialMac
+        self.wasHeadphonesSelected = initialMac.isHeadphonesSelected
         self.localVolume = Double(initialMac.defaultVolumePercent)
         self.localMuted = initialMac.defaultMuted
 
@@ -1272,31 +1286,54 @@ final class BeamViewModel: ObservableObject {
                 return (200, bridge.statusJSON())
             case "pixel-audio/start":
                 if method == "POST" || method == "GET" {
+                    Task { @MainActor [weak self] in self?.suppressAutoPixelUntilHeadphoneChange = false }
                     bridge.start()
                     return (200, bridge.statusJSON())
                 }
                 return (405, Data("{\"ok\":false,\"error\":\"method_not_allowed\"}".utf8))
             case "pixel-audio/beam":
                 if method == "POST" || method == "GET" {
-                    self.linkEngine.setHostOutputMode("spdif")
-                    bridge.start()
-                    Task { @MainActor [weak self] in
-                        guard let self = self else { return }
-                        if self.online && !self.isTVSource {
-                            self.returnToOpticalTV()
+                    let liveMac = MacAudioHelper.inspect()
+                    let linkSnap = self.linkEngine.snapshot()
+                    // Guard: never yank audio off active Headphones onto Sonos Beam when HostOutputMode is Follow Selected
+                    let keepHeadphones = (linkSnap.hostOutputMode == "follow" && liveMac.isHeadphonesSelected)
+                    if !keepHeadphones && liveMac.spdifConnected {
+                        self.linkEngine.setHostOutputMode("spdif")
+                        Task { @MainActor [weak self] in
+                            guard let self = self else { return }
+                            if self.online && !self.isTVSource {
+                                self.returnToOpticalTV()
+                            }
                         }
                     }
+                    Task { @MainActor [weak self] in self?.suppressAutoPixelUntilHeadphoneChange = false }
+                    bridge.start()
                     return (200, bridge.statusJSON())
                 }
                 return (405, Data("{\"ok\":false,\"error\":\"method_not_allowed\"}".utf8))
             case "pixel-audio/stop":
                 if method == "POST" || method == "GET" {
+                    Task { @MainActor [weak self] in
+                        guard let self = self else { return }
+                        self.autoStartedPixelForHeadphones = false
+                        if self.wasHeadphonesSelected { self.suppressAutoPixelUntilHeadphoneChange = true }
+                    }
                     bridge.stop()
                     return (200, bridge.statusJSON())
                 }
                 return (405, Data("{\"ok\":false,\"error\":\"method_not_allowed\"}".utf8))
             case "pixel-audio/toggle":
                 if method == "POST" || method == "GET" {
+                    let stopping = bridge.snapshot().isStreaming || bridge.snapshot().isConnecting
+                    Task { @MainActor [weak self] in
+                        guard let self = self else { return }
+                        if stopping {
+                            self.autoStartedPixelForHeadphones = false
+                            if self.wasHeadphonesSelected { self.suppressAutoPixelUntilHeadphoneChange = true }
+                        } else {
+                            self.suppressAutoPixelUntilHeadphoneChange = false
+                        }
+                    }
                     bridge.toggle()
                     return (200, bridge.statusJSON())
                 }
@@ -1341,12 +1378,16 @@ final class BeamViewModel: ObservableObject {
             if self.isPanelOpen {
                 self.pixelAudio = self.pixelAudioBridge.snapshot()
             }
+            if self.wasHeadphonesSelected && self.autoPullHeadphones && !self.autoPullConsumedForCurrentPlug && snap.peerOnline {
+                self.evaluateHeadphoneAutomation(isTransition: false)
+            }
             self.onStatusBarNeedsUpdate?()
         }
         linkEngine.onAudioDeviceChanged = { [weak self] in
             guard let self = self else { return }
             let fresh = MacAudioHelper.inspect()
             if self.macAudio != fresh { self.macAudio = fresh }
+            self.handleHeadphoneStateChange(fresh.isHeadphonesSelected)
             if Date().timeIntervalSince(self.lastUserAdjust) > 1.2 {
                 self.localVolume = Double(fresh.defaultVolumePercent)
                 self.localMuted = fresh.defaultMuted
@@ -1376,6 +1417,11 @@ final class BeamViewModel: ObservableObject {
         linkEngine.start()
         self.link = linkEngine.snapshot()
         self.pixelAudio = pixelAudioBridge.snapshot()
+        if initialMac.isHeadphonesSelected && (self.autoPullHeadphones || self.autoPixelOnHeadphones) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                self?.evaluateHeadphoneAutomation(isTransition: false)
+            }
+        }
 
         DistributedNotificationCenter.default().addObserver(
             forName: NSNotification.Name("us.thisness.beam.stateChanged"),
@@ -1712,6 +1758,7 @@ final class BeamViewModel: ObservableObject {
             DispatchQueue.main.async {
                 let recentlyAdjusted = Date().timeIntervalSince(self.lastUserAdjust) < 1.5
                 if self.macAudio != mac { self.macAudio = mac }
+                self.handleHeadphoneStateChange(mac.isHeadphonesSelected)
                 if !recentlyAdjusted {
                     if self.localVolume != Double(mac.defaultVolumePercent) { self.localVolume = Double(mac.defaultVolumePercent) }
                     if self.localMuted != mac.defaultMuted { self.localMuted = mac.defaultMuted }
@@ -2336,12 +2383,20 @@ final class BeamViewModel: ObservableObject {
     // MARK: BeamLink Controls
 
     func setLinkMode(_ mode: BeamLinkMode) {
+        if wasHeadphonesSelected {
+            suppressAutoPullUntilHeadphoneChange = true
+            autoPulledHeadphones = false
+        }
         linkEngine.setMode(mode, syncPeer: (mode != .off))
         link = linkEngine.snapshot()
         onStatusBarNeedsUpdate?()
     }
 
     func setHostOutputMode(_ mode: String) {
+        if wasHeadphonesSelected && (mode == "spdif" || mode == "beam") {
+            suppressAutoPullUntilHeadphoneChange = true
+            autoPulledHeadphones = false
+        }
         linkEngine.setHostOutputMode(mode)
         link = linkEngine.snapshot()
         pixelAudio = pixelAudioBridge.snapshot()
@@ -2349,6 +2404,7 @@ final class BeamViewModel: ObservableObject {
     }
 
     func pullPeerToHeadphones() {
+        suppressAutoPullUntilHeadphoneChange = false
         linkEngine.setHostOutputMode("follow")
         linkEngine.setMode(.host, syncPeer: true)
         link = linkEngine.snapshot()
@@ -2356,9 +2412,122 @@ final class BeamViewModel: ObservableObject {
     }
 
     func swapLinkRoles() {
+        if wasHeadphonesSelected {
+            suppressAutoPullUntilHeadphoneChange = true
+            autoPulledHeadphones = false
+        }
         linkEngine.swapRoles()
         link = linkEngine.snapshot()
         onStatusBarNeedsUpdate?()
+    }
+
+    func setAutoPullHeadphones(_ enabled: Bool) {
+        guard autoPullHeadphones != enabled else { return }
+        autoPullHeadphones = enabled
+        MacAudioHelper.updateConfig { $0["link_auto_pull_headphones"] = enabled }
+        if enabled {
+            suppressAutoPullUntilHeadphoneChange = false
+            autoPullConsumedForCurrentPlug = false
+            evaluateHeadphoneAutomation(isTransition: false)
+        } else {
+            autoPulledHeadphones = false
+        }
+        broadcastSseStatus(force: true)
+    }
+
+    func toggleAutoPullHeadphones() { setAutoPullHeadphones(!autoPullHeadphones) }
+
+    func setAutoPixelOnHeadphones(_ enabled: Bool) {
+        guard autoPixelOnHeadphones != enabled else { return }
+        autoPixelOnHeadphones = enabled
+        MacAudioHelper.updateConfig { $0["pixel_auto_on_headphones"] = enabled }
+        if enabled {
+            suppressAutoPixelUntilHeadphoneChange = false
+            autoPixelAttemptedThisSession = false
+            evaluateHeadphoneAutomation(isTransition: false)
+        } else {
+            autoStartedPixelForHeadphones = false
+        }
+        broadcastSseStatus(force: true)
+    }
+
+    func toggleAutoPixelOnHeadphones() { setAutoPixelOnHeadphones(!autoPixelOnHeadphones) }
+
+    private func handleHeadphoneStateChange(_ nowSelected: Bool) {
+        guard nowSelected != wasHeadphonesSelected else { return }
+        wasHeadphonesSelected = nowSelected
+        suppressAutoPullUntilHeadphoneChange = false
+        suppressAutoPixelUntilHeadphoneChange = false
+        autoPullConsumedForCurrentPlug = false
+        autoPixelAttemptedThisSession = false
+
+        if nowSelected {
+            evaluateHeadphoneAutomation(isTransition: true)
+        } else {
+            if autoStartedPixelForHeadphones {
+                autoStartedPixelForHeadphones = false
+                let px = pixelAudioBridge.snapshot()
+                if px.isStreaming || px.isConnecting {
+                    pixelAudioBridge.stop()
+                    pixelAudio = pixelAudioBridge.snapshot()
+                }
+            }
+            if autoPulledHeadphones {
+                autoPulledHeadphones = false
+                let curLink = linkEngine.snapshot()
+                if hostOutputBeforeAutoPull == "spdif" && curLink.hostOutputMode == "follow" {
+                    linkEngine.setHostOutputMode("spdif")
+                }
+                if curLink.mode == .host && modeBeforeAutoPull != .host {
+                    linkEngine.setMode(modeBeforeAutoPull, syncPeer: (modeBeforeAutoPull != .off))
+                }
+                link = linkEngine.snapshot()
+            }
+            onStatusBarNeedsUpdate?()
+        }
+    }
+
+    private func evaluateHeadphoneAutomation(isTransition: Bool) {
+        guard wasHeadphonesSelected else { return }
+
+        if autoPullHeadphones && !suppressAutoPullUntilHeadphoneChange && !autoPullConsumedForCurrentPlug {
+            let cur = linkEngine.snapshot()
+            if cur.mode != .off {
+                if cur.activeRole == .client && cur.peerOnline {
+                    modeBeforeAutoPull = cur.mode
+                    hostOutputBeforeAutoPull = cur.hostOutputMode
+                    autoPulledHeadphones = true
+                    autoPullConsumedForCurrentPlug = true
+                    if cur.hostOutputMode != "follow" { linkEngine.setHostOutputMode("follow") }
+                    linkEngine.setMode(.host, syncPeer: true)
+                    link = linkEngine.snapshot()
+                    onStatusBarNeedsUpdate?()
+                } else if cur.activeRole == .host {
+                    if cur.hostOutputMode == "spdif" {
+                        modeBeforeAutoPull = cur.mode
+                        hostOutputBeforeAutoPull = "spdif"
+                        autoPulledHeadphones = true
+                        linkEngine.setHostOutputMode("follow")
+                        link = linkEngine.snapshot()
+                        onStatusBarNeedsUpdate?()
+                    }
+                    if cur.peerOnline || isTransition {
+                        autoPullConsumedForCurrentPlug = true
+                    }
+                }
+            }
+        }
+
+        if autoPixelOnHeadphones && !suppressAutoPixelUntilHeadphoneChange && !autoPixelAttemptedThisSession {
+            autoPixelAttemptedThisSession = true
+            let px = pixelAudioBridge.snapshot()
+            if !px.isStreaming && !px.isConnecting {
+                autoStartedPixelForHeadphones = true
+                pixelAudioBridge.start()
+                pixelAudio = pixelAudioBridge.snapshot()
+                onStatusBarNeedsUpdate?()
+            }
+        }
     }
 
     func setLinkBufferMs(_ ms: Int) {
@@ -2379,6 +2548,13 @@ final class BeamViewModel: ObservableObject {
     // MARK: Native Android / Pixel Audio Pass-Through Controls
 
     func togglePixelAudio() {
+        let stopping = pixelAudio.isStreaming || pixelAudio.isConnecting
+        if stopping {
+            autoStartedPixelForHeadphones = false
+            if wasHeadphonesSelected { suppressAutoPixelUntilHeadphoneChange = true }
+        } else {
+            suppressAutoPixelUntilHeadphoneChange = false
+        }
         pixelAudioBridge.toggle()
         pixelAudio = pixelAudioBridge.snapshot()
         onStatusBarNeedsUpdate?()
@@ -3033,6 +3209,41 @@ struct BeamControlCenterView: View {
                     }
                     .padding(2)
                     .background(BeamTheme.cardBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+
+                HStack(spacing: 6) {
+                    Text("On Headphones")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(BeamTheme.textSecondary)
+                        .padding(.leading, 2)
+                    Spacer()
+                    HStack(spacing: 5) {
+                        Button { vm.toggleAutoPullHeadphones() } label: {
+                            HStack(spacing: 3.5) {
+                                Image(systemName: "headphones").font(.system(size: 9, weight: .semibold))
+                                Text("Auto-Pull Peer").font(.system(size: 9.5, weight: .semibold))
+                            }
+                            .padding(.horizontal, 7.5)
+                            .padding(.vertical, 3)
+                            .background(vm.autoPullHeadphones ? BeamTheme.accentSoft : BeamTheme.pillBg, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            .foregroundStyle(vm.autoPullHeadphones ? BeamTheme.accentLight : BeamTheme.textSecondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Auto-claim Primary (Follow Selected) when Headphones are plugged in/selected, and return to Auto on unplug")
+
+                        Button { vm.toggleAutoPixelOnHeadphones() } label: {
+                            HStack(spacing: 3.5) {
+                                Image(systemName: "iphone").font(.system(size: 9, weight: .semibold))
+                                Text("Auto Pixel").font(.system(size: 9.5, weight: .semibold))
+                            }
+                            .padding(.horizontal, 7.5)
+                            .padding(.vertical, 3)
+                            .background(vm.autoPixelOnHeadphones ? BeamTheme.cyanSoft : BeamTheme.pillBg, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            .foregroundStyle(vm.autoPixelOnHeadphones ? BeamTheme.cyan : BeamTheme.textSecondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Auto-stream Pixel 48 kHz audio into Headphones when Headphones are plugged in/selected (stops on unplug)")
+                    }
                 }
 
                 Text(vm.linkModeHintText)

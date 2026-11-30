@@ -636,6 +636,33 @@
                             </StackPanel>
                         </Border>
                     </Grid>
+                    <Grid Margin="0,0,0,4">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="On Headphones" FontSize="10.5" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="2,0,0,0"/>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal">
+                            <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="9"
+                                    Background="{Binding AutoPullHpBg}" Foreground="{Binding AutoPullHpFg}"
+                                    Padding="7.5,3" Margin="0,0,5,0" Click="LinkAutoPullHp_Click"
+                                    ToolTip="Auto-claim Primary (Follow Selected) when Headphones are plugged in/selected, and return to Auto on unplug">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="&#xE7F6;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="9.5" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                                    <TextBlock Text="Auto-Pull Peer" FontSize="9.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </Button>
+                            <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="9"
+                                    Background="{Binding AutoPixelHpBg}" Foreground="{Binding AutoPixelHpFg}"
+                                    Padding="7.5,3" Click="PixelAutoHp_Click"
+                                    ToolTip="Auto-stream Pixel 48 kHz audio into Headphones when Headphones are plugged in/selected (stops on unplug)">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="&#xE8EA;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="9.5" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                                    <TextBlock Text="Auto Pixel" FontSize="9.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </Button>
+                        </StackPanel>
+                    </Grid>
                     <TextBlock Text="{Binding LinkModeHintText}" FontSize="9.5" Foreground="{StaticResource TextSecondaryBrush}" Margin="2,0,0,8" TextTrimming="CharacterEllipsis"/>
 
                     <!-- Peer Mix Volume & Jitter Buffer Card -->

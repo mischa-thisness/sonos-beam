@@ -1483,15 +1483,19 @@ final class BeamLinkEngine: @unchecked Sendable {
         ring.reset()
         if restoreOutput {
             removeBlackHoleActivityListener()
-            let target: String
-            if Self.findDevice(matching: "spdif", isInput: false) != nil {
-                target = "USB SPDIF Adapter"
-            } else if let prev = previousOutputBeforeClient, !prev.lowercased().contains("blackhole") {
-                target = prev
-            } else {
-                target = "MacBook Pro Speakers"
+            // Only restore previous output if macOS is STILL on BlackHole (never clobber newly plugged-in Headphones!)
+            if MacAudioHelper.inspect().isBlackHoleSelected {
+                let target: String
+                if Self.findDevice(matching: "spdif", isInput: false) != nil {
+                    target = "USB SPDIF Adapter"
+                } else if let prev = previousOutputBeforeClient, !prev.lowercased().contains("blackhole") {
+                    target = prev
+                } else {
+                    target = "MacBook Pro Speakers"
+                }
+                Self.switchMacOutput(target)
             }
-            Self.switchMacOutput(target)
+            previousOutputBeforeClient = nil
         }
     }
 

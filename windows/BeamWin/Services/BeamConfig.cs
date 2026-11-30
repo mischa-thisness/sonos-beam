@@ -36,6 +36,9 @@ public sealed class BeamConfigData
     [JsonPropertyName("link_host_output")]
     public string LinkHostOutput { get; set; } = "follow"; // follow | spdif
 
+    [JsonPropertyName("link_auto_pull_headphones")]
+    public bool LinkAutoPullHeadphones { get; set; } = false;
+
     [JsonPropertyName("link_buffer_ms")]
     public int LinkBufferMs { get; set; } = 10;
 
@@ -65,6 +68,9 @@ public sealed class BeamConfigData
 
     [JsonPropertyName("pixel_dup")]
     public bool PixelDup { get; set; } = false;
+
+    [JsonPropertyName("pixel_auto_on_headphones")]
+    public bool PixelAutoOnHeadphones { get; set; } = false;
 
     [JsonPropertyName("pixel_usb_serial")]
     public string PixelUsbSerial { get; set; } = "";

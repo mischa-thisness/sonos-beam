@@ -786,6 +786,9 @@ final class BeamAgentServer: @unchecked Sendable {
             if let b = Self.intArg(args, "buffer_ms"), [6, 10, 16].contains(b) {
                 vm.linkEngine.setTargetBufferMs(b)
             }
+            if let ap = Self.boolArg(args, "auto_pull_headphones") {
+                DispatchQueue.main.async { vm.setAutoPullHeadphones(ap) }
+            }
         default:
             return (false, ["ok": false, "error": "invalid_action", "action": action])
         }
@@ -824,6 +827,9 @@ final class BeamAgentServer: @unchecked Sendable {
             }
             if let d = Self.boolArg(args, "dup") {
                 vm.pixelAudioBridge.setDuplicateOnPixel(d)
+            }
+            if let ahp = Self.boolArg(args, "auto_on_headphones") {
+                DispatchQueue.main.async { vm.setAutoPixelOnHeadphones(ahp) }
             }
         default:
             return (false, ["ok": false, "error": "invalid_action", "action": action])
@@ -1291,6 +1297,7 @@ final class BeamAgentServer: @unchecked Sendable {
                      "remote_gain": prop("integer", "Peer audio mix gain percentage (0-150)."),
                      "remote_mute": prop("boolean", "Mute/unmute incoming peer audio mix."),
                      "buffer_ms": prop("integer", "Jitter buffer target in ms (6, 10, or 16)."),
+                     "auto_pull_headphones": prop("boolean", "Auto-claim Primary (Follow Selected) when Headphones are plugged in/selected and return to Auto on unplug."),
                  ], required: ["action"]),
         makeTool("beam_android_audio", title: "Control Android / Pixel Audio Mixer",
                  description: "Start, stop, toggle, or configure raw 48 kHz stereo PCM audio streaming from a connected Android/Pixel device.",
@@ -1300,6 +1307,7 @@ final class BeamAgentServer: @unchecked Sendable {
                      "mute": prop("boolean", "Mute/unmute Android audio mix."),
                      "buffer_ms": prop("integer", "Adaptive jitter buffer target in ms (35, 50, or 80)."),
                      "dup": prop("boolean", "Also play audio on the phone speaker while streaming."),
+                     "auto_on_headphones": prop("boolean", "Auto-stream Pixel audio into Headphones when Headphones are plugged in/selected (stops on unplug)."),
                  ], required: ["action"]),
         makeTool("beam_announce", title: "Play Chime, TTS Announcement, or Lossless File",
                  description: "Play a non-destructive harmonic chime, speak a TTS notification through Sonos Beam, or stream a local lossless audio file (with automatic return to Optical TV).",

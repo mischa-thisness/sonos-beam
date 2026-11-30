@@ -490,6 +490,7 @@ public sealed class BeamLinkEngine : IDisposable
     private MMDevice? _activeOutDevice;
     private string _activeOutDeviceId = "";
     private string _activeOutDeviceName = "";
+    private string _preferredFollowOutName = "";
     private LowLatencyLoopbackCapture? _loopback;
     private MMDevice? _activeCaptureDevice;
     private WasapiOut? _clientSilentKeepAlive;
@@ -690,6 +691,8 @@ public sealed class BeamLinkEngine : IDisposable
             {
                 _localHasSpdif = st.SpdifConnected;
                 _virtualCableReady = st.HasVirtualCable;
+                if (!string.IsNullOrWhiteSpace(st.DefaultOutputName) && !WindowsAudioState.IsVirtualOrMirrorName(st.DefaultOutputName))
+                    _preferredFollowOutName = st.DefaultOutputName;
             }
             EvaluateRoleSerial();
             try { AudioDevicesChanged?.Invoke(); } catch { }
@@ -721,7 +724,11 @@ public sealed class BeamLinkEngine : IDisposable
                 if (_activeRole == "client") return false;
                 if (!string.IsNullOrEmpty(_activeOutDeviceName))
                     return WindowsAudioState.IsSpdifName(_activeOutDeviceName);
-                return _hostOutputMode == "spdif" && _localHasSpdif;
+                if (_hostOutputMode == "spdif")
+                    return _localHasSpdif;
+                if (!string.IsNullOrEmpty(_preferredFollowOutName))
+                    return WindowsAudioState.IsSpdifName(_preferredFollowOutName);
+                return false;
             }
         }
     }
@@ -839,7 +846,7 @@ public sealed class BeamLinkEngine : IDisposable
 
     public (float Rms, double FillMs, ulong Underruns, double Gain, bool Muted, int TargetBufferMs, string RouteLabel) GetPixelMixStats()
     {
-        string role, outName, hostMode;
+        string role, outName, followName, hostMode;
         bool spdif;
         int tgt;
         double fill;
@@ -847,6 +854,7 @@ public sealed class BeamLinkEngine : IDisposable
         {
             role = _activeRole;
             outName = _activeOutDeviceName;
+            followName = _preferredFollowOutName;
             hostMode = _hostOutputMode;
             spdif = _localHasSpdif;
             tgt = _pixelTargetBufferMs;
@@ -860,20 +868,26 @@ public sealed class BeamLinkEngine : IDisposable
             route = $"→ {WindowsAudioState.ShortenDeviceName(outName)}";
         else if (hostMode == "spdif" && spdif)
             route = "→ Beam";
+        else if (!string.IsNullOrEmpty(followName))
+            route = $"→ {WindowsAudioState.ShortenDeviceName(followName)}";
         else
             route = "→ Selected Output";
 
         return (_pixelRing.CurrentRms, fill, _pixelRing.UnderrunCount, _pixelGain, _pixelMuted, tgt, route);
     }
 
-    public void NotifyLocalHardware(bool hasSpdif, bool hasVirtualCable)
+    public void NotifyLocalHardware(bool hasSpdif, bool hasVirtualCable, string? defaultOutputName = null)
     {
         bool changed;
         lock (_stateLock)
         {
-            changed = (_localHasSpdif != hasSpdif) || (_virtualCableReady != hasVirtualCable);
+            string nextFollow = (!string.IsNullOrWhiteSpace(defaultOutputName) && !WindowsAudioState.IsVirtualOrMirrorName(defaultOutputName))
+                ? defaultOutputName
+                : _preferredFollowOutName;
+            changed = (_localHasSpdif != hasSpdif) || (_virtualCableReady != hasVirtualCable) || (_preferredFollowOutName != nextFollow);
             _localHasSpdif = hasSpdif;
             _virtualCableReady = hasVirtualCable;
+            _preferredFollowOutName = nextFollow;
         }
         if (changed) EvaluateRoleAsync();
     }
@@ -884,11 +898,18 @@ public sealed class BeamLinkEngine : IDisposable
         {
             var now = DateTime.UtcNow;
             bool peerAlive = (now - _peerLastSeen).TotalSeconds < 6.5;
-            string shortOut = !string.IsNullOrEmpty(_activeOutDeviceName)
-                ? WindowsAudioState.ShortenDeviceName(_activeOutDeviceName)
-                : (_hostOutputMode == "spdif" && _localHasSpdif ? "Beam" : "Output");
-            bool isSpdifOut = !string.IsNullOrEmpty(_activeOutDeviceName)
-                ? WindowsAudioState.IsSpdifName(_activeOutDeviceName)
+            string effOutName = !string.IsNullOrEmpty(_activeOutDeviceName)
+                ? _activeOutDeviceName
+                : (_hostOutputMode == "spdif" && _localHasSpdif
+                    ? "USB SPDIF Adapter"
+                    : (!string.IsNullOrEmpty(_preferredFollowOutName)
+                        ? _preferredFollowOutName
+                        : (_localHasSpdif ? "USB SPDIF Adapter" : "")));
+            string shortOut = !string.IsNullOrEmpty(effOutName)
+                ? WindowsAudioState.ShortenDeviceName(effOutName)
+                : "Output";
+            bool isSpdifOut = !string.IsNullOrEmpty(effOutName)
+                ? WindowsAudioState.IsSpdifName(effOutName)
                 : (_hostOutputMode == "spdif" && _localHasSpdif);
 
             return new BeamLinkSnapshot
@@ -902,7 +923,7 @@ public sealed class BeamLinkEngine : IDisposable
                 PeerRole = _peerRole,
                 ActiveRouteIp = _activeRouteIp,
                 ActiveRouteLabel = peerAlive ? _activeRouteLabel : "Peer offline",
-                ActiveOutDeviceName = _activeOutDeviceName,
+                ActiveOutDeviceName = effOutName,
                 ActiveOutDeviceShortName = shortOut,
                 IsOutputtingToSpdif = isSpdifOut,
                 RttMs = peerAlive ? _activeRttMs : 0,
@@ -1596,10 +1617,14 @@ public sealed class BeamLinkEngine : IDisposable
         if (restoreOutput && !string.IsNullOrEmpty(_previousOutputBeforeClient))
         {
             var audio = WindowsAudioHelper.Inspect(false);
-            string target = audio.SpdifConnected && !string.IsNullOrEmpty(audio.SpdifDeviceId)
-                ? audio.SpdifDeviceId
-                : _previousOutputBeforeClient;
-            WindowsAudioHelper.SetDefaultOutputDevice(target, unmuteIfSafe: false, pinNonBtMicIfBt: false);
+            // Only restore previous output if Windows is STILL on VB-Cable (never clobber newly plugged-in Headphones!)
+            if (audio.IsVirtualCableSelected)
+            {
+                string target = audio.SpdifConnected && !string.IsNullOrEmpty(audio.SpdifDeviceId)
+                    ? audio.SpdifDeviceId
+                    : _previousOutputBeforeClient;
+                WindowsAudioHelper.SetDefaultOutputDevice(target, unmuteIfSafe: false, pinNonBtMicIfBt: false);
+            }
             _previousOutputBeforeClient = null;
         }
     }

@@ -241,6 +241,8 @@ public partial class BeamWindow : Window
         if (sender is System.Windows.Controls.Button btn && btn.CommandParameter is string mode)
             _vm.SetHostOutputMode(mode);
     }
+    private void LinkAutoPullHp_Click(object sender, RoutedEventArgs e) => _vm.ToggleAutoPullHeadphones();
+    private void PixelAutoHp_Click(object sender, RoutedEventArgs e) => _vm.ToggleAutoPixelOnHeadphones();
     private void LinkRemoteMute_Click(object sender, RoutedEventArgs e) => _vm.ToggleLinkRemoteMute();
     private void LinkBuffer_Click(object sender, RoutedEventArgs e)
     {
