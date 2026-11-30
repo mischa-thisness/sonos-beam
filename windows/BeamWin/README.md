@@ -38,8 +38,10 @@ Native `.NET 8` WPF + Win32 system-tray control center for Sonos Beam Gen 2 (and
   BeamWin.exe --chime
   BeamWin.exe --tts "Dinner is ready"
   BeamWin.exe --push "C:\Music\track.flac"
-  BeamWin.exe --beamlink [status|swap|auto|host|client|off|follow|spdif] [--json]
-  BeamWin.exe --pixel-audio [status|on|beam|off|toggle|gain <0..150>|mute [on|off|toggle]|buffer <35|50|80>|dup [on|off|toggle]] [--json]
+  BeamWin.exe --beamlink [status|mode <auto|host|client|off>|swap|output <follow|spdif>] [--json]
+  BeamWin.exe --pixel-audio [status|on|off|start|beam|stop|toggle|gain <0..150>|mute [on|off|toggle]|buffer <35|50|80>|dup [on|off|toggle]] [--json]
+  BeamWin.exe --mcp
+  BeamWin.exe --mcp-config [http|claude|stdio|vscode|python]
   ```
 
 ## Build & Publish

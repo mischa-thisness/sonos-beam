@@ -1,6 +1,14 @@
 # Sonos Beam Control Suite, BeamLink & BeamPixel (v1.5.0)
 
-Zero-cloud, ultra-low-latency desktop control center, symmetrical dual-computer live audio bridge (**BeamLink**), native Android Quick Settings / Widget controller (**BeamPixel**), and **embedded MCP / AI Agent server** for **Sonos Beam (Gen 2)** (and compatible Sonos soundbars) across **macOS**, **Windows 11**, and **Android**.
+[![Release](https://img.shields.io/github/v/release/mischa-thisness/sonos-beam?style=flat-square)](https://github.com/mischa-thisness/sonos-beam/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
+[![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%2011%20%7C%20Android-222222?style=flat-square)](#quick-start)
+[![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP%20%26%20Stdio-6E56CF?style=flat-square)](#ai-agent--mcp-integration)
+[![Zero Cloud](https://img.shields.io/badge/Cloud-Zero%20Cloud%20Local%20LAN-16A34A?style=flat-square)](#security-model)
+
+Zero-cloud, ultra-low-latency desktop control center, symmetrical dual-computer live audio bridge (**BeamLink**), native Android Quick Settings / Widget controller (**BeamPixel**), and **native embedded MCP / REST / OpenAPI / SSE AI-agent server** for **Sonos Beam (Gen 2)** (and compatible Sonos soundbars) across **macOS**, **Windows 11**, and **Android**.
+
+[Highlights](#highlights) · [AI Agent & MCP](#ai-agent--mcp-integration) · [Quick Start](#quick-start) · [Configuration](#configuration-configsonos-beamconfigjson) · [Security Model](#security-model) · [Repository Layout](#repository-layout) · [Documentation](#documentation)
 
 Licensed under the [MIT License](LICENSE).
 
@@ -9,11 +17,11 @@ Licensed under the [MIT License](LICENSE).
 ## Highlights
 
 - **AI-Native / Full MCP Controllability (Zero Dependencies):**
-  - **Embedded Streamable HTTP MCP (`http://127.0.0.1:18420/mcp`):** Built directly into both `Beam.app` (Swift) and `BeamWin.exe` (C#) — connect Claude Code, Cursor, Antigravity, Codex, VS Code, or OpenAI Agents with zero Python/Node install.
-  - **Universal Stdio MCP:** Zero-dependency Python 3 stdlib server (`mcp/sonos_beam_mcp.py`, macOS/Windows/Linux, with standalone Sonos UPnP fallback when the GUI app is closed) + native `BeamWin.exe --mcp` on Windows.
-  - **10 Intent-Shaped Tools + 4 Live Resources + 4 Prompts:** Full control over Sonos Beam, OS audio routing, BeamLink dual-PC mixing, Android audio, non-destructive Chime/TTS announcements, and 1-call macros (`cinema`, `late_night`, `focus_headphones`, `meeting_mute`, `stealth_hardware`).
+  - **Embedded Streamable HTTP MCP (`http://127.0.0.1:18420/mcp`):** Built directly into both `Beam.app` (Swift) and `BeamWin.exe` (C#) — connect Claude Code, Cursor, Antigravity, Codex, VS Code, Windsurf, or OpenAI Agents with zero Python/Node install.
+  - **Universal Stdio MCP:** Zero-dependency Python 3 stdlib server (`mcp/sonos_beam_mcp.py`, macOS/Windows/Linux, with standalone Sonos UPnP fallback when the GUI app is closed) + native zero-Python `BeamWin.exe --mcp` on Windows.
+  - **10 Intent-Shaped Tools + 4 Live Resources + 4 Prompts:** Full control over Sonos Beam, OS audio routing, BeamLink dual-PC mixing, Android audio, non-destructive Chime/TTS announcements, and 1-call macros (`cinema`, `music`, `late_night`, `focus_headphones`, `meeting_mute`, `stealth_hardware`, `tv_reset`).
   - **Local REST API v1 + OpenAPI 3.1 + Live SSE Events:** `/api/v1/*`, `/openapi.json`, `/.well-known/agent.json`, and `/api/v1/events` real-time SSE stream, plus repo-root [llms.txt](llms.txt) and portable [skills/sonos-beam/SKILL.md](skills/sonos-beam/SKILL.md).
-  - **Built-In Safety Guardrails:** Configurable **Max Agent Volume** ceiling (`agent_max_volume`, default `50%`) and 1-click **AI Agent / MCP** toggle + **Copy MCP Config** button right in the **Hardware** tab.
+  - **Built-In Safety Guardrails:** Configurable **Max Agent Volume** ceiling (`agent_max_volume`, default `50%`), loopback-only default with browser `Origin:` CSRF blocking, optional remote Bearer token, and 1-click **AI Agent / MCP** toggle + **Copy MCP Config** right in the **Hardware** tab.
 
 - **Zero-Cloud Local UPnP Control (macOS `Beam.app` + Windows `BeamWin`):**
   - Direct local LAN UPnP/SOAP on port `1400` with automatic SSDP + subnet auto-discovery on first launch — no Sonos cloud account or official app required.
@@ -35,18 +43,89 @@ Licensed under the [MIT License](LICENSE).
 
 ---
 
+## AI Agent & MCP Integration
+
+Whenever `Beam.app` or `BeamWin.exe` is running, your Sonos Beam, desktop audio routing, BeamLink bridge, and Android audio mixer are immediately controllable by any AI agent over **Streamable HTTP MCP**, **stdio MCP**, or **REST + SSE**.
+
+### 1-Step MCP Connection
+
+**Option A — Embedded Streamable HTTP MCP (Recommended · Zero Dependencies):**
+Works with Antigravity, Cursor, Claude Code, Codex, Windsurf, and OpenAI Agents (or click **Copy MCP Config** in the **Hardware** tab):
+```json
+{
+  "mcpServers": {
+    "sonos-beam": {
+      "url": "http://127.0.0.1:18420/mcp"
+    }
+  }
+}
+```
+For **VS Code** (`.vscode/mcp.json`), use `"servers": { "sonos-beam": { "type": "http", "url": "http://127.0.0.1:18420/mcp" } }`.
+
+**Option B — Stdio MCP (Claude Desktop / Offline Fallback / Zero-Python Windows):**
+- **Cross-platform Python 3 stdlib** (proxies live `:18420/mcp`, falls back to direct Sonos UPnP if the desktop app is closed):
+  ```json
+  { "mcpServers": { "sonos-beam": { "command": "python3", "args": ["/path/to/sonos-beam/mcp/sonos_beam_mcp.py"] } } }
+  ```
+- **Windows native (zero Python):**
+  ```json
+  { "mcpServers": { "sonos-beam": { "command": "C:\\path\\to\\BeamWin.exe", "args": ["--mcp"] } } }
+  ```
+- **CLI Config Generators:** Run `sonos-beam mcp-config [http|claude|cursor|antigravity|codex|vscode|stdio]` (macOS) or `BeamWin.exe --mcp-config [http|claude|stdio|vscode|python]` (Windows).
+
+### MCP Tools, Resources & Prompts
+
+| Tool | Read-Only | Controls |
+|---|---|---|
+| `beam_status` | Yes | Unified live snapshot: Sonos + OS outputs + BeamLink + Android + safety caps |
+| `beam_discover` | No | SSDP + LAN Sonos speaker discovery or manual `set_ip` pin |
+| `beam_volume` | No | Context-aware (`active` / `beam` / `local`) get/set/step/ramp/mute (enforces `agent_max_volume`) |
+| `beam_eq_and_dsp` | No | Presets (`flat`, `music`, `cinema`, `night`, `voice`) or batch Bass/Treble/Height/Dialog/Loudness/Night/Speech |
+| `beam_audio_route` | No | Switch desktop output (`beam` / `headphones` / `speakers` / name), Optical TV, keep-alive, ungroup |
+| `beam_link` | No | Dual-PC BeamLink roles (`auto` / `host` / `client` / `off`), `swap`, `follow` / `spdif`, `pull_to_headphones`, gain/buffer |
+| `beam_android_audio` | No | Android/Pixel 48 kHz raw-PCM mixer (`start` / `beam` / `stop` / `toggle` / gain / mute / buffer / dup) |
+| `beam_announce` | No | Harmonic `chime`, native `tts` speech announcements, or lossless `push_file` (auto-returns to Optical TV) |
+| `beam_hardware` | No | Status LED, touch button lock, IR repeater/LED, TV autoplay, sleep timer, room rename, sleep auto-mute, volume keys |
+| `beam_scene` | No | 1-call macros: `cinema`, `music`, `late_night`, `focus_headphones`, `meeting_mute`, `stealth_hardware`, `tv_reset` |
+
+- **4 Live Resources (`resources/read`):** `beam://status`, `beam://devices`, `beam://link`, `beam://config` *(secret tokens automatically redacted)*.
+- **4 Built-In Prompts (`prompts/get`):** `movie-night`, `late-night-listening`, `diagnose-audio`, `announce`.
+
+### Local REST API v1, OpenAPI 3.1 & Real-Time SSE
+
+All tools are also exposed as standard JSON HTTP endpoints on `http://127.0.0.1:18420`:
+- **Discovery & Live Stream:** `GET /.well-known/agent.json`, `GET /openapi.json` (OpenAPI 3.1.0), `GET /api/v1/status`, `GET /api/v1/devices`, `GET /api/v1/config`, `GET /api/v1/events` (`text/event-stream` SSE).
+- **Control (`POST`):** `/api/v1/sonos/volume`, `/api/v1/sonos/dsp`, `/api/v1/sonos/discover`, `/api/v1/sonos/hardware`, `/api/v1/audio/route`, `/api/v1/link`, `/api/v1/android`, `/api/v1/announce`, `/api/v1/scene`.
+
+```bash
+# Inspect unified state
+curl -s http://127.0.0.1:18420/api/v1/status
+
+# Trigger a 1-call late-night scene
+curl -s -X POST http://127.0.0.1:18420/api/v1/scene \
+  -H "Content-Type: application/json" \
+  -d '{"scene":"late_night"}'
+
+# Subscribe to real-time state updates (SSE)
+curl -N http://127.0.0.1:18420/api/v1/events
+```
+
+See [mcp/README.md](mcp/README.md) for full schemas, remote Bearer token auth, and self-test instructions (`python3 mcp/sonos_beam_mcp.py --self-test`).
+
+---
+
 ## Repository Layout
 
 ```text
 sonos-beam/
 ├── macos/
-│   ├── BeamApp/                  # Beam.app (SwiftUI + CoreAudio + BeamLink + Android Audio)
+│   ├── BeamApp/                  # Beam.app (SwiftUI + CoreAudio + BeamLink + Android Audio + MCP)
 │   ├── cli/                      # sonos-beam CLI, spdif_keepalive.c, measure_latency.swift
 │   ├── hammerspoon/              # Optional rotary-knob & volume-key controller (Lua)
 │   ├── raycast/                  # macOS Raycast Script Commands (beam-*.sh)
 │   └── launchagents/             # us.thisness.beam.plist LaunchAgent template
 ├── windows/
-│   ├── BeamWin/                  # .NET 8 WPF + WASAPI tray app & CLI
+│   ├── BeamWin/                  # .NET 8 WPF + WASAPI tray app, CLI & embedded MCP
 │   ├── raycast/                  # Windows Raycast Script Commands (beam-*.ps1)
 │   └── build.ps1                 # Single-command publish & optional tray restart
 ├── android/
@@ -81,9 +160,10 @@ sonos-beam/
 
 *(For ultra-low-latency desktop optical audio into Sonos Beam Gen 2, connect a `48 kHz / 24-bit` USB-to-TOSLINK optical adapter — e.g. USB SPDIF Adapter — into Sonos Beam's included Optical-to-HDMI adapter.)*
 
-### 2. Build & Run
+### 2. Build & Run (or Download Prebuilt Releases)
 
 #### macOS
+Download `Beam-v1.5.0-macos-arm64.zip` from [GitHub Releases](https://github.com/mischa-thisness/sonos-beam/releases) (drag `Beam.app` to `/Applications`), or build from source:
 ```bash
 git clone https://github.com/mischa-thisness/sonos-beam.git
 cd sonos-beam
@@ -107,13 +187,14 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/us.thisness.beam.plist
 ```
 
 #### Windows 11
+Download `BeamWin-v1.5.0-win-x64.zip` from [GitHub Releases](https://github.com/mischa-thisness/sonos-beam/releases), extract it, and run `BeamWin.exe --tray` — or build from source:
 ```powershell
 git clone https://github.com/mischa-thisness/sonos-beam.git
 cd sonos-beam\windows
 .\build.ps1
 .\BeamWin\publish\BeamWin.exe --tray
 ```
-Or download the prebuilt `BeamWin-v1.5.0-win-x64.zip` from [GitHub Releases](https://github.com/mischa-thisness/sonos-beam/releases), extract it, and run `BeamWin.exe --tray`. Toggle **Start with Windows** in the **Hardware** tab to install an automatic startup entry (or elevated `\BeamWin-Tray` task when run as Administrator).
+Toggle **Start with Windows** in the **Hardware** tab to install an automatic startup entry (or elevated `\BeamWin-Tray` task when run as Administrator).
 
 *(If using BeamLink or Android Direct UDP across machines on Windows, allow `UDP 18422`, `UDP 18423`, and `TCP 18420` inbound for `BeamWin.exe` in Windows Defender Firewall on your Private network.)*
 
@@ -150,30 +231,19 @@ Both `Beam.app` and `BeamWin` share the exact same config schema at `~/.config/s
 3. **Android / Pixel Bridge Setup:**
    - **USB ADB:** Plug in your Android device with USB Debugging enabled; `Beam.app` / `BeamWin` automatically picks the first online USB device (or set `"pixel_usb_serial"` to pin a specific device).
    - **Wireless ADB / Direct UDP / BeamPixel App Control:** Add your phone's LAN and/or Tailscale IPs to `"pixel_allowed_ips"` (and optionally set `"pixel_lan_ip"` / `"pixel_tailscale_ip"` for Wireless ADB auto-reconnect). For extra authentication on `:18420`, set `"pixel_control_token"` to a shared secret and paste the same token in the Android app's Settings dialog.
+4. **AI Agent & MCP Guardrails:**
+   - `"agent_mcp_enabled"` (default `true`): Master kill switch for `/mcp` and `/api/v1/*` (also togglable in the **Hardware** tab).
+   - `"agent_max_volume"` (default `50`): Hard volume ceiling enforced on AI agent volume mutations unless `"force": true` is passed (adjustable via the **Max Agent Vol** slider in the **Hardware** tab).
+   - `"agent_remote_token"` (default `""`): Leave blank for loopback-only (`127.0.0.1`), or set a strong secret to allow remote LAN/Tailscale agents via `Authorization: Bearer <token>`.
 
 ---
 
 ## Security Model
 
-- **Zero Cloud:** All Sonos UPnP, BeamLink UDP, and Android bridge traffic stays strictly on your local network (or private Tailscale mesh).
+- **Zero Cloud:** All Sonos UPnP, BeamLink UDP, Android bridge, and MCP/REST/SSE traffic stays strictly on your local network (or private Tailscale mesh).
 - **Strict IP Allowlists:** `UDP :18422` (audio) and `UDP :18423` (control) drop packets from any IP not in your configured `link_peer_ips` / `pixel_allowed_ips`.
-- **Browser CSRF / DNS-Rebinding Defense:** All control endpoints on `TCP :18420` reject any request carrying a browser `Origin:` header (`403`) and return `Cache-Control: no-store`. BeamLink role-control routes are loopback-only (`127.0.0.1`), and Android remote control requires either an allowlisted IP or a constant-time `X-Beam-Token` match.
-
----
-
-## AI Agent & MCP Quick Connect
-
-With `Beam.app` or `BeamWin.exe` running, point any MCP client at `http://127.0.0.1:18420/mcp` (or click **Copy MCP Config** in the **Hardware** tab):
-```json
-{
-  "mcpServers": {
-    "sonos-beam": {
-      "url": "http://127.0.0.1:18420/mcp"
-    }
-  }
-}
-```
-See [mcp/README.md](mcp/README.md) for stdio setup (`python3 mcp/sonos_beam_mcp.py` / `BeamWin.exe --mcp`), OpenAPI 3.1 (`/openapi.json`), SSE live events (`/api/v1/events`), and remote token auth.
+- **Browser CSRF / DNS-Rebinding Defense:** All control endpoints on `TCP :18420` reject any request carrying a browser `Origin:` header (`403`) and return `Cache-Control: no-store`. BeamLink role-control routes are loopback-only (`127.0.0.1`), MCP/REST routes require loopback or a constant-time `Authorization: Bearer <agent_remote_token>`, and Android remote control requires either an allowlisted IP or a constant-time `X-Beam-Token` match.
+- **Secret Redaction & Agent Volume Cap:** `beam://config` and `GET /api/v1/config` automatically redact `agent_remote_token` and `pixel_control_token`, and `agent_max_volume` protects against runaway volume commands.
 
 ---
 
@@ -181,5 +251,6 @@ See [mcp/README.md](mcp/README.md) for stdio setup (`python3 mcp/sonos_beam_mcp.
 
 - [mcp/README.md](mcp/README.md) — MCP Streamable HTTP & stdio setup, 10 tools, 4 resources, 4 prompts, REST/SSE API, and safety guardrails.
 - [skills/sonos-beam/SKILL.md](skills/sonos-beam/SKILL.md) — Drop-in portable AI agent skill.
+- [llms.txt](llms.txt) — Concise machine-readable index for LLMs and autonomous coding agents.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Wire protocol v1 specification, measured acoustic latency benchmarks, and platform engineering notes.
 - [windows/BeamWin/README.md](windows/BeamWin/README.md) — Windows tray applet features and full CLI reference.
