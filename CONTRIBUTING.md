@@ -1,0 +1,48 @@
+# Contributing to `sonos-beam`
+
+Thank you for your interest in contributing to **Sonos Beam Control Suite, BeamLink & BeamPixel**!
+
+## Development Setup
+
+### Windows 11 (`windows/BeamWin`)
+Requires the [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0) on Windows 11 (x64):
+```powershell
+dotnet build windows\BeamWin\BeamWin.csproj -c Release
+# Optional full single-file publish:
+cd windows
+.\build.ps1
+```
+
+### macOS (`macos/BeamApp` & `macos/cli`)
+Requires macOS 14+ (Apple Silicon), Xcode Command Line Tools (`swiftc`), and Python 3.9+:
+```bash
+cd macos/BeamApp
+./build.sh
+```
+
+### Android (`android/BeamPixel`)
+Requires Android SDK (API 35), JDK 17+, Gradle, and `adb`:
+```bash
+./android/install.sh
+```
+
+### Universal Python MCP Server (`mcp/sonos_beam_mcp.py`)
+Requires Python 3.9+ (zero third-party `pip` packages):
+```bash
+python3 -m py_compile mcp/sonos_beam_mcp.py macos/cli/sonos-beam
+python3 mcp/sonos_beam_mcp.py --self-test
+```
+
+## Feature Parity & Engineering Standards
+
+- **macOS ↔ Windows ↔ Python Parity:** Keep config keys (`config/config.example.json`), the `BLNK` wire protocol (`docs/ARCHITECTURE.md`), MCP tool/resource/prompt schemas (10 tools, 4 resources, 4 prompts), REST endpoints (`/api/v1/*`), and safety guardrails aligned across `BeamAgentServer.swift`, `BeamAgentServer.cs`, and `mcp/sonos_beam_mcp.py`.
+- **Zero-Cloud Architecture:** All Sonos UPnP, BeamLink UDP, Android audio, and AI agent traffic must remain strictly local or over your private network.
+- **Zero-PII Hygiene:** Never commit personal hostnames, private Tailscale domains, LAN/Tailscale IPs, Sonos UDNs, device serial numbers, tokens, emails, or hardcoded user home directories. Use RFC 5737 / RFC 6598 documentation placeholders (`192.168.1.20`, `100.64.0.20`, `Studio-Mac`, `Desk-PC`) in examples and docs.
+
+## Pull Request Checklist
+
+1. Confirm `dotnet build windows/BeamWin/BeamWin.csproj -c Release` succeeds with 0 errors (when editing C#).
+2. Confirm `macos/BeamApp/build.sh` succeeds on macOS 14+ (when editing Swift).
+3. Run `python3 -m py_compile mcp/sonos_beam_mcp.py macos/cli/sonos-beam` and `python3 mcp/sonos_beam_mcp.py --self-test` and verify exit code `0`.
+4. Confirm no personal hostnames, IPs, serials, UDNs, hardcoded user paths, or tokens appear in `git diff`.
+5. Update `README.md`, `mcp/README.md`, `llms.txt`, and `config/config.example.json` if adding tools, endpoints, or configuration fields.

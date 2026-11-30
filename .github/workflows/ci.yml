@@ -1,0 +1,96 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  python-mcp-and-hygiene:
+    name: Python MCP Self-Test & Hygiene Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Syntax check Python scripts
+        run: |
+          python3 -m py_compile \
+            mcp/sonos_beam_mcp.py \
+            macos/cli/sonos-beam
+
+      - name: Validate example config JSON
+        run: |
+          python3 -c 'import json; d = json.load(open("config/config.example.json", encoding="utf-8")); assert d["agent_mcp_enabled"] is True and d["agent_max_volume"] == 50'
+
+      - name: Run MCP self-test & config generators
+        run: |
+          python3 mcp/sonos_beam_mcp.py --self-test
+          python3 mcp/sonos_beam_mcp.py --print-config http >/dev/null
+          python3 mcp/sonos_beam_mcp.py --print-config stdio >/dev/null
+          python3 mcp/sonos_beam_mcp.py --print-config vscode >/dev/null
+
+      - name: Zero-PII & path hygiene audit
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+
+          root = pathlib.Path(".")
+          skip_dirs = {".git", "obj", "bin", "publish", "publish_stage", "__pycache__", ".gradle", "build"}
+          patterns = [
+              ("hardcoded_windows_user_path", re.compile(r"C:\\\\?Users\\\\?[A-Za-z0-9._-]+(?!\\<)", re.IGNORECASE)),
+              ("hardcoded_macos_user_path", re.compile(r"/Users/(?!<|\$)[A-Za-z0-9._-]+/")),
+              ("non_example_tailscale_fqdn", re.compile(r"\b[a-z0-9-]+\.(?!example\.ts\.net\b)[a-z0-9-]+\.ts\.net\b", re.IGNORECASE)),
+              ("bearer_literal_secret", re.compile(r"Authorization:\s*Bearer\s+(?!<|test-|wrong-|\$)[A-Za-z0-9._-]{16,}")),
+              ("sonos_real_rincon", re.compile(r"\bRINCON_[0-9A-F]{17}\b")),
+          ]
+          hits = []
+          for p in root.rglob("*"):
+              if not p.is_file() or any(part in skip_dirs for part in p.parts):
+                  continue
+              if p.suffix.lower() in {".ico", ".png", ".exe", ".dll", ".pyc", ".icns", ".jpg", ".jar", ".apk"}:
+                  continue
+              try:
+                  text = p.read_text(encoding="utf-8", errors="ignore")
+              except Exception:
+                  continue
+              for label, rx in patterns:
+                  for m in rx.finditer(text):
+                      val = m.group(0)
+                      if any(x in val.lower() for x in ("your-user", "username", "yourname")):
+                          continue
+                      if label == "sonos_real_rincon" and val.upper() == "RINCON_000E58A1B2C301400":
+                          continue
+                      hits.append(f"{p}: [{label}] {val}")
+          if hits:
+              print("Hygiene violations found:\n" + "\n".join(hits), file=sys.stderr)
+              sys.exit(1)
+          print("Hygiene check passed: 0 violations.")
+          PY
+
+  windows-dotnet-build:
+    name: Windows BeamWin (.NET 8 Release)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Build BeamWin
+        run: dotnet build windows/BeamWin/BeamWin.csproj -c Release --nologo
+
+      - name: Verify BeamWin --mcp-config output
+        shell: pwsh
+        run: |
+          @'
+          import json, subprocess
+          r = subprocess.run(["windows/BeamWin/bin/Release/net8.0-windows/BeamWin.exe", "--mcp-config", "http"], capture_output=True, text=True, check=True)
+          cfg = json.loads(r.stdout)
+          assert cfg["mcpServers"]["sonos-beam"]["url"].endswith("/mcp")
+          print("BeamWin --mcp-config verified:", cfg["mcpServers"]["sonos-beam"]["url"])
+          '@ | python -

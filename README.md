@@ -1,6 +1,7 @@
 # Sonos Beam Control Suite, BeamLink & BeamPixel (v1.5.0)
 
 [![Release](https://img.shields.io/github/v/release/mischa-thisness/sonos-beam?style=flat-square)](https://github.com/mischa-thisness/sonos-beam/releases)
+[![CI](https://github.com/mischa-thisness/sonos-beam/actions/workflows/ci.yml/badge.svg)](https://github.com/mischa-thisness/sonos-beam/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
 [![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%2011%20%7C%20Android-222222?style=flat-square)](#quick-start)
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP%20%26%20Stdio-6E56CF?style=flat-square)](#ai-agent--mcp-integration)
@@ -91,6 +92,14 @@ For **VS Code** (`.vscode/mcp.json`), use `"servers": { "sonos-beam": { "type": 
 - **4 Live Resources (`resources/read`):** `beam://status`, `beam://devices`, `beam://link`, `beam://config` *(secret tokens automatically redacted)*.
 - **4 Built-In Prompts (`prompts/get`):** `movie-night`, `late-night-listening`, `diagnose-audio`, `announce`.
 
+### What Your AI Agent Can Do (Example Prompts)
+
+- **Diagnose live audio & dual-PC latency (Read):** *"Check why Beam sounds quiet right now — inspect Sonos volume, Optical TV signal, BeamLink RTT, and which desktop audio output is active."* → calls `beam_status` and `beam://link`.
+- **Switch scenes in one call (Write):** *"Switch to late-night listening: turn on Night Sound and Speech Enhancement, lower bass, dim the status LED, and ramp volume to 18%."* → calls `beam_scene(scene="late_night")` and `beam_volume(action="ramp", ...)` while enforcing `agent_max_volume`.
+- **Re-route dual-PC + phone audio (Write):** *"Swap BeamLink so the Mac is Primary, route both computers + my Android phone through my headphones, and mute the speaker."* → calls `beam_link(action="swap")`, `beam_audio_route(target="headphones")`, and `beam_android_audio(action="start")`.
+- **Non-destructive spoken alert (Write):** *"Play a gentle chime on Sonos Beam and announce that the build finished, then return to Optical TV automatically."* → calls `beam_announce(action="chime")` + `beam_announce(action="tts", ...)`.
+- **Safety-bounded volume check (Guardrail):** *"Turn Sonos Beam up to 80%."* → automatically clamped/blocked by `agent_max_volume` (default `50%`) unless explicitly overridden with `force: true`.
+
 ### Local REST API v1, OpenAPI 3.1 & Real-Time SSE
 
 All tools are also exposed as standard JSON HTTP endpoints on `http://127.0.0.1:18420`:
@@ -141,8 +150,11 @@ sonos-beam/
 │   └── config.example.json       # Shared ~/.config/sonos-beam/config.json schema
 ├── docs/
 │   └── ARCHITECTURE.md           # Wire protocol v1, MCP/REST/SSE spec & benchmarks
+├── .github/workflows/ci.yml      # CI: Python MCP self-test, Zero-PII audit & Windows .NET 8 build
 ├── llms.txt                      # Machine-readable AI discovery index
 ├── AGENTS.md                     # Developer / coding-agent quick context
+├── SECURITY.md                   # Security architecture & vulnerability disclosure policy
+├── CONTRIBUTING.md               # Contribution & parity checklist
 └── LICENSE                       # MIT License
 ```
 
@@ -250,7 +262,12 @@ Both `Beam.app` and `BeamWin` share the exact same config schema at `~/.config/s
 ## Documentation
 
 - [mcp/README.md](mcp/README.md) — MCP Streamable HTTP & stdio setup, 10 tools, 4 resources, 4 prompts, REST/SSE API, and safety guardrails.
-- [skills/sonos-beam/SKILL.md](skills/sonos-beam/SKILL.md) — Drop-in portable AI agent skill.
 - [llms.txt](llms.txt) — Concise machine-readable index for LLMs and autonomous coding agents.
+- [AGENTS.md](AGENTS.md) — Developer & coding-agent quick workspace context.
+- [skills/sonos-beam/SKILL.md](skills/sonos-beam/SKILL.md) — Drop-in portable AI agent skill.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Wire protocol v1 specification, measured acoustic latency benchmarks, and platform engineering notes.
 - [windows/BeamWin/README.md](windows/BeamWin/README.md) — Windows tray applet features and full CLI reference.
+- [config/config.example.json](config/config.example.json) — Shared `~/.config/sonos-beam/config.json` schema.
+- [SECURITY.md](SECURITY.md) — Local-first threat model, volume/CSRF guardrails, and vulnerability reporting.
+- [CONTRIBUTING.md](CONTRIBUTING.md) — Build instructions, parity standards, and PR checklist.
+- [LICENSE](LICENSE) — MIT License.
