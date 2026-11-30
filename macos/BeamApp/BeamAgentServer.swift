@@ -1,0 +1,1397 @@
+import AppKit
+import Foundation
+
+// MARK: - Embedded AI Agent & Model Context Protocol (MCP) Server for macOS Beam.app (:18420)
+// Exact 1:1 parity with Windows BeamWin BeamAgentServer.cs:
+//   - POST /mcp (Streamable HTTP MCP JSON-RPC 2.0: 10 tools, 4 resources, 4 prompts, structured outputs)
+//   - GET  /api/v1/{status|devices|config|events} (REST + SSE live state stream)
+//   - POST /api/v1/{tool/<name>|sonos/volume|sonos/dsp|sonos/discover|sonos/hardware|audio/route|link|android|announce|scene}
+//   - GET  /openapi.json (OpenAPI 3.1.0 schema)
+//   - GET  /.well-known/agent.json (machine-readable agent discovery manifest)
+
+final class BeamAgentServer: @unchecked Sendable {
+    static let serverVersion = "1.5.0"
+    static let supportedProtocols: Set<String> = [
+        "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-01-26"
+    ]
+
+    private static let presets: [String: (name: String, bass: Int, treble: Int, height: Int, loudness: Bool, night: Bool, speech: Bool)] = [
+        "flat":   ("Flat",    0, 0, 0, false, false, false),
+        "music":  ("Music",   2, 2, 0, true,  false, false),
+        "cinema": ("Cinema",  3, 2, 4, true,  false, true),
+        "night":  ("Night",  -2, 0, 0, false, true,  true),
+        "voice":  ("Voice",  -2, 3, 0, false, false, true),
+    ]
+
+    private weak var vm: BeamViewModel?
+    private let sessionId = "beamapp-" + UUID().uuidString.prefix(12).lowercased()
+
+    init(vm: BeamViewModel) {
+        self.vm = vm
+    }
+
+    static func constantTimeEquals(_ a: String, _ b: String) -> Bool {
+        let ab = Array(a.utf8)
+        let bb = Array(b.utf8)
+        guard ab.count == bb.count, !ab.isEmpty else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<ab.count { diff |= ab[i] ^ bb[i] }
+        return diff == 0
+    }
+
+    static func authorizeAgentRequest(remoteIP: String, token: String?) -> Bool {
+        if remoteIP == "127.0.0.1" { return true }
+        let cfg = MacAudioHelper.loadConfig()
+        let expected = (cfg["agent_remote_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !expected.isEmpty, let provided = token?.trimmingCharacters(in: .whitespacesAndNewlines), !provided.isEmpty else {
+            return false
+        }
+        return constantTimeEquals(provided, expected)
+    }
+
+    static func isAgentMcpEnabled(cfg: [String: Any]? = nil) -> Bool {
+        let c = cfg ?? MacAudioHelper.loadConfig()
+        return (c["agent_mcp_enabled"] as? Bool) ?? true
+    }
+
+    static func agentMaxVolume(cfg: [String: Any]? = nil) -> Int {
+        let c = cfg ?? MacAudioHelper.loadConfig()
+        let raw = (c["agent_max_volume"] as? Int) ?? (c["agent_max_volume"] as? Double).map { Int($0.rounded()) } ?? 50
+        return max(10, min(100, raw))
+    }
+
+    static func formatMcpClientConfig(client: String = "http") -> String {
+        let c = client.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let obj: [String: Any]
+        switch c {
+        case "vscode":
+            obj = [
+                "servers": [
+                    "sonos-beam": [
+                        "type": "http",
+                        "url": "http://127.0.0.1:18420/mcp",
+                    ]
+                ]
+            ]
+        case "stdio", "claude", "python":
+            obj = [
+                "mcpServers": [
+                    "sonos-beam": [
+                        "command": "python3",
+                        "args": ["mcp/sonos_beam_mcp.py"],
+                    ]
+                ]
+            ]
+        default:
+            obj = [
+                "mcpServers": [
+                    "sonos-beam": [
+                        "url": "http://127.0.0.1:18420/mcp",
+                    ]
+                ]
+            ]
+        }
+        if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
+           let str = String(data: data, encoding: .utf8) {
+            return str
+        }
+        return "{\"mcpServers\":{\"sonos-beam\":{\"url\":\"http://127.0.0.1:18420/mcp\"}}}"
+    }
+
+    // MARK: - Main-Thread Safe Snapshot Reader
+
+    private struct UiSnap {
+        var online: Bool = false
+        var ip: String = ""
+        var rincon: String = ""
+        var room: String = "Beam"
+        var firmware: String = ""
+        var audioIn: String = "Offline"
+        var transport: String = "STOPPED"
+        var isTV: Bool = true
+        var volume: Int = 0
+        var muted: Bool = false
+        var localVolume: Int = 50
+        var localMuted: Bool = false
+        var isLocalActive: Bool = false
+        var bass: Int = 0
+        var treble: Int = 0
+        var height: Int = 0
+        var dialogSync: Int = 0
+        var loudness: Bool = false
+        var nightMode: Bool = false
+        var speech: Bool = false
+        var ledOn: Bool = false
+        var buttonsLocked: Bool = false
+        var irRepeater: Bool = false
+        var irLed: Bool = false
+        var tvAutoplay: Bool = true
+        var sleepTimer: String = ""
+        var activePreset: String = ""
+        var autoReturnOptical: Bool = true
+        var macAudio: MacAudioState = MacAudioState()
+        var port: UInt16 = 18420
+    }
+
+    private func readUiSnap() -> UiSnap {
+        guard let vm = vm else { return UiSnap() }
+        var out = UiSnap()
+        let readBlock = { @MainActor in
+            out.online = vm.online
+            out.ip = vm.ip
+            out.rincon = vm.client.rincon
+            out.room = vm.roomName
+            out.firmware = vm.firmware
+            out.audioIn = vm.audioInLabel
+            out.transport = vm.transportState
+            out.isTV = vm.isTVSource
+            out.volume = Int(vm.volume.rounded())
+            out.muted = vm.muted
+            out.localVolume = Int(vm.localVolume.rounded())
+            out.localMuted = vm.localMuted
+            out.isLocalActive = vm.isLocalOutputVolumeActive
+            out.bass = Int(vm.bass.rounded())
+            out.treble = Int(vm.treble.rounded())
+            out.height = Int(vm.heightLevel.rounded())
+            out.dialogSync = vm.dialogSync
+            out.loudness = vm.loudness
+            out.nightMode = vm.nightMode
+            out.speech = vm.speechEnhancement
+            out.ledOn = vm.ledOn
+            out.buttonsLocked = vm.buttonsLocked
+            out.irRepeater = vm.irRepeaterOn
+            out.irLed = vm.irLedFeedbackOn
+            out.tvAutoplay = vm.tvAutoplay
+            out.sleepTimer = vm.sleepTimer
+            out.activePreset = vm.activePresetId
+            out.autoReturnOptical = vm.autoReturnToOptical
+            out.macAudio = vm.macAudio
+            out.port = vm.streamServer.port
+        }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { readBlock() }
+        } else {
+            DispatchQueue.main.sync {
+                MainActor.assumeIsolated { readBlock() }
+            }
+        }
+        return out
+    }
+
+    func buildSseStatusJSON() -> String {
+        let ui = readUiSnap()
+        let link = vm?.linkEngine.snapshot() ?? BeamLinkSnapshot()
+        let px = vm?.pixelAudioBridge.snapshot() ?? PixelAudioSnapshot()
+        let cfg = MacAudioHelper.loadConfig()
+        let iso = ISO8601DateFormatter().string(from: Date())
+
+        let payload: [String: Any] = [
+            "ts_utc": iso,
+            "platform": "macos",
+            "version": Self.serverVersion,
+            "sonos": [
+                "online": ui.online,
+                "ip": ui.ip,
+                "room": ui.room,
+                "audio_in": ui.audioIn,
+                "is_tv_source": ui.isTV,
+                "volume": ui.volume,
+                "muted": ui.muted,
+                "preset": ui.activePreset,
+                "night_mode": ui.nightMode,
+                "speech_enhancement": ui.speech,
+                "loudness": ui.loudness,
+                "sleep_timer": ui.sleepTimer,
+            ],
+            "host_audio": [
+                "default_device": ui.macAudio.defaultOutputName,
+                "default_short": ui.macAudio.defaultShortName,
+                "local_volume": ui.localVolume,
+                "local_muted": ui.localMuted,
+                "is_beam_selected": ui.macAudio.isBeamSelected,
+                "is_headphones_selected": ui.macAudio.isHeadphonesSelected,
+                "spdif_connected": ui.macAudio.spdifConnected,
+                "keepalive_running": ui.macAudio.keepAliveRunning,
+            ],
+            "beamlink": [
+                "mode": link.mode.rawValue,
+                "active_role": link.activeRole.rawValue,
+                "host_output_mode": link.hostOutputMode,
+                "peer_name": link.peerName,
+                "peer_online": link.peerOnline,
+                "peer_role": link.peerRole,
+                "route_label": link.activeRouteLabel,
+                "rtt_ms": link.rttMs,
+            ],
+            "android_audio": [
+                "state": px.state.rawValue,
+                "streaming": px.isStreaming,
+                "transport": px.transportLabel,
+                "output_route": px.outputRouteLabel,
+            ],
+            "agent": [
+                "mcp_enabled": Self.isAgentMcpEnabled(cfg: cfg),
+                "max_volume": Self.agentMaxVolume(cfg: cfg),
+            ],
+        ]
+        return Self.encodeJSONString(payload, pretty: false)
+    }
+
+    // MARK: - HTTP Dispatcher
+
+    func handleHTTP(
+        method: String,
+        routeKey: String,
+        body: Data
+    ) -> (status: Int, contentType: String, body: Data, extraHeaders: [String: String]) {
+        let cfg = MacAudioHelper.loadConfig()
+        let port = readUiSnap().port
+
+        if routeKey == ".well-known/agent.json" {
+            guard method == "GET" || method == "HEAD" else {
+                return jsonResp(405, ["ok": false, "error": "method_not_allowed"])
+            }
+            return jsonResp(200, buildAgentManifest(cfg: cfg, port: port))
+        }
+
+        if routeKey == "openapi.json" {
+            guard method == "GET" || method == "HEAD" else {
+                return jsonResp(405, ["ok": false, "error": "method_not_allowed"])
+            }
+            return jsonResp(200, buildOpenApiSchema(port: port))
+        }
+
+        guard Self.isAgentMcpEnabled(cfg: cfg) else {
+            return jsonResp(503, [
+                "ok": false,
+                "error": "agent_mcp_disabled",
+                "hint": "Enable 'AI Agent / MCP' in the Beam.app Hardware tab or set agent_mcp_enabled=true in ~/.config/sonos-beam/config.json.",
+            ])
+        }
+
+        if routeKey == "mcp" {
+            let extra = ["Mcp-Session-Id": sessionId]
+            if method == "DELETE" {
+                return (204, "", Data(), extra)
+            }
+            if method == "GET" {
+                let info: [String: Any] = [
+                    "name": "sonos-beam",
+                    "version": Self.serverVersion,
+                    "transport": "streamable-http",
+                    "endpoint": "http://127.0.0.1:\(port)/mcp",
+                    "events_sse": "http://127.0.0.1:\(port)/api/v1/events",
+                    "openapi": "http://127.0.0.1:\(port)/openapi.json",
+                    "agent_max_volume": Self.agentMaxVolume(cfg: cfg),
+                ]
+                return (200, "application/json", Self.encodeJSON(info, pretty: false), extra)
+            }
+            guard method == "POST" else {
+                return (405, "application/json", Data("{\"ok\":false,\"error\":\"method_not_allowed\"}".utf8), extra)
+            }
+            return handleMcpRpcHTTP(body: body, extraHeaders: extra)
+        }
+
+        if routeKey == "api/v1/status" && (method == "GET" || method == "HEAD") {
+            return jsonResp(200, buildUnifiedStatus(refreshLive: true))
+        }
+        if routeKey == "api/v1/devices" && (method == "GET" || method == "HEAD") {
+            return jsonResp(200, buildDevicesSnapshot())
+        }
+        if routeKey == "api/v1/config" && (method == "GET" || method == "HEAD") {
+            return jsonResp(200, buildSanitizedConfig())
+        }
+
+        if method == "POST" {
+            let mappedTool: String?
+            switch routeKey {
+            case "api/v1/sonos/volume": mappedTool = "beam_volume"
+            case "api/v1/sonos/dsp": mappedTool = "beam_eq_and_dsp"
+            case "api/v1/sonos/discover": mappedTool = "beam_discover"
+            case "api/v1/sonos/hardware": mappedTool = "beam_hardware"
+            case "api/v1/audio/route": mappedTool = "beam_audio_route"
+            case "api/v1/link": mappedTool = "beam_link"
+            case "api/v1/android": mappedTool = "beam_android_audio"
+            case "api/v1/announce": mappedTool = "beam_announce"
+            case "api/v1/scene": mappedTool = "beam_scene"
+            default:
+                if routeKey.hasPrefix("api/v1/tool/") {
+                    mappedTool = String(routeKey.dropFirst("api/v1/tool/".count))
+                } else {
+                    mappedTool = nil
+                }
+            }
+
+            if let toolName = mappedTool {
+                var args: [String: Any] = [:]
+                if !body.isEmpty {
+                    guard let obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
+                        return jsonResp(400, ["ok": false, "error": "invalid_json"])
+                    }
+                    args = obj
+                }
+                let (ok, payload) = executeTool(name: toolName, args: args)
+                return jsonResp(ok ? 200 : 400, payload)
+            }
+        }
+
+        return jsonResp(404, ["ok": false, "error": "not_found", "path": "/" + routeKey])
+    }
+
+    // MARK: - MCP JSON-RPC 2.0
+
+    private func handleMcpRpcHTTP(body: Data, extraHeaders: [String: String]) -> (Int, String, Data, [String: String]) {
+        guard !body.isEmpty,
+              let req = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
+            return (400, "application/json", rpcErrorData(id: nil, code: -32700, message: "Parse error"), extraHeaders)
+        }
+
+        let method = req["method"] as? String ?? ""
+        let id = req["id"]
+        let params = req["params"] as? [String: Any] ?? [:]
+
+        if id == nil || method.hasPrefix("notifications/") {
+            return (202, "", Data(), extraHeaders)
+        }
+
+        switch method {
+        case "initialize":
+            let reqVer = params["protocolVersion"] as? String ?? "2025-11-25"
+            let negotiated = Self.supportedProtocols.contains(reqVer) ? reqVer : "2025-11-25"
+            let result: [String: Any] = [
+                "protocolVersion": negotiated,
+                "capabilities": [
+                    "tools": ["listChanged": false],
+                    "resources": ["subscribe": false, "listChanged": false],
+                    "prompts": ["listChanged": false],
+                ],
+                "serverInfo": [
+                    "name": "sonos-beam",
+                    "title": "Sonos Beam, BeamLink & Android Audio Control",
+                    "version": Self.serverVersion,
+                ],
+                "instructions":
+                    "Controls local Sonos Beam (UPnP :1400), macOS CoreAudio routing, symmetrical dual-PC BeamLink (UDP :18422/:18423), " +
+                    "Android raw-PCM streaming, and non-destructive Chime/TTS announcements. " +
+                    "Call beam_status first if state is unknown, and respect agent_max_volume unless the user explicitly asks to exceed it.",
+            ]
+            return (200, "application/json", rpcResultData(id: id, result: result), extraHeaders)
+
+        case "ping":
+            return (200, "application/json", rpcResultData(id: id, result: [:]), extraHeaders)
+
+        case "tools/list":
+            return (200, "application/json", rpcResultData(id: id, result: ["tools": Self.toolsSpec]), extraHeaders)
+
+        case "tools/call":
+            let toolName = params["name"] as? String ?? ""
+            let args = params["arguments"] as? [String: Any] ?? [:]
+            let (ok, payload) = executeTool(name: toolName, args: args)
+            let prettyText = Self.encodeJSONString(payload, pretty: true)
+            let result: [String: Any] = [
+                "content": [["type": "text", "text": prettyText]],
+                "structuredContent": payload,
+                "isError": !ok,
+            ]
+            return (200, "application/json", rpcResultData(id: id, result: result), extraHeaders)
+
+        case "resources/list":
+            return (200, "application/json", rpcResultData(id: id, result: ["resources": Self.resourcesSpec]), extraHeaders)
+
+        case "resources/read":
+            let uri = params["uri"] as? String ?? ""
+            guard let text = readResource(uri: uri) else {
+                return (200, "application/json", rpcErrorData(id: id, code: -32602, message: "Unknown resource URI: \(uri)"), extraHeaders)
+            }
+            let result: [String: Any] = [
+                "contents": [
+                    ["uri": uri, "mimeType": "application/json", "text": text]
+                ]
+            ]
+            return (200, "application/json", rpcResultData(id: id, result: result), extraHeaders)
+
+        case "prompts/list":
+            return (200, "application/json", rpcResultData(id: id, result: ["prompts": Self.promptsSpec]), extraHeaders)
+
+        case "prompts/get":
+            let pname = params["name"] as? String ?? ""
+            let pargs = params["arguments"] as? [String: Any] ?? [:]
+            guard let prompt = getPrompt(name: pname, args: pargs) else {
+                return (200, "application/json", rpcErrorData(id: id, code: -32602, message: "Unknown prompt: \(pname)"), extraHeaders)
+            }
+            return (200, "application/json", rpcResultData(id: id, result: prompt), extraHeaders)
+
+        default:
+            return (200, "application/json", rpcErrorData(id: id, code: -32601, message: "Method not found: \(method)"), extraHeaders)
+        }
+    }
+
+    // MARK: - Tool Execution
+
+    private func executeTool(name: String, args: [String: Any]) -> (Bool, [String: Any]) {
+        switch name {
+        case "beam_status":
+            let refresh = Self.boolArg(args, "refresh") ?? true
+            return (true, buildUnifiedStatus(refreshLive: refresh))
+        case "beam_discover":
+            return executeDiscover(args)
+        case "beam_volume":
+            return executeVolume(args)
+        case "beam_eq_and_dsp":
+            return executeEqAndDsp(args)
+        case "beam_audio_route":
+            return executeAudioRoute(args)
+        case "beam_link":
+            return executeBeamLink(args)
+        case "beam_android_audio":
+            return executeAndroidAudio(args)
+        case "beam_announce":
+            return executeAnnounce(args)
+        case "beam_hardware":
+            return executeHardware(args)
+        case "beam_scene":
+            return executeScene(args)
+        default:
+            return (false, ["ok": false, "error": "unknown_tool", "tool": name, "hint": "Call tools/list to inspect supported tools."])
+        }
+    }
+
+    private func checkVolumeCeiling(_ targetVolume: Int, force: Bool) -> [String: Any]? {
+        let maxVol = Self.agentMaxVolume()
+        if !force && targetVolume > maxVol {
+            return [
+                "ok": false,
+                "error": "volume_exceeds_agent_max",
+                "requested": targetVolume,
+                "agent_max_volume": maxVol,
+                "hint": "Safety ceiling is \(maxVol)%. Use a value <= \(maxVol), raise Max Agent Vol in the Hardware tab, or pass force=true only if explicitly instructed.",
+            ]
+        }
+        return nil
+    }
+
+    private func triggerRefresh() {
+        guard let vm = vm else { return }
+        DispatchQueue.main.async {
+            vm.refresh(full: true)
+        }
+    }
+
+    private func executeDiscover(_ args: [String: Any]) -> (Bool, [String: Any]) {
+        guard let vm = vm else { return (false, ["ok": false, "error": "unavailable"]) }
+        if let setIp = (args["set_ip"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !setIp.isEmpty {
+            let probe = SonosUPnPClient(ip: setIp, iface: "en8", rincon: "")
+            guard let zp = try? probe.get(path: "/status/zp") else {
+                return (false, ["ok": false, "error": "no_sonos_at_ip", "ip": setIp, "hint": "Verify Sonos speaker power and port 1400 reachability."])
+            }
+            let room = SonosUPnPClient.xmlTag("ZoneName", in: zp) ?? "Beam"
+            let rincon = SonosUPnPClient.xmlTag("LocalUID", in: zp) ?? ""
+            MacAudioHelper.updateConfig { cfg in
+                cfg["beam_ip"] = setIp
+                if !rincon.isEmpty { cfg["beam_rincon"] = rincon }
+                cfg["beam_room"] = room
+            }
+            DispatchQueue.main.async {
+                vm.ip = setIp
+                vm.client.ip = setIp
+                if !rincon.isEmpty { vm.client.rincon = rincon }
+                vm.roomName = room
+                vm.refresh(full: true)
+            }
+            return (true, ["ok": true, "pinned": ["ip": setIp, "room": room, "rincon": rincon]])
+        }
+
+        // Run CLI discovery synchronously so agent receives real discovered speaker info
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: MacAudioHelper.cliBin)
+        p.arguments = ["--json", "discover"]
+        let outPipe = Pipe()
+        p.standardOutput = outPipe
+        p.standardError = Pipe()
+        try? p.run()
+        p.waitUntilExit()
+        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+        let cfg = MacAudioHelper.loadConfig()
+        if let bip = cfg["beam_ip"] as? String, !bip.isEmpty {
+            let br = cfg["beam_rincon"] as? String ?? ""
+            DispatchQueue.main.async {
+                vm.ip = bip
+                vm.client.ip = bip
+                if !br.isEmpty { vm.client.rincon = br }
+                vm.refresh(full: true)
+            }
+        }
+        if let parsed = try? JSONSerialization.jsonObject(with: outData) as? [String: Any] {
+            var res = parsed
+            res["ok"] = true
+            return (true, res)
+        }
+        return (true, ["ok": true, "beam_ip": cfg["beam_ip"] as? String ?? "", "beam_room": cfg["beam_room"] as? String ?? ""])
+    }
+
+    private func executeVolume(_ args: [String: Any]) -> (Bool, [String: Any]) {
+        guard let vm = vm else { return (false, ["ok": false, "error": "unavailable"]) }
+        let action = ((args["action"] as? String) ?? "get").lowercased()
+        let target = ((args["target"] as? String) ?? "active").lowercased()
+        let force = Self.boolArg(args, "force") ?? false
+        let ui = readUiSnap()
+
+        let useLocal: Bool
+        switch target {
+        case "local": useLocal = true
+        case "beam", "sonos": useLocal = false
+        default: useLocal = ui.isLocalActive
+        }
+
+        if useLocal {
+            let mac = MacAudioHelper.inspect()
+            if action == "get" {
+                return (true, [
+                    "ok": true,
+                    "target": "local",
+                    "device": mac.defaultOutputName,
+                    "volume": mac.defaultVolumePercent,
+                    "muted": mac.defaultMuted,
+                ])
+            }
+            if action == "mute" || action == "unmute" || action == "toggle_mute" {
+                let nextMute = (action == "mute") || (action == "toggle_mute" && !mac.defaultMuted)
+                MacAudioHelper.setDefaultOutputMute(nextMute)
+                triggerRefresh()
+                return (true, ["ok": true, "target": "local", "device": mac.defaultOutputName, "muted": nextMute])
+            }
+            if action == "set" || action == "step" || action == "ramp" {
+                guard let rawVal = Self.intArg(args, "value") else {
+                    return (false, ["ok": false, "error": "missing_value", "hint": "Provide integer 'value' (0-100 or signed delta for step)."])
+                }
+                let desired = action == "step" ? max(0, min(100, mac.defaultVolumePercent + rawVal)) : max(0, min(100, rawVal))
+                if let err = checkVolumeCeiling(desired, force: force) { return (false, err) }
+                MacAudioHelper.setDefaultOutputVolume(desired)
+                if desired > 0 && mac.defaultMuted { MacAudioHelper.setDefaultOutputMute(false) }
+                triggerRefresh()
+                return (true, ["ok": true, "target": "local", "device": mac.defaultOutputName, "volume": desired, "muted": false])
+            }
+            return (false, ["ok": false, "error": "invalid_action", "action": action])
+        }
+
+        let client = vm.client
+        guard !client.ip.isEmpty else {
+            return (false, ["ok": false, "error": "sonos_not_configured", "hint": "Run beam_discover first to locate your Sonos Beam."])
+        }
+
+        if action == "get" {
+            let volXml = (try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "GetVolume", body: "<InstanceID>0</InstanceID><Channel>Master</Channel>")) ?? ""
+            let mutXml = (try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "GetMute", body: "<InstanceID>0</InstanceID><Channel>Master</Channel>")) ?? ""
+            let vol = Int(SonosUPnPClient.xmlTag("CurrentVolume", in: volXml) ?? "") ?? ui.volume
+            let muted = SonosUPnPClient.xmlTag("CurrentMute", in: mutXml) == "1"
+            return (true, ["ok": true, "target": "beam", "room": ui.room, "ip": client.ip, "volume": vol, "muted": muted, "agent_max_volume": Self.agentMaxVolume()])
+        }
+
+        if action == "mute" || action == "unmute" || action == "toggle_mute" {
+            let nextMute: Bool
+            if action == "toggle_mute" {
+                let mutXml = (try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "GetMute", body: "<InstanceID>0</InstanceID><Channel>Master</Channel>")) ?? ""
+                nextMute = !(SonosUPnPClient.xmlTag("CurrentMute", in: mutXml) == "1")
+            } else {
+                nextMute = (action == "mute")
+            }
+            _ = try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetMute",
+                                 body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>\(nextMute ? 1 : 0)</DesiredMute>")
+            triggerRefresh()
+            return (true, ["ok": true, "target": "beam", "muted": nextMute])
+        }
+
+        if action == "set" || action == "step" || action == "ramp" {
+            guard let rawVal = Self.intArg(args, "value") else {
+                return (false, ["ok": false, "error": "missing_value", "hint": "Provide integer 'value' (0-100 or signed delta for step)."])
+            }
+            let desired: Int
+            if action == "step" {
+                let volXml = (try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "GetVolume", body: "<InstanceID>0</InstanceID><Channel>Master</Channel>")) ?? ""
+                let cur = Int(SonosUPnPClient.xmlTag("CurrentVolume", in: volXml) ?? "") ?? ui.volume
+                desired = max(0, min(100, cur + rawVal))
+            } else {
+                desired = max(0, min(100, rawVal))
+            }
+            if let err = checkVolumeCeiling(desired, force: force) { return (false, err) }
+
+            if desired > 0 {
+                _ = try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetMute",
+                                     body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>0</DesiredMute>")
+            }
+            if action == "ramp" {
+                _ = try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "RampToVolume",
+                                     body: "<InstanceID>0</InstanceID><Channel>Master</Channel><RampType>SLEEP_TIMER_RAMP_TYPE</RampType><DesiredVolume>\(desired)</DesiredVolume><ResetVolumeAfter>0</ResetVolumeAfter><ProgramURI></ProgramURI>")
+            } else {
+                _ = try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetVolume",
+                                     body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>\(desired)</DesiredVolume>")
+            }
+            triggerRefresh()
+            return (true, ["ok": true, "target": "beam", "action": action, "volume": desired, "muted": false])
+        }
+
+        return (false, ["ok": false, "error": "invalid_action", "action": action])
+    }
+
+    private func executeEqAndDsp(_ args: [String: Any]) -> (Bool, [String: Any]) {
+        guard let vm = vm, !vm.client.ip.isEmpty else {
+            return (false, ["ok": false, "error": "sonos_not_configured", "hint": "Run beam_discover first."])
+        }
+        let client = vm.client
+        var applied: [String: Any] = [:]
+
+        if let presetKey = (args["preset"] as? String)?.lowercased(), !presetKey.isEmpty {
+            guard let p = Self.presets[presetKey] else {
+                return (false, ["ok": false, "error": "unknown_preset", "preset": presetKey, "supported": Array(Self.presets.keys).sorted()])
+            }
+            _ = try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetBass", body: "<InstanceID>0</InstanceID><DesiredBass>\(p.bass)</DesiredBass>")
+            _ = try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetTreble", body: "<InstanceID>0</InstanceID><DesiredTreble>\(p.treble)</DesiredTreble>")
+            _ = try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetEQ", body: "<InstanceID>0</InstanceID><EQType>HeightChannelLevel</EQType><DesiredValue>\(p.height)</DesiredValue>")
+            _ = try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetLoudness", body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredLoudness>\(p.loudness ? 1 : 0)</DesiredLoudness>")
+            _ = try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetEQ", body: "<InstanceID>0</InstanceID><EQType>NightMode</EQType><DesiredValue>\(p.night ? 1 : 0)</DesiredValue>")
+            _ = try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetEQ", body: "<InstanceID>0</InstanceID><EQType>DialogLevel</EQType><DesiredValue>\(p.speech ? 1 : 0)</DesiredValue>")
+            applied["preset"] = p.name
+        }
+        if let bass = Self.intArg(args, "bass") {
+            let v = max(-10, min(10, bass))
+            _ = try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetBass", body: "<InstanceID>0</InstanceID><DesiredBass>\(v)</DesiredBass>")
+            applied["bass"] = v
+        }
+        if let treble = Self.intArg(args, "treble") {
+            let v = max(-10, min(10, treble))
+            _ = try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetTreble", body: "<InstanceID>0</InstanceID><DesiredTreble>\(v)</DesiredTreble>")
+            applied["treble"] = v
+        }
+        if let height = Self.intArg(args, "height") {
+            let v = max(-10, min(10, height))
+            _ = try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetEQ", body: "<InstanceID>0</InstanceID><EQType>HeightChannelLevel</EQType><DesiredValue>\(v)</DesiredValue>")
+            applied["height"] = v
+        }
+        if let dialog = Self.intArg(args, "dialog_sync") {
+            let v = max(0, min(5, dialog))
+            _ = try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetEQ", body: "<InstanceID>0</InstanceID><EQType>AudioDelay</EQType><DesiredValue>\(v)</DesiredValue>")
+            applied["dialog_sync"] = v
+        }
+        if let loud = Self.boolArg(args, "loudness") {
+            _ = try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetLoudness", body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredLoudness>\(loud ? 1 : 0)</DesiredLoudness>")
+            applied["loudness"] = loud
+        }
+        if let night = Self.boolArg(args, "night_mode") {
+            _ = try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetEQ", body: "<InstanceID>0</InstanceID><EQType>NightMode</EQType><DesiredValue>\(night ? 1 : 0)</DesiredValue>")
+            applied["night_mode"] = night
+        }
+        if let speech = Self.boolArg(args, "speech_enhancement") {
+            _ = try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetEQ", body: "<InstanceID>0</InstanceID><EQType>DialogLevel</EQType><DesiredValue>\(speech ? 1 : 0)</DesiredValue>")
+            applied["speech_enhancement"] = speech
+        }
+        triggerRefresh()
+        return (true, ["ok": true, "applied": applied])
+    }
+
+    private func executeAudioRoute(_ args: [String: Any]) -> (Bool, [String: Any]) {
+        guard let vm = vm else { return (false, ["ok": false, "error": "unavailable"]) }
+        var applied: [String: Any] = [:]
+
+        if let output = (args["output"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !output.isEmpty {
+            let mac = MacAudioHelper.inspect()
+            let low = output.lowercased()
+            let targetName: String?
+            switch low {
+            case "beam", "tv", "spdif", "optical":
+                targetName = mac.spdifDeviceName.isEmpty ? nil : mac.spdifDeviceName
+            case "speakers", "mac":
+                targetName = mac.speakersDeviceName
+            case "headphones", "phones":
+                targetName = mac.headphonesDeviceName.isEmpty ? nil : mac.headphonesDeviceName
+            default:
+                targetName = mac.outputDevices.first(where: { $0.name.localizedCaseInsensitiveContains(output) })?.name
+            }
+            guard let devName = targetName, !devName.isEmpty else {
+                return (false, [
+                    "ok": false,
+                    "error": "output_device_not_found",
+                    "requested": output,
+                    "available": mac.outputDevices.map { $0.name },
+                ])
+            }
+            MacAudioHelper.switchMacOutput(devName, unmuteIfSafe: (low == "headphones" || low == "phones"))
+            applied["output"] = devName
+        }
+
+        let client = vm.client
+        if Self.boolArg(args, "ungroup") == true && !client.ip.isEmpty {
+            _ = try? client.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "BecomeCoordinatorOfStandaloneGroup", body: "<InstanceID>0</InstanceID>")
+            applied["ungrouped"] = true
+        }
+
+        if Self.boolArg(args, "optical_tv") == true && !client.ip.isEmpty {
+            if client.rincon.isEmpty, let zp = try? client.get(path: "/status/zp"), let uid = SonosUPnPClient.xmlTag("LocalUID", in: zp) {
+                client.rincon = uid
+            }
+            if !client.rincon.isEmpty {
+                _ = try? client.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "BecomeCoordinatorOfStandaloneGroup", body: "<InstanceID>0</InstanceID>")
+                let uri = "x-sonos-htastream:\(client.rincon):spdif"
+                _ = try? client.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "SetAVTransportURI",
+                                     body: "<InstanceID>0</InstanceID><CurrentURI>\(uri)</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>")
+                _ = try? client.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "Play", body: "<InstanceID>0</InstanceID><Speed>1</Speed>")
+                _ = try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetEQ",
+                                     body: "<InstanceID>0</InstanceID><EQType>AudioDelay</EQType><DesiredValue>0</DesiredValue>")
+                applied["optical_tv"] = true
+            }
+        }
+
+        if let ka = (args["keepalive"] as? String)?.lowercased(), (ka == "on" || ka == "off") {
+            MacAudioHelper.runCLI(["keepalive", ka])
+            applied["keepalive"] = (ka == "on")
+        }
+
+        triggerRefresh()
+        return (true, ["ok": true, "applied": applied])
+    }
+
+    private func executeBeamLink(_ args: [String: Any]) -> (Bool, [String: Any]) {
+        guard let vm = vm else { return (false, ["ok": false, "error": "unavailable"]) }
+        let action = ((args["action"] as? String) ?? "status").lowercased()
+        switch action {
+        case "status":
+            break
+        case "swap":
+            vm.linkEngine.swapRoles()
+        case "pull_to_headphones":
+            vm.linkEngine.setHostOutputMode("follow")
+            vm.linkEngine.setMode(.host, syncPeer: true)
+        case "set_mode":
+            guard let mStr = (args["mode"] as? String)?.lowercased(), let parsed = BeamLinkMode(rawValue: mStr) else {
+                return (false, ["ok": false, "error": "invalid_mode", "supported": ["auto", "host", "client", "off"]])
+            }
+            vm.linkEngine.setMode(parsed, syncPeer: parsed != .off)
+        case "set_output":
+            guard let ho = (args["host_output"] as? String)?.lowercased(), (ho == "follow" || ho == "spdif") else {
+                return (false, ["ok": false, "error": "invalid_host_output", "supported": ["follow", "spdif"]])
+            }
+            vm.linkEngine.setHostOutputMode(ho)
+        case "configure":
+            if let mStr = (args["mode"] as? String)?.lowercased(), let parsed = BeamLinkMode(rawValue: mStr) {
+                vm.linkEngine.setMode(parsed, syncPeer: parsed != .off)
+            }
+            if let ho = (args["host_output"] as? String)?.lowercased(), (ho == "follow" || ho == "spdif") {
+                vm.linkEngine.setHostOutputMode(ho)
+            }
+            if let g = Self.intArg(args, "remote_gain") {
+                vm.linkEngine.setRemoteGain(Double(max(0, min(150, g))) / 100.0)
+            }
+            if let m = Self.boolArg(args, "remote_mute") {
+                vm.linkEngine.setRemoteMuted(m)
+            }
+            if let b = Self.intArg(args, "buffer_ms"), [6, 10, 16].contains(b) {
+                vm.linkEngine.setTargetBufferMs(b)
+            }
+        default:
+            return (false, ["ok": false, "error": "invalid_action", "action": action])
+        }
+
+        let snapObj = (try? JSONSerialization.jsonObject(with: vm.linkEngine.statusJSON())) as? [String: Any] ?? [:]
+        return (true, ["ok": true, "beamlink": snapObj])
+    }
+
+    private func executeAndroidAudio(_ args: [String: Any]) -> (Bool, [String: Any]) {
+        guard let vm = vm else { return (false, ["ok": false, "error": "unavailable"]) }
+        let action = ((args["action"] as? String) ?? "status").lowercased()
+        switch action {
+        case "status":
+            break
+        case "start":
+            vm.pixelAudioBridge.start()
+        case "beam":
+            vm.linkEngine.setHostOutputMode("spdif")
+            vm.pixelAudioBridge.start()
+            DispatchQueue.main.async {
+                if vm.online && !vm.isTVSource { vm.returnToOpticalTV() }
+            }
+        case "stop":
+            vm.pixelAudioBridge.stop()
+        case "toggle":
+            vm.pixelAudioBridge.toggle()
+        case "configure":
+            if let g = Self.intArg(args, "gain") {
+                vm.linkEngine.setPixelGain(Double(max(0, min(150, g))) / 100.0)
+            }
+            if let m = Self.boolArg(args, "mute") {
+                vm.linkEngine.setPixelMuted(m)
+            }
+            if let b = Self.intArg(args, "buffer_ms"), [35, 50, 80].contains(b) {
+                vm.linkEngine.setPixelTargetBufferMs(b)
+            }
+            if let d = Self.boolArg(args, "dup") {
+                vm.pixelAudioBridge.setDuplicateOnPixel(d)
+            }
+        default:
+            return (false, ["ok": false, "error": "invalid_action", "action": action])
+        }
+
+        let snapObj = (try? JSONSerialization.jsonObject(with: vm.pixelAudioBridge.statusJSON())) as? [String: Any] ?? [:]
+        return (true, ["ok": true, "android_audio": snapObj])
+    }
+
+    private func executeAnnounce(_ args: [String: Any]) -> (Bool, [String: Any]) {
+        guard let vm = vm, !vm.client.ip.isEmpty else {
+            return (false, ["ok": false, "error": "sonos_not_configured", "hint": "Run beam_discover first."])
+        }
+        let action = ((args["action"] as? String) ?? "chime").lowercased()
+        let force = Self.boolArg(args, "force") ?? false
+
+        if let vol = Self.intArg(args, "volume") {
+            let clamped = max(0, min(100, vol))
+            if let err = checkVolumeCeiling(clamped, force: force) { return (false, err) }
+            _ = try? vm.client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetVolume",
+                                    body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>\(clamped)</DesiredVolume>")
+        }
+        if let autoRet = Self.boolArg(args, "auto_return_optical") {
+            DispatchQueue.main.async { vm.setAutoReturnToOptical(autoRet) }
+        }
+
+        switch action {
+        case "chime":
+            DispatchQueue.main.async { vm.pushChime() }
+            return (true, ["ok": true, "action": "chime"])
+        case "tts":
+            guard let text = (args["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else {
+                return (false, ["ok": false, "error": "missing_text", "hint": "Provide 'text' to speak aloud."])
+            }
+            DispatchQueue.main.async { vm.pushTTS(text) }
+            return (true, ["ok": true, "action": "tts", "text": text])
+        case "push_file":
+            guard let path = (args["file_path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !path.isEmpty, FileManager.default.fileExists(atPath: path) else {
+                return (false, ["ok": false, "error": "file_not_found"])
+            }
+            DispatchQueue.main.async { vm.pushLocalFile(url: URL(fileURLWithPath: path)) }
+            return (true, ["ok": true, "action": "push_file", "file_path": path])
+        case "pause":
+            _ = try? vm.client.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "Pause", body: "<InstanceID>0</InstanceID>")
+            triggerRefresh()
+            return (true, ["ok": true, "action": "pause"])
+        case "resume":
+            _ = try? vm.client.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "Play", body: "<InstanceID>0</InstanceID><Speed>1</Speed>")
+            triggerRefresh()
+            return (true, ["ok": true, "action": "resume"])
+        case "stop":
+            DispatchQueue.main.async { vm.returnToOpticalTV() }
+            return (true, ["ok": true, "action": "stop", "returned_to_optical": true])
+        default:
+            return (false, ["ok": false, "error": "invalid_action", "action": action])
+        }
+    }
+
+    private func executeHardware(_ args: [String: Any]) -> (Bool, [String: Any]) {
+        guard let vm = vm else { return (false, ["ok": false, "error": "unavailable"]) }
+        let client = vm.client
+        let hasSpeaker = !client.ip.isEmpty
+        var applied: [String: Any] = [:]
+
+        if let led = Self.boolArg(args, "led"), hasSpeaker {
+            _ = try? client.soap(path: "/DeviceProperties/Control", service: "DeviceProperties", action: "SetLEDState", body: "<DesiredLEDState>\(led ? "On" : "Off")</DesiredLEDState>")
+            applied["led"] = led
+        }
+        if let btn = Self.boolArg(args, "buttons_locked"), hasSpeaker {
+            _ = try? client.soap(path: "/DeviceProperties/Control", service: "DeviceProperties", action: "SetButtonLockState", body: "<DesiredButtonLockState>\(btn ? "On" : "Off")</DesiredButtonLockState>")
+            applied["buttons_locked"] = btn
+        }
+        if let ir = Self.boolArg(args, "ir_repeater"), hasSpeaker {
+            _ = try? client.soap(path: "/HTControl/Control", service: "HTControl", action: "SetIRRepeaterState", body: "<DesiredIRRepeaterState>\(ir ? "On" : "Off")</DesiredIRRepeaterState>")
+            applied["ir_repeater"] = ir
+        }
+        if let irLed = Self.boolArg(args, "ir_led_feedback"), hasSpeaker {
+            _ = try? client.soap(path: "/HTControl/Control", service: "HTControl", action: "SetLEDFeedbackState", body: "<LEDFeedbackState>\(irLed ? "On" : "Off")</LEDFeedbackState>")
+            applied["ir_led_feedback"] = irLed
+        }
+        if let ap = Self.boolArg(args, "tv_autoplay"), hasSpeaker {
+            let uuid = ap ? client.rincon : ""
+            _ = try? client.soap(path: "/DeviceProperties/Control", service: "DeviceProperties", action: "SetAutoplayRoomUUID", body: "<RoomUUID>\(uuid)</RoomUUID><Source>TV</Source>")
+            applied["tv_autoplay"] = ap
+        }
+        if let sleep = args["sleep_timer"] as? String, hasSpeaker {
+            let low = sleep.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let norm: String
+            switch low {
+            case "", "off", "0": norm = ""
+            case "15m": norm = "00:15:00"
+            case "30m": norm = "00:30:00"
+            case "60m", "1h": norm = "01:00:00"
+            default: norm = sleep.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            _ = try? client.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "ConfigureSleepTimer",
+                                 body: "<InstanceID>0</InstanceID><NewSleepTimerDuration>\(SonosUPnPClient.xmlEscape(norm))</NewSleepTimerDuration>")
+            applied["sleep_timer"] = norm.isEmpty ? "off" : norm
+        }
+        if let rename = (args["rename"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !rename.isEmpty, hasSpeaker {
+            let esc = SonosUPnPClient.xmlEscape(rename)
+            _ = try? client.soap(path: "/DeviceProperties/Control", service: "DeviceProperties", action: "SetZoneAttributes",
+                                 body: "<DesiredZoneName>\(esc)</DesiredZoneName><DesiredIcon>x-rincon-roomicon:living</DesiredIcon><DesiredConfiguration>1</DesiredConfiguration>")
+            MacAudioHelper.updateConfig { $0["beam_room"] = rename }
+            applied["room"] = rename
+        }
+        if let autoMute = Self.boolArg(args, "auto_mute_on_sleep") {
+            DispatchQueue.main.async { vm.setAutoMuteOnSleep(autoMute) }
+            applied["auto_mute_on_sleep"] = autoMute
+        }
+        if let capKeys = Self.boolArg(args, "capture_volume_keys") {
+            DispatchQueue.main.async { vm.setCaptureVolumeKeys(capKeys) }
+            applied["capture_volume_keys"] = capKeys
+        }
+        triggerRefresh()
+        return (true, ["ok": true, "applied": applied])
+    }
+
+    private func executeScene(_ args: [String: Any]) -> (Bool, [String: Any]) {
+        guard let vm = vm else { return (false, ["ok": false, "error": "unavailable"]) }
+        let scene = ((args["scene"] as? String) ?? "").lowercased()
+        let vol = Self.intArg(args, "volume")
+        let force = Self.boolArg(args, "force") ?? false
+        if let v = vol, let err = checkVolumeCeiling(max(0, min(100, v)), force: force) {
+            return (false, err)
+        }
+
+        switch scene {
+        case "cinema":
+            _ = executeAudioRoute(["optical_tv": true, "ungroup": true])
+            _ = executeEqAndDsp(["preset": "cinema", "dialog_sync": 0])
+            if let v = vol { _ = executeVolume(["target": "beam", "action": "set", "value": v, "force": force]) }
+            else { _ = executeVolume(["target": "beam", "action": "unmute"]) }
+            return (true, ["ok": true, "scene": "cinema", "summary": "Optical TV + Cinema EQ + Dialog Sync 0ms"])
+
+        case "music":
+            _ = executeAudioRoute(["optical_tv": true])
+            _ = executeEqAndDsp(["preset": "music"])
+            if let v = vol { _ = executeVolume(["target": "beam", "action": "set", "value": v, "force": force]) }
+            return (true, ["ok": true, "scene": "music", "summary": "Optical TV + Music EQ"])
+
+        case "late_night":
+            let cap = vol ?? min(18, Self.agentMaxVolume())
+            _ = executeEqAndDsp(["preset": "night"])
+            let ui = readUiSnap()
+            if ui.online && (vol != nil || ui.volume > cap) {
+                _ = executeVolume(["target": "beam", "action": "ramp", "value": cap, "force": force])
+            }
+            return (true, ["ok": true, "scene": "late_night", "volume_cap": cap, "summary": "Night preset + Night Mode + Speech Enhancement + gentle volume cap"])
+
+        case "focus_headphones":
+            _ = executeAudioRoute(["output": "headphones"])
+            vm.linkEngine.setHostOutputMode("follow")
+            vm.linkEngine.setMode(.host, syncPeer: true)
+            return (true, ["ok": true, "scene": "focus_headphones", "summary": "Switched to Headphones + Follow Selected + pulled Peer/Android into Headphones"])
+
+        case "meeting_mute":
+            if !vm.client.ip.isEmpty { _ = executeVolume(["target": "beam", "action": "mute"]) }
+            vm.linkEngine.setRemoteMuted(true)
+            vm.linkEngine.setPixelMuted(true)
+            return (true, ["ok": true, "scene": "meeting_mute", "summary": "Muted Sonos Beam, BeamLink peer mix, and Android mix"])
+
+        case "stealth_hardware":
+            _ = executeHardware(["led": false, "buttons_locked": true, "ir_repeater": false, "ir_led_feedback": false])
+            return (true, ["ok": true, "scene": "stealth_hardware", "summary": "Status LED off, touch buttons locked, IR repeater & LED feedback off"])
+
+        case "tv_reset":
+            _ = executeAudioRoute(["optical_tv": true, "ungroup": true])
+            _ = executeEqAndDsp(["dialog_sync": 0])
+            return (true, ["ok": true, "scene": "tv_reset", "summary": "Ungrouped, returned to Optical TV, Dialog Sync 0ms"])
+
+        default:
+            return (false, [
+                "ok": false,
+                "error": "unknown_scene",
+                "scene": scene,
+                "supported": ["cinema", "music", "late_night", "focus_headphones", "meeting_mute", "stealth_hardware", "tv_reset"],
+            ])
+        }
+    }
+
+    // MARK: - Snapshots, Resources, Prompts & OpenAPI
+
+    private func buildUnifiedStatus(refreshLive: Bool) -> [String: Any] {
+        var ui = readUiSnap()
+        if refreshLive, let client = vm?.client, !client.ip.isEmpty, let zp = try? client.get(path: "/status/zp") {
+            ui.online = true
+            ui.room = SonosUPnPClient.xmlTag("ZoneName", in: zp) ?? ui.room
+            ui.firmware = SonosUPnPClient.xmlTag("SoftwareVersion", in: zp) ?? ui.firmware
+            if let uid = SonosUPnPClient.xmlTag("LocalUID", in: zp), !uid.isEmpty { ui.rincon = uid }
+            if let ht = Int(SonosUPnPClient.xmlTag("HTAudioInCode", in: zp) ?? "") {
+                ui.audioIn = SonosUPnPClient.decodeHTAudioIn(ht)
+            }
+            if let v = try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "GetVolume", body: "<InstanceID>0</InstanceID><Channel>Master</Channel>"),
+               let vi = Int(SonosUPnPClient.xmlTag("CurrentVolume", in: v) ?? "") {
+                ui.volume = vi
+            }
+            if let m = try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "GetMute", body: "<InstanceID>0</InstanceID><Channel>Master</Channel>") {
+                ui.muted = SonosUPnPClient.xmlTag("CurrentMute", in: m) == "1"
+            }
+        }
+
+        let mac = MacAudioHelper.inspect()
+        let linkObj = (vm.flatMap { try? JSONSerialization.jsonObject(with: $0.linkEngine.statusJSON()) } as? [String: Any]) ?? [:]
+        let pxObj = (vm.flatMap { try? JSONSerialization.jsonObject(with: $0.pixelAudioBridge.statusJSON()) } as? [String: Any]) ?? [:]
+        let cfg = MacAudioHelper.loadConfig()
+
+        return [
+            "ok": true,
+            "platform": "macos",
+            "version": Self.serverVersion,
+            "sonos": [
+                "online": ui.online,
+                "ip": ui.ip,
+                "rincon": ui.rincon,
+                "room": ui.room,
+                "firmware": ui.firmware,
+                "audio_in": ui.audioIn,
+                "transport": ui.transport,
+                "is_tv_source": ui.isTV,
+                "volume": ui.volume,
+                "muted": ui.muted,
+                "bass": ui.bass,
+                "treble": ui.treble,
+                "height": ui.height,
+                "dialog_sync": ui.dialogSync,
+                "loudness": ui.loudness,
+                "night_mode": ui.nightMode,
+                "speech_enhancement": ui.speech,
+                "led_on": ui.ledOn,
+                "buttons_locked": ui.buttonsLocked,
+                "ir_repeater": ui.irRepeater,
+                "ir_led_feedback": ui.irLed,
+                "tv_autoplay": ui.tvAutoplay,
+                "sleep_timer": ui.sleepTimer,
+            ],
+            "host_audio": [
+                "default_device": mac.defaultOutputName,
+                "default_short": mac.defaultShortName,
+                "local_volume": mac.defaultVolumePercent,
+                "local_muted": mac.defaultMuted,
+                "is_beam_selected": mac.isBeamSelected,
+                "is_headphones_selected": mac.isHeadphonesSelected,
+                "spdif_connected": mac.spdifConnected,
+                "spdif_device": mac.spdifDeviceName,
+                "spdif_sample_rate": mac.spdifSampleRate,
+                "spdif_bits": mac.spdifBits,
+                "keepalive_running": mac.keepAliveRunning,
+                "output_devices": mac.outputDevices.map { [
+                    "name": $0.name, "is_default": $0.isDefault, "is_virtual": $0.isVirtual, "is_spdif": $0.isSpdif, "is_headphones": $0.isHeadphones
+                ] },
+            ],
+            "beamlink": linkObj,
+            "android_audio": pxObj,
+            "agent_safety": [
+                "mcp_enabled": Self.isAgentMcpEnabled(cfg: cfg),
+                "agent_max_volume": Self.agentMaxVolume(cfg: cfg),
+                "remote_token_configured": !((cfg["agent_remote_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
+                "mcp_endpoint": "http://127.0.0.1:\(ui.port)/mcp",
+                "events_sse": "http://127.0.0.1:\(ui.port)/api/v1/events",
+                "openapi": "http://127.0.0.1:\(ui.port)/openapi.json",
+            ],
+        ]
+    }
+
+    private func buildDevicesSnapshot() -> [String: Any] {
+        let ui = readUiSnap()
+        let mac = MacAudioHelper.inspect()
+        return [
+            "ok": true,
+            "platform": "macos",
+            "sonos": ["ip": ui.ip, "rincon": ui.rincon, "room": ui.room, "online": ui.online],
+            "default_output": mac.defaultOutputName,
+            "render_devices": mac.outputDevices.map { [
+                "name": $0.name, "short_name": $0.shortName, "is_default": $0.isDefault, "is_spdif": $0.isSpdif, "is_headphones": $0.isHeadphones, "is_speakers": $0.isSpeakers, "is_virtual": $0.isVirtual
+            ] },
+        ]
+    }
+
+    private func buildSanitizedConfig() -> [String: Any] {
+        var cfg = MacAudioHelper.loadConfig()
+        for secretKey in ["pixel_control_token", "agent_remote_token"] {
+            if let s = cfg[secretKey] as? String, !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                cfg[secretKey] = "***REDACTED***"
+            }
+        }
+        cfg["agent_mcp_enabled"] = Self.isAgentMcpEnabled(cfg: cfg)
+        cfg["agent_max_volume"] = Self.agentMaxVolume(cfg: cfg)
+        return cfg
+    }
+
+    private func readResource(uri: String) -> String? {
+        switch uri {
+        case "beam://status":
+            return Self.encodeJSONString(buildUnifiedStatus(refreshLive: true), pretty: true)
+        case "beam://devices":
+            return Self.encodeJSONString(buildDevicesSnapshot(), pretty: true)
+        case "beam://link":
+            let linkObj = (vm.flatMap { try? JSONSerialization.jsonObject(with: $0.linkEngine.statusJSON()) } as? [String: Any]) ?? [:]
+            let pxObj = (vm.flatMap { try? JSONSerialization.jsonObject(with: $0.pixelAudioBridge.statusJSON()) } as? [String: Any]) ?? [:]
+            return Self.encodeJSONString(["beamlink": linkObj, "android_audio": pxObj], pretty: true)
+        case "beam://config":
+            return Self.encodeJSONString(buildSanitizedConfig(), pretty: true)
+        default:
+            return nil
+        }
+    }
+
+    private func buildAgentManifest(cfg: [String: Any], port: UInt16) -> [String: Any] {
+        return [
+            "name": "Sonos Beam Control Suite & BeamLink",
+            "version": Self.serverVersion,
+            "platform": "macos",
+            "license": "MIT",
+            "mcp": [
+                "streamable_http": "http://127.0.0.1:\(port)/mcp",
+                "stdio_command": ["python3", "mcp/sonos_beam_mcp.py"],
+                "enabled": Self.isAgentMcpEnabled(cfg: cfg),
+                "protocols": Array(Self.supportedProtocols).sorted(),
+            ],
+            "rest": [
+                "base_url": "http://127.0.0.1:\(port)/api/v1",
+                "openapi": "http://127.0.0.1:\(port)/openapi.json",
+                "events_sse": "http://127.0.0.1:\(port)/api/v1/events",
+            ],
+            "safety": [
+                "loopback_only_default": true,
+                "browser_origin_blocked": true,
+                "agent_max_volume": Self.agentMaxVolume(cfg: cfg),
+            ],
+        ]
+    }
+
+    private func buildOpenApiSchema(port: UInt16) -> [String: Any] {
+        return [
+            "openapi": "3.1.0",
+            "info": [
+                "title": "Sonos Beam Control Suite & BeamLink Local Agent API",
+                "version": Self.serverVersion,
+                "description": "Zero-cloud local HTTP REST, SSE, and Streamable HTTP MCP API for Sonos Beam Gen 2, dual-PC BeamLink, and Android audio.",
+            ],
+            "servers": [["url": "http://127.0.0.1:\(port)"]],
+            "paths": [
+                "/mcp": ["post": ["summary": "MCP Streamable HTTP JSON-RPC 2.0 endpoint"], "get": ["summary": "MCP endpoint metadata"]],
+                "/api/v1/status": ["get": ["summary": "Unified live JSON status (Sonos + Host Audio + BeamLink + Android + Safety)"]],
+                "/api/v1/devices": ["get": ["summary": "Local macOS audio outputs and pinned Sonos speaker"]],
+                "/api/v1/config": ["get": ["summary": "Sanitized ~/.config/sonos-beam/config.json (tokens redacted)"]],
+                "/api/v1/events": ["get": ["summary": "Server-Sent Events (SSE) real-time status push stream"]],
+                "/api/v1/sonos/volume": ["post": ["summary": "Control volume/mute/ramp (respects agent_max_volume)"]],
+                "/api/v1/sonos/dsp": ["post": ["summary": "Apply EQ preset or batch-update DSP settings"]],
+                "/api/v1/sonos/discover": ["post": ["summary": "Discover or pin Sonos speaker"]],
+                "/api/v1/sonos/hardware": ["post": ["summary": "Configure LED, button lock, IR, sleep timer, room name"]],
+                "/api/v1/audio/route": ["post": ["summary": "Switch macOS output, Optical TV, keep-alive, or ungroup"]],
+                "/api/v1/link": ["post": ["summary": "Control dual-PC BeamLink roles, routing, mix gain, and jitter buffer"]],
+                "/api/v1/android": ["post": ["summary": "Control Android/Pixel 48 kHz raw-PCM audio mixer"]],
+                "/api/v1/announce": ["post": ["summary": "Play harmonic chime, TTS voice announcement, or lossless file push"]],
+                "/api/v1/scene": ["post": ["summary": "Run 1-call high-level scene macro"]],
+            ],
+        ]
+    }
+
+    private func getPrompt(name: String, args: [String: Any]) -> [String: Any]? {
+        let text: String
+        switch name {
+        case "movie-night":
+            text = "Check beam_status first, then apply the 'cinema' scene via beam_scene. Verify the Sonos Beam audio_in reports Stereo PCM 2.0 or Dolby (not Silence), and report the final volume and active BeamLink route."
+        case "late-night-listening":
+            text = "Inspect beam_status. If the user is on Speakers/Beam, apply beam_scene(scene='late_night') to engage Night Mode + Speech Enhancement and cap volume softly; if headphones are connected, offer beam_scene(scene='focus_headphones')."
+        case "diagnose-audio":
+            text = "Read beam://status and beam://link. Diagnose: (1) Sonos UPnP reachability & TV/Optical lock, (2) USB SPDIF 48 kHz connection & keep-alive, (3) BeamLink peer RTT, active route, and underrun count, (4) Android audio bridge status. Summarize any faults with exact fixes."
+        case "announce":
+            let msg = ((args["message"] as? String) ?? "Hello from your AI assistant.").replacingOccurrences(of: "\"", with: "'")
+            text = "Deliver a clear, non-destructive announcement via beam_announce(action='tts', text=\"\(msg)\", auto_return_optical=true)."
+        default:
+            return nil
+        }
+        return [
+            "description": "Sonos Beam workflow: \(name)",
+            "messages": [
+                ["role": "user", "content": ["type": "text", "text": text]]
+            ],
+        ]
+    }
+
+    // MARK: - Static MCP Schemas (1:1 Parity with Windows)
+
+    private static func makeTool(
+        _ name: String,
+        title: String,
+        description: String,
+        properties: [String: Any],
+        required: [String]? = nil,
+        readOnly: Bool = false,
+        idempotent: Bool = true
+    ) -> [String: Any] {
+        var schema: [String: Any] = ["type": "object", "properties": properties]
+        if let req = required, !req.isEmpty { schema["required"] = req }
+        return [
+            "name": name,
+            "title": title,
+            "description": description,
+            "inputSchema": schema,
+            "annotations": [
+                "title": title,
+                "readOnlyHint": readOnly,
+                "destructiveHint": false,
+                "idempotentHint": idempotent,
+                "openWorldHint": false,
+            ],
+        ]
+    }
+
+    private static func prop(_ type: String, _ desc: String, enumVals: [String]? = nil) -> [String: Any] {
+        var o: [String: Any] = ["type": type, "description": desc]
+        if let e = enumVals { o["enum"] = e }
+        return o
+    }
+
+    static let toolsSpec: [[String: Any]] = [
+        makeTool("beam_status", title: "Get Unified Audio & Sonos Status",
+                 description: "Fetch a complete live snapshot of Sonos Beam (online, volume, mute, audio format, EQ, sleep timer), local macOS audio outputs, BeamLink dual-PC status, Android audio stream, and agent safety caps.",
+                 properties: ["refresh": prop("boolean", "Live-poll Sonos UPnP before returning (default true).")],
+                 readOnly: true, idempotent: true),
+        makeTool("beam_discover", title: "Discover or Pin Sonos Beam",
+                 description: "Scan the local LAN via SSDP and TCP :1400 for Sonos speakers, or pin a speaker manually via set_ip.",
+                 properties: [
+                     "pin": prop("boolean", "Automatically pin the first discovered Sonos soundbar into config.json (default true)."),
+                     "set_ip": prop("string", "Optional IPv4 address to verify and pin directly."),
+                 ]),
+        makeTool("beam_volume", title: "Control Volume & Mute",
+                 description: "Get, set, step (+/- delta), smoothly ramp volume, or mute/unmute/toggle. Supports 'active' (context-aware), 'beam' (Sonos), or 'local' (Headphones/Mac Speakers). Enforces agent_max_volume unless force=true.",
+                 properties: [
+                     "action": prop("string", "Volume operation to perform.", enumVals: ["get", "set", "step", "ramp", "mute", "unmute", "toggle_mute"]),
+                     "target": prop("string", "Target endpoint (default: active).", enumVals: ["active", "beam", "local"]),
+                     "value": prop("integer", "Target volume 0-100 (for set/ramp) or signed delta like 5 / -5 (for step)."),
+                     "force": prop("boolean", "Override agent_max_volume safety ceiling ONLY when explicitly requested by the user."),
+                 ], required: ["action"], idempotent: false),
+        makeTool("beam_eq_and_dsp", title: "Configure EQ Presets & DSP",
+                 description: "Apply a named EQ preset and/or batch-update Bass, Treble, Height, Dialog Sync, Loudness, Night Mode, and Speech Enhancement in one call.",
+                 properties: [
+                     "preset": prop("string", "Named EQ preset.", enumVals: ["flat", "music", "cinema", "night", "voice"]),
+                     "bass": prop("integer", "Bass level (-10 to +10)."),
+                     "treble": prop("integer", "Treble level (-10 to +10)."),
+                     "height": prop("integer", "Atmos Height channel level (-10 to +10)."),
+                     "dialog_sync": prop("integer", "TV Dialog Sync delay (0 to 5; 0 = minimum latency)."),
+                     "loudness": prop("boolean", "Enable/disable Loudness compensation."),
+                     "night_mode": prop("boolean", "Enable/disable Night Sound."),
+                     "speech_enhancement": prop("boolean", "Enable/disable Speech Enhancement."),
+                 ]),
+        makeTool("beam_audio_route", title: "Switch Audio Output & Optical TV",
+                 description: "Switch desktop default audio output (beam/headphones/speakers/device name), return Sonos Beam to Optical TV input, toggle optical keep-alive, or ungroup multi-room delay.",
+                 properties: [
+                     "output": prop("string", "Desktop output shortcut ('beam', 'headphones', 'speakers') or partial device name."),
+                     "optical_tv": prop("boolean", "Switch Sonos Beam back to TV/Optical input and set Dialog Sync = 0."),
+                     "keepalive": prop("string", "Control 48 kHz silent optical keep-alive.", enumVals: ["on", "off"]),
+                     "ungroup": prop("boolean", "Ungroup Sonos Beam into a standalone coordinator."),
+                 ]),
+        makeTool("beam_link", title: "Control BeamLink Dual-PC Bridge",
+                 description: "Inspect or control symmetrical dual-PC UDP PCM audio streaming (swap Primary/Secondary roles, mode, Follow Selected vs Pin Beam, pull peer into Headphones, peer mix gain/mute/buffer).",
+                 properties: [
+                     "action": prop("string", "BeamLink action.", enumVals: ["status", "set_mode", "swap", "set_output", "pull_to_headphones", "configure"]),
+                     "mode": prop("string", "Role mode.", enumVals: ["auto", "host", "client", "off"]),
+                     "host_output": prop("string", "Primary output routing.", enumVals: ["follow", "spdif"]),
+                     "remote_gain": prop("integer", "Peer audio mix gain percentage (0-150)."),
+                     "remote_mute": prop("boolean", "Mute/unmute incoming peer audio mix."),
+                     "buffer_ms": prop("integer", "Jitter buffer target in ms (6, 10, or 16)."),
+                 ], required: ["action"]),
+        makeTool("beam_android_audio", title: "Control Android / Pixel Audio Mixer",
+                 description: "Start, stop, toggle, or configure raw 48 kHz stereo PCM audio streaming from a connected Android/Pixel device.",
+                 properties: [
+                     "action": prop("string", "Android audio action.", enumVals: ["status", "start", "beam", "stop", "toggle", "configure"]),
+                     "gain": prop("integer", "Android audio mix gain percentage (0-150)."),
+                     "mute": prop("boolean", "Mute/unmute Android audio mix."),
+                     "buffer_ms": prop("integer", "Adaptive jitter buffer target in ms (35, 50, or 80)."),
+                     "dup": prop("boolean", "Also play audio on the phone speaker while streaming."),
+                 ], required: ["action"]),
+        makeTool("beam_announce", title: "Play Chime, TTS Announcement, or Lossless File",
+                 description: "Play a non-destructive harmonic chime, speak a TTS notification through Sonos Beam, or stream a local lossless audio file (with automatic return to Optical TV).",
+                 properties: [
+                     "action": prop("string", "Playback/announcement action.", enumVals: ["chime", "tts", "push_file", "pause", "resume", "stop"]),
+                     "text": prop("string", "Text to speak aloud via TTS (for action='tts')."),
+                     "file_path": prop("string", "Absolute local path to FLAC/WAV/ALAC/MP3/OGG audio file (for action='push_file')."),
+                     "volume": prop("integer", "Optional announcement volume 0-100 (enforces agent_max_volume unless force=true)."),
+                     "auto_return_optical": prop("boolean", "Automatically return Sonos Beam to Optical TV when finished (default true)."),
+                     "force": prop("boolean", "Override agent_max_volume if explicitly requested."),
+                 ], required: ["action"], idempotent: false),
+        makeTool("beam_hardware", title: "Configure Speaker Hardware & Automation",
+                 description: "Control Sonos Beam Status LED, Touch Button Lock, IR Repeater, IR LED Feedback, TV Autoplay, Sleep Timer, room rename, Auto-Mute on Sleep, and Capture Volume Keys.",
+                 properties: [
+                     "led": prop("boolean", "Status LED on/off."),
+                     "buttons_locked": prop("boolean", "Lock/unlock top capacitive touch buttons."),
+                     "ir_repeater": prop("boolean", "IR repeater on/off."),
+                     "ir_led_feedback": prop("boolean", "IR LED feedback on/off."),
+                     "tv_autoplay": prop("boolean", "Auto-switch to TV/Optical input on audio signal."),
+                     "sleep_timer": prop("string", "Sleep timer duration ('off', '15m', '30m', '60m', or 'HH:MM:SS')."),
+                     "rename": prop("string", "Rename the Sonos room."),
+                     "auto_mute_on_sleep": prop("boolean", "Auto-mute Sonos Beam when Mac sleeps."),
+                     "capture_volume_keys": prop("boolean", "Capture global volume keys / rotary knob for Sonos Beam."),
+                 ]),
+        makeTool("beam_scene", title: "Apply High-Level Audio Scene",
+                 description: "Execute a multi-step audio macro in one call: cinema, music, late_night, focus_headphones, meeting_mute, stealth_hardware, or tv_reset.",
+                 properties: [
+                     "scene": prop("string", "Scene macro name.", enumVals: ["cinema", "music", "late_night", "focus_headphones", "meeting_mute", "stealth_hardware", "tv_reset"]),
+                     "volume": prop("integer", "Optional target volume 0-100 (enforces agent_max_volume unless force=true)."),
+                     "force": prop("boolean", "Override agent_max_volume if explicitly requested."),
+                 ], required: ["scene"]),
+    ]
+
+    static let resourcesSpec: [[String: Any]] = [
+        ["uri": "beam://status", "name": "Live Unified Status", "description": "Complete live Sonos Beam, macOS audio, BeamLink, and Android mixer state.", "mimeType": "application/json"],
+        ["uri": "beam://devices", "name": "Audio Devices", "description": "Local macOS audio outputs and pinned Sonos speaker info.", "mimeType": "application/json"],
+        ["uri": "beam://link", "name": "BeamLink & Android Telemetry", "description": "Dual-PC UDP RTT, jitter buffer, active route, RMS meters, and Android audio status.", "mimeType": "application/json"],
+        ["uri": "beam://config", "name": "Sanitized Configuration", "description": "Current ~/.config/sonos-beam/config.json with tokens redacted.", "mimeType": "application/json"],
+    ]
+
+    static let promptsSpec: [[String: Any]] = [
+        ["name": "movie-night", "description": "Prepare Sonos Beam and desktop routing for a movie (Optical TV, Cinema EQ, Dialog Sync 0ms, verify Dolby/PCM signal)."],
+        ["name": "late-night-listening", "description": "Engage Night Sound & Speech Enhancement, gently cap volume, or pull dual-PC audio into Headphones."],
+        ["name": "diagnose-audio", "description": "Run a comprehensive local diagnostic across Sonos UPnP, USB SPDIF 48 kHz lock, BeamLink RTT/underruns, and Android audio."],
+        [
+            "name": "announce",
+            "description": "Speak a clear voice announcement on Sonos Beam and automatically return to Optical TV.",
+            "arguments": [["name": "message", "description": "Text to announce aloud.", "required": true]],
+        ],
+    ]
+
+    // MARK: - JSON & Arg Helpers
+
+    private func jsonResp(_ code: Int, _ obj: [String: Any]) -> (Int, String, Data, [String: String]) {
+        (code, "application/json", Self.encodeJSON(obj, pretty: false), [:])
+    }
+
+    private func rpcResultData(id: Any?, result: [String: Any]) -> Data {
+        var resp: [String: Any] = ["jsonrpc": "2.0", "result": result]
+        if let id = id { resp["id"] = id }
+        return Self.encodeJSON(resp, pretty: false)
+    }
+
+    private func rpcErrorData(id: Any?, code: Int, message: String) -> Data {
+        var resp: [String: Any] = ["jsonrpc": "2.0", "error": ["code": code, "message": message]]
+        if let id = id { resp["id"] = id } else { resp["id"] = NSNull() }
+        return Self.encodeJSON(resp, pretty: false)
+    }
+
+    private static func encodeJSON(_ obj: Any, pretty: Bool) -> Data {
+        let opts: JSONSerialization.WritingOptions = pretty ? [.prettyPrinted, .sortedKeys] : []
+        return (try? JSONSerialization.data(withJSONObject: obj, options: opts)) ?? Data("{}".utf8)
+    }
+
+    private static func encodeJSONString(_ obj: Any, pretty: Bool) -> String {
+        String(data: encodeJSON(obj, pretty: pretty), encoding: .utf8) ?? "{}"
+    }
+
+    private static func intArg(_ args: [String: Any], _ key: String) -> Int? {
+        if let i = args[key] as? Int { return i }
+        if let d = args[key] as? Double { return Int(d.rounded()) }
+        if let s = args[key] as? String, let i = Int(s.trimmingCharacters(in: .whitespaces)) { return i }
+        return nil
+    }
+
+    private static func boolArg(_ args: [String: Any], _ key: String) -> Bool? {
+        if let b = args[key] as? Bool { return b }
+        if let s = args[key] as? String {
+            let l = s.lowercased()
+            if l == "true" || l == "1" || l == "on" { return true }
+            if l == "false" || l == "0" || l == "off" { return false }
+        }
+        return nil
+    }
+}

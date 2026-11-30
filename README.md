@@ -1,12 +1,19 @@
-# Sonos Beam Control Suite, BeamLink & BeamPixel (v1.4.0)
+# Sonos Beam Control Suite, BeamLink & BeamPixel (v1.5.0)
 
-Zero-cloud, ultra-low-latency desktop control center, symmetrical dual-computer live audio bridge (**BeamLink**), and native Android Quick Settings / Widget controller (**BeamPixel**) for **Sonos Beam (Gen 2)** (and compatible Sonos soundbars) across **macOS**, **Windows 11**, and **Android**.
+Zero-cloud, ultra-low-latency desktop control center, symmetrical dual-computer live audio bridge (**BeamLink**), native Android Quick Settings / Widget controller (**BeamPixel**), and **embedded MCP / AI Agent server** for **Sonos Beam (Gen 2)** (and compatible Sonos soundbars) across **macOS**, **Windows 11**, and **Android**.
 
 Licensed under the [MIT License](LICENSE).
 
 ---
 
 ## Highlights
+
+- **AI-Native / Full MCP Controllability (Zero Dependencies):**
+  - **Embedded Streamable HTTP MCP (`http://127.0.0.1:18420/mcp`):** Built directly into both `Beam.app` (Swift) and `BeamWin.exe` (C#) — connect Claude Code, Cursor, Antigravity, Codex, VS Code, or OpenAI Agents with zero Python/Node install.
+  - **Universal Stdio MCP:** Zero-dependency Python 3 stdlib server (`mcp/sonos_beam_mcp.py`, macOS/Windows/Linux, with standalone Sonos UPnP fallback when the GUI app is closed) + native `BeamWin.exe --mcp` on Windows.
+  - **10 Intent-Shaped Tools + 4 Live Resources + 4 Prompts:** Full control over Sonos Beam, OS audio routing, BeamLink dual-PC mixing, Android audio, non-destructive Chime/TTS announcements, and 1-call macros (`cinema`, `late_night`, `focus_headphones`, `meeting_mute`, `stealth_hardware`).
+  - **Local REST API v1 + OpenAPI 3.1 + Live SSE Events:** `/api/v1/*`, `/openapi.json`, `/.well-known/agent.json`, and `/api/v1/events` real-time SSE stream, plus repo-root [llms.txt](llms.txt) and portable [skills/sonos-beam/SKILL.md](skills/sonos-beam/SKILL.md).
+  - **Built-In Safety Guardrails:** Configurable **Max Agent Volume** ceiling (`agent_max_volume`, default `50%`) and 1-click **AI Agent / MCP** toggle + **Copy MCP Config** button right in the **Hardware** tab.
 
 - **Zero-Cloud Local UPnP Control (macOS `Beam.app` + Windows `BeamWin`):**
   - Direct local LAN UPnP/SOAP on port `1400` with automatic SSDP + subnet auto-discovery on first launch — no Sonos cloud account or official app required.
@@ -46,10 +53,16 @@ sonos-beam/
 │   ├── BeamPixel/                # Native Kotlin Android app (QS Tile, 2x1 & 4x2 Widgets, Direct UDP + UPnP)
 │   ├── install.sh                # macOS/Linux ADB build & install helper
 │   └── install.ps1               # Windows ADB build & install helper
+├── mcp/
+│   ├── sonos_beam_mcp.py         # Universal zero-dependency Python 3 stdlib stdio MCP server
+│   └── README.md                 # MCP client configs (Claude, Cursor, Antigravity, Codex, VS Code)
+├── skills/
+│   └── sonos-beam/SKILL.md       # Portable cross-agent skill definition
 ├── config/
 │   └── config.example.json       # Shared ~/.config/sonos-beam/config.json schema
 ├── docs/
-│   └── ARCHITECTURE.md           # Wire protocol v1, latency benchmarks & engineering notes
+│   └── ARCHITECTURE.md           # Wire protocol v1, MCP/REST/SSE spec & benchmarks
+├── llms.txt                      # Machine-readable AI discovery index
 ├── AGENTS.md                     # Developer / coding-agent quick context
 └── LICENSE                       # MIT License
 ```
@@ -100,7 +113,7 @@ cd sonos-beam\windows
 .\build.ps1
 .\BeamWin\publish\BeamWin.exe --tray
 ```
-Or download the prebuilt `BeamWin-v1.4.0-win-x64.zip` from [GitHub Releases](https://github.com/mischa-thisness/sonos-beam/releases), extract it, and run `BeamWin.exe --tray`. Toggle **Start with Windows** in the **Hardware** tab to install an automatic startup entry (or elevated `\BeamWin-Tray` task when run as Administrator).
+Or download the prebuilt `BeamWin-v1.5.0-win-x64.zip` from [GitHub Releases](https://github.com/mischa-thisness/sonos-beam/releases), extract it, and run `BeamWin.exe --tray`. Toggle **Start with Windows** in the **Hardware** tab to install an automatic startup entry (or elevated `\BeamWin-Tray` task when run as Administrator).
 
 *(If using BeamLink or Android Direct UDP across machines on Windows, allow `UDP 18422`, `UDP 18423`, and `TCP 18420` inbound for `BeamWin.exe` in Windows Defender Firewall on your Private network.)*
 
@@ -148,7 +161,25 @@ Both `Beam.app` and `BeamWin` share the exact same config schema at `~/.config/s
 
 ---
 
+## AI Agent & MCP Quick Connect
+
+With `Beam.app` or `BeamWin.exe` running, point any MCP client at `http://127.0.0.1:18420/mcp` (or click **Copy MCP Config** in the **Hardware** tab):
+```json
+{
+  "mcpServers": {
+    "sonos-beam": {
+      "url": "http://127.0.0.1:18420/mcp"
+    }
+  }
+}
+```
+See [mcp/README.md](mcp/README.md) for stdio setup (`python3 mcp/sonos_beam_mcp.py` / `BeamWin.exe --mcp`), OpenAPI 3.1 (`/openapi.json`), SSE live events (`/api/v1/events`), and remote token auth.
+
+---
+
 ## Documentation
 
+- [mcp/README.md](mcp/README.md) — MCP Streamable HTTP & stdio setup, 10 tools, 4 resources, 4 prompts, REST/SSE API, and safety guardrails.
+- [skills/sonos-beam/SKILL.md](skills/sonos-beam/SKILL.md) — Drop-in portable AI agent skill.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Wire protocol v1 specification, measured acoustic latency benchmarks, and platform engineering notes.
 - [windows/BeamWin/README.md](windows/BeamWin/README.md) — Windows tray applet features and full CLI reference.

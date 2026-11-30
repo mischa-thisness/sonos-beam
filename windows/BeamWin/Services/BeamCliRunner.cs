@@ -36,6 +36,7 @@ public static class BeamCliRunner
             or "--led" or "--buttons" or "--ir" or "--sleep" or "--rename" or "--discover" or "--set-ip"
             or "--pixel-audio" or "--pixel"
             or "--beamlink" or "--link"
+            or "--mcp" or "--mcp-config"
             or "--help" or "-h";
     }
 
@@ -44,6 +45,10 @@ public static class BeamCliRunner
         if (!Console.IsOutputRedirected)
         {
             AttachConsole(-1); // ATTACH_PARENT_PROCESS for interactive terminal runs
+        }
+        else
+        {
+            try { Console.OutputEncoding = System.Text.Encoding.UTF8; } catch { }
         }
         try
         {
@@ -54,6 +59,10 @@ public static class BeamCliRunner
         {
             Console.Error.WriteLine($"BeamWin CLI error: {ex.Message}");
             return 1;
+        }
+        finally
+        {
+            try { Console.Out.Flush(); Console.Error.Flush(); } catch { }
         }
     }
 
@@ -74,7 +83,19 @@ public static class BeamCliRunner
                 "--led <on|off> | --buttons <lock|unlock> | --ir <on|off> | --autoplay <on|off> | --ungroup | --sleep <off|HH:MM:SS> | " +
                 "--optical | --output <beam|speakers|headphones|<name>> | --chime | --tts <text> | --push <file> | " +
                 "--beamlink [status|mode <auto|host|client|off>|swap|output <follow|spdif>] [--json] | " +
-                "--pixel-audio [status|on|off|start|beam|stop|toggle|gain <0..150>|mute [on|off|toggle]|buffer <35|50|80>|dup [on|off|toggle]] [--json]");
+                "--pixel-audio [status|on|off|start|beam|stop|toggle|gain <0..150>|mute [on|off|toggle]|buffer <35|50|80>|dup [on|off|toggle]] [--json] | " +
+                "--mcp (stdio MCP server) | --mcp-config [http|claude|stdio|vscode|python]");
+            return 0;
+        }
+
+        if (cmd == "--mcp")
+        {
+            return await BeamAgentServer.RunStdioMcpAsync();
+        }
+
+        if (cmd == "--mcp-config")
+        {
+            Console.WriteLine(BeamAgentServer.FormatMcpClientConfig(arg1 ?? "http"));
             return 0;
         }
 

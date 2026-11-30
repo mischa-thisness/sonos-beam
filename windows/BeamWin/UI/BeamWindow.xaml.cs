@@ -316,5 +316,7 @@ public partial class BeamWindow : Window
             _vm.SetSleepTimer(btn.CommandParameter?.ToString() ?? "");
     }
 
+    private void CopyMcpConfig_Click(object sender, RoutedEventArgs e) => _vm.CopyMcpConfig();
+
     private void Quit_Click(object sender, RoutedEventArgs e) => System.Windows.Application.Current.Shutdown();
 }

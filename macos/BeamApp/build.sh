@@ -14,6 +14,7 @@ swiftc -O -whole-module-optimization \
   -framework CoreAudio -framework AudioToolbox -framework UniformTypeIdentifiers \
   "${DIR}/BeamLinkEngine.swift" \
   "${DIR}/BeamPixelAudioEngine.swift" \
+  "${DIR}/BeamAgentServer.swift" \
   "${DIR}/BeamTrayIconRenderer.swift" \
   "${DIR}/BeamApp.swift" \
   -o "$OUT_BIN"

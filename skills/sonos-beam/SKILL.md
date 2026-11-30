@@ -1,0 +1,35 @@
+---
+name: sonos-beam
+description: Control local Sonos Beam (Gen 2), symmetrical dual-PC BeamLink audio routing, Android/Pixel 48 kHz raw-PCM streaming, and non-destructive Chime/TTS announcements via embedded MCP (:18420/mcp), REST/SSE, or CLI with zero cloud dependency.
+---
+
+# Sonos Beam & BeamLink — Portable AI Agent Skill
+
+Use this skill whenever the user wants to inspect or control a local Sonos Beam soundbar, switch desktop audio outputs, coordinate dual-PC BeamLink streaming, route Android/Pixel audio, or deliver voice/chime announcements.
+
+## Preferred Control Ladder
+
+1. **MCP First (Fastest & Richest):**
+   - Connect via Streamable HTTP at `http://127.0.0.1:18420/mcp` (embedded in both macOS `Beam.app` and Windows `BeamWin.exe`), OR stdio via `python3 mcp/sonos_beam_mcp.py` / `BeamWin.exe --mcp`.
+   - Call `beam_status` (or read `beam://status`) first whenever current state is unknown.
+2. **Local REST API / SSE (Non-MCP Agents):**
+   - Inspect live schema at `GET http://127.0.0.1:18420/openapi.json`.
+   - Read state via `GET http://127.0.0.1:18420/api/v1/status`, subscribe to real-time changes via `GET http://127.0.0.1:18420/api/v1/events`, or invoke tools via `POST http://127.0.0.1:18420/api/v1/tool/<tool_name>`.
+3. **CLI Fallback:**
+   - macOS: `sonos-beam --json status` (and `vol`, `preset`, `night`, `speech`, `output`, `link`, `pixel`, `chime`, `tts`, `mcp-config`).
+   - Windows: `BeamWin.exe --status --json` (and `--vol`, `--preset`, `--output`, `--beamlink`, `--pixel-audio`, `--chime`, `--tts`, `--mcp`, `--mcp-config`).
+
+## High-Signal Tool Selection
+
+- **Read everything in 1 call:** `beam_status`
+- **Multi-step moods/macros:** `beam_scene` (`cinema`, `music`, `late_night`, `focus_headphones`, `meeting_mute`, `stealth_hardware`, `tv_reset`)
+- **Volume/mute:** `beam_volume` (`target`: `"active"` | `"beam"` | `"local"`, `action`: `"get"` | `"set"` | `"step"` | `"ramp"` | `"mute"` | `"unmute"` | `"toggle_mute"`)
+- **Spoken notifications:** `beam_announce(action="tts", text="...", auto_return_optical=true)` — automatically restores Optical TV after speaking
+- **Dual-PC routing:** `beam_link` (`swap`, `pull_to_headphones`, `set_mode`, `set_output`)
+- **Android audio:** `beam_android_audio` (`beam`, `start`, `stop`, `toggle`, `configure`)
+
+## Safety Guardrails
+
+- **Respect `agent_max_volume` (default `50%`):** Never pass `force: true` to bypass the volume safety ceiling unless the user explicitly requested a volume higher than the configured cap.
+- **No Cloud / No Secrets Leakage:** Never expose `pixel_control_token` or `agent_remote_token`; `beam://config` automatically redacts them.
+- **Self-Recovery:** If a tool returns `"error": "sonos_not_configured"`, call `beam_discover` automatically before asking the user for an IP.

@@ -1,0 +1,593 @@
+#!/usr/bin/env python3
+"""
+sonos_beam_mcp.py — Universal Zero-Dependency Stdio MCP Server for Sonos Beam, BeamLink & Android Audio (v1.5.0).
+
+Pure Python 3.9+ stdlib (zero pip packages required). Works on macOS, Windows, and Linux:
+  1. Fast Path (Live Desktop App): Proxies MCP JSON-RPC 2.0 to the embedded Streamable HTTP MCP
+     endpoint inside Beam.app (macOS) or BeamWin.exe (Windows) at http://127.0.0.1:18420/mcp
+     (override via SONOS_BEAM_URL and optional SONOS_BEAM_TOKEN for remote LAN/Tailscale hosts).
+  2. Standalone Fallback (Headless / App Closed): Speaks Sonos UPnP/SOAP (:1400) + SSDP directly
+     with zero dependencies, enforcing the exact same agent_max_volume safety ceiling from
+     ~/.config/sonos-beam/config.json.
+
+Usage:
+  python3 mcp/sonos_beam_mcp.py                      # Start MCP stdio server
+  python3 mcp/sonos_beam_mcp.py --print-config http  # Print MCP client JSON snippet
+  python3 mcp/sonos_beam_mcp.py --self-test          # Verify live/standalone MCP handshake
+"""
+from __future__ import annotations
+
+import argparse
+import http.client
+import json
+import os
+import re
+import socket
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+from xml.sax.saxutils import escape as xml_escape
+
+SERVER_VERSION = "1.5.0"
+SUPPORTED_PROTOCOLS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-01-26"}
+CONFIG_PATH = Path.home() / ".config" / "sonos-beam" / "config.json"
+
+PRESETS = {
+    "flat":   {"name": "Flat",   "bass": 0,  "treble": 0, "height": 0, "loudness": False, "night": False, "speech": False},
+    "music":  {"name": "Music",  "bass": 2,  "treble": 2, "height": 0, "loudness": True,  "night": False, "speech": False},
+    "cinema": {"name": "Cinema", "bass": 3,  "treble": 2, "height": 4, "loudness": True,  "night": False, "speech": True},
+    "night":  {"name": "Night",  "bass": -2, "treble": 0, "height": 0, "loudness": False, "night": True,  "speech": True},
+    "voice":  {"name": "Voice",  "bass": -2, "treble": 3, "height": 0, "loudness": False, "night": False, "speech": True},
+}
+
+HT_AUDIO_IN_MAP = {
+    0: "No Input / Disconnected",
+    2: "Stereo PCM 2.0",
+    7: "Dolby Digital 2.0",
+    18: "Dolby Digital 5.1",
+    21: "Not Listening (Other Source Active)",
+    22: "Silence / No Optical Signal",
+    33554434: "Stereo PCM 2.0 (eARC)",
+    33554450: "Dolby Digital 5.1 (eARC)",
+    33554454: "Silence (eARC)",
+    83886098: "Dolby Atmos (DD+)",
+    150994962: "Dolby Atmos (MAT)",
+}
+
+
+def load_config() -> Dict[str, Any]:
+    try:
+        if CONFIG_PATH.exists():
+            return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return {}
+
+
+def save_config(cfg: Dict[str, Any]) -> None:
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG_PATH.write_text(json.dumps(cfg, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def agent_max_volume(cfg: Optional[Dict[str, Any]] = None) -> int:
+    c = cfg if cfg is not None else load_config()
+    try:
+        return max(10, min(100, int(c.get("agent_max_volume", 50))))
+    except Exception:
+        return 50
+
+
+def proxy_to_desktop_mcp(raw_line: str) -> Optional[Tuple[int, str]]:
+    base_url = os.environ.get("SONOS_BEAM_URL", "http://127.0.0.1:18420").rstrip("/")
+    token = os.environ.get("SONOS_BEAM_TOKEN", "").strip()
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(
+        f"{base_url}/mcp",
+        data=raw_line.encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=12.0) as resp:
+            return resp.status, resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace")
+        # If desktop app explicitly disabled MCP (503) or returned an RPC error, surface it cleanly
+        if e.code in (400, 403, 503):
+            return e.code, body
+        return None
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Pure-Stdlib Standalone Sonos UPnP / SSDP Fallback (Works When App Is Closed)
+# ---------------------------------------------------------------------------
+
+def xml_tag(tag: str, text: str) -> Optional[str]:
+    m = re.search(rf"<{tag}>([^<]*)</{tag}>", text)
+    return m.group(1) if m else None
+
+
+def sonos_get(ip: str, path: str, timeout: float = 2.0) -> Optional[str]:
+    if not ip:
+        return None
+    conn = http.client.HTTPConnection(ip, 1400, timeout=timeout)
+    try:
+        conn.request("GET", path)
+        resp = conn.getresponse()
+        return resp.read().decode("utf-8", errors="replace")
+    except Exception:
+        return None
+    finally:
+        conn.close()
+
+
+def sonos_soap(ip: str, path: str, service: str, action: str, body: str = "", timeout: float = 2.5) -> Optional[str]:
+    if not ip:
+        return None
+    envelope = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
+        's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">'
+        f'<s:Body><u:{action} xmlns:u="urn:schemas-upnp-org:service:{service}:1">{body}</u:{action}></s:Body>'
+        "</s:Envelope>"
+    )
+    conn = http.client.HTTPConnection(ip, 1400, timeout=timeout)
+    try:
+        conn.request(
+            "POST",
+            path,
+            body=envelope.encode("utf-8"),
+            headers={
+                "Content-Type": 'text/xml; charset="utf-8"',
+                "SOAPACTION": f'"urn:schemas-upnp-org:service:{service}:1#{action}"',
+            },
+        )
+        resp = conn.getresponse()
+        return resp.read().decode("utf-8", errors="replace")
+    except Exception:
+        return None
+    finally:
+        conn.close()
+
+
+def discover_sonos_ssdp(timeout: float = 1.8) -> List[Dict[str, Any]]:
+    msg = (
+        "M-SEARCH * HTTP/1.1\r\n"
+        "HOST: 239.255.255.250:1900\r\n"
+        'MAN: "ssdp:discover"\r\n'
+        "MX: 1\r\n"
+        "ST: urn:schemas-upnp-org:device:ZonePlayer:1\r\n\r\n"
+    ).encode("ascii")
+    ips = set()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+    sock.settimeout(timeout)
+    try:
+        sock.sendto(msg, ("239.255.255.250", 1900))
+        while True:
+            try:
+                data, addr = sock.recvfrom(4096)
+                txt = data.decode("ascii", errors="ignore")
+                if "sonos" in txt.lower() or "zoneplayer" in txt.lower():
+                    ips.add(addr[0])
+            except socket.timeout:
+                break
+    except Exception:
+        pass
+    finally:
+        sock.close()
+
+    results = []
+    for ip in sorted(ips):
+        desc = sonos_get(ip, "/xml/device_description.xml", timeout=1.5)
+        if not desc or "sonos" not in desc.lower():
+            continue
+        room = xml_tag("roomName", desc) or "Beam"
+        model = xml_tag("modelName", desc) or "Sonos"
+        udn = xml_tag("UDN", desc) or ""
+        rincon = udn[5:] if udn.lower().startswith("uuid:") else udn
+        results.append({"ip": ip, "room": room, "model": model, "rincon": rincon})
+    results.sort(key=lambda d: (0 if "beam" in d["model"].lower() else 1, d["room"].lower()))
+    return results
+
+
+def standalone_status() -> Dict[str, Any]:
+    cfg = load_config()
+    ip = str(cfg.get("beam_ip", "")).strip()
+    zp = sonos_get(ip, "/status/zp") if ip else None
+    online = bool(zp and "<ZPSupportInfo" in zp)
+    room = xml_tag("ZoneName", zp) if online and zp else str(cfg.get("beam_room", "Beam"))
+    rincon = xml_tag("LocalUID", zp) if online and zp else str(cfg.get("beam_rincon", ""))
+    ht_raw = xml_tag("HTAudioInCode", zp) if online and zp else None
+    audio_in = HT_AUDIO_IN_MAP.get(int(ht_raw), f"Code {ht_raw}") if ht_raw and ht_raw.isdigit() else ("Connected" if online else "Offline")
+    vol = 0
+    muted = False
+    if online:
+        vx = sonos_soap(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "GetVolume", "<InstanceID>0</InstanceID><Channel>Master</Channel>") or ""
+        mx = sonos_soap(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "GetMute", "<InstanceID>0</InstanceID><Channel>Master</Channel>") or ""
+        v_s = xml_tag("CurrentVolume", vx)
+        if v_s and v_s.isdigit():
+            vol = int(v_s)
+        muted = xml_tag("CurrentMute", mx) == "1"
+    return {
+        "ok": True,
+        "mode": "standalone_upnp",
+        "desktop_app_running": False,
+        "sonos": {"online": online, "ip": ip, "rincon": rincon, "room": room, "audio_in": audio_in, "volume": vol, "muted": muted},
+        "agent_safety": {"agent_max_volume": agent_max_volume(cfg)},
+        "hint": "Start Beam.app (macOS) or BeamWin.exe --tray (Windows) for BeamLink, OS output switching, Android audio, SSE, and TTS.",
+    }
+
+
+def _tool(name: str, title: str, desc: str, props: Dict[str, Any], required: Optional[List[str]] = None, read_only: bool = False, idempotent: bool = True) -> Dict[str, Any]:
+    schema: Dict[str, Any] = {"type": "object", "properties": props}
+    if required:
+        schema["required"] = required
+    return {
+        "name": name,
+        "title": title,
+        "description": desc,
+        "inputSchema": schema,
+        "annotations": {
+            "title": title,
+            "readOnlyHint": read_only,
+            "destructiveHint": False,
+            "idempotentHint": idempotent,
+            "openWorldHint": False,
+        },
+    }
+
+
+TOOLS_SPEC = [
+    _tool("beam_status", "Get Unified Audio & Sonos Status", "Fetch live Sonos Beam, desktop audio, BeamLink, Android audio, and safety state.", {"refresh": {"type": "boolean"}}, read_only=True),
+    _tool("beam_discover", "Discover or Pin Sonos Beam", "Scan LAN via SSDP for Sonos speakers or pin set_ip.", {"pin": {"type": "boolean"}, "set_ip": {"type": "string"}}),
+    _tool("beam_volume", "Control Volume & Mute", "Get, set, step, ramp, or mute/unmute volume (enforces agent_max_volume unless force=true).", {
+        "action": {"type": "string", "enum": ["get", "set", "step", "ramp", "mute", "unmute", "toggle_mute"]},
+        "target": {"type": "string", "enum": ["active", "beam", "local"]},
+        "value": {"type": "integer"},
+        "force": {"type": "boolean"},
+    }, required=["action"], idempotent=False),
+    _tool("beam_eq_and_dsp", "Configure EQ Presets & DSP", "Apply preset or batch-set bass, treble, height, dialog_sync, loudness, night_mode, speech_enhancement.", {
+        "preset": {"type": "string", "enum": ["flat", "music", "cinema", "night", "voice"]},
+        "bass": {"type": "integer"},
+        "treble": {"type": "integer"},
+        "height": {"type": "integer"},
+        "dialog_sync": {"type": "integer"},
+        "loudness": {"type": "boolean"},
+        "night_mode": {"type": "boolean"},
+        "speech_enhancement": {"type": "boolean"},
+    }),
+    _tool("beam_audio_route", "Switch Audio Output & Optical TV", "Switch desktop audio output, return Sonos Beam to Optical TV, toggle keepalive, or ungroup.", {
+        "output": {"type": "string"},
+        "optical_tv": {"type": "boolean"},
+        "keepalive": {"type": "string", "enum": ["on", "off"]},
+        "ungroup": {"type": "boolean"},
+    }),
+    _tool("beam_link", "Control BeamLink Dual-PC Bridge", "Control dual-PC UDP PCM streaming (status, set_mode, swap, set_output, pull_to_headphones, configure).", {
+        "action": {"type": "string", "enum": ["status", "set_mode", "swap", "set_output", "pull_to_headphones", "configure"]},
+        "mode": {"type": "string", "enum": ["auto", "host", "client", "off"]},
+        "host_output": {"type": "string", "enum": ["follow", "spdif"]},
+        "remote_gain": {"type": "integer"},
+        "remote_mute": {"type": "boolean"},
+        "buffer_ms": {"type": "integer"},
+    }, required=["action"]),
+    _tool("beam_android_audio", "Control Android / Pixel Audio Mixer", "Control 48 kHz raw-PCM Android audio streaming.", {
+        "action": {"type": "string", "enum": ["status", "start", "beam", "stop", "toggle", "configure"]},
+        "gain": {"type": "integer"},
+        "mute": {"type": "boolean"},
+        "buffer_ms": {"type": "integer"},
+        "dup": {"type": "boolean"},
+    }, required=["action"]),
+    _tool("beam_announce", "Play Chime, TTS Announcement, or Lossless File", "Play harmonic chime, speak TTS notification, or push lossless local audio file.", {
+        "action": {"type": "string", "enum": ["chime", "tts", "push_file", "pause", "resume", "stop"]},
+        "text": {"type": "string"},
+        "file_path": {"type": "string"},
+        "volume": {"type": "integer"},
+        "auto_return_optical": {"type": "boolean"},
+        "force": {"type": "boolean"},
+    }, required=["action"], idempotent=False),
+    _tool("beam_hardware", "Configure Speaker Hardware & Automation", "Control LED, touch buttons, IR, TV autoplay, sleep timer, rename, sleep auto-mute, and volume-key capture.", {
+        "led": {"type": "boolean"},
+        "buttons_locked": {"type": "boolean"},
+        "ir_repeater": {"type": "boolean"},
+        "ir_led_feedback": {"type": "boolean"},
+        "tv_autoplay": {"type": "boolean"},
+        "sleep_timer": {"type": "string"},
+        "rename": {"type": "string"},
+        "auto_mute_on_sleep": {"type": "boolean"},
+        "capture_volume_keys": {"type": "boolean"},
+    }),
+    _tool("beam_scene", "Apply High-Level Audio Scene", "Run a 1-call audio macro: cinema, music, late_night, focus_headphones, meeting_mute, stealth_hardware, tv_reset.", {
+        "scene": {"type": "string", "enum": ["cinema", "music", "late_night", "focus_headphones", "meeting_mute", "stealth_hardware", "tv_reset"]},
+        "volume": {"type": "integer"},
+        "force": {"type": "boolean"},
+    }, required=["scene"]),
+]
+
+RESOURCES_SPEC = [
+    {"uri": "beam://status", "name": "Live Unified Status", "mimeType": "application/json"},
+    {"uri": "beam://devices", "name": "Audio Devices", "mimeType": "application/json"},
+    {"uri": "beam://link", "name": "BeamLink & Android Telemetry", "mimeType": "application/json"},
+    {"uri": "beam://config", "name": "Sanitized Configuration", "mimeType": "application/json"},
+]
+
+PROMPTS_SPEC = [
+    {"name": "movie-night", "description": "Prepare Sonos Beam for cinema playback."},
+    {"name": "late-night-listening", "description": "Engage Night Mode + Speech Enhancement or switch to Headphones."},
+    {"name": "diagnose-audio", "description": "Diagnose Sonos UPnP, USB SPDIF, BeamLink RTT, and Android bridge."},
+    {"name": "announce", "description": "Speak a TTS notification through Sonos Beam.", "arguments": [{"name": "message", "required": True}]},
+]
+
+
+def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
+    cfg = load_config()
+    ip = str(cfg.get("beam_ip", "")).strip()
+    rincon = str(cfg.get("beam_rincon", "")).strip()
+
+    if name == "beam_status":
+        return True, standalone_status()
+
+    if name == "beam_discover":
+        set_ip = str(args.get("set_ip", "")).strip()
+        if set_ip:
+            desc = sonos_get(set_ip, "/xml/device_description.xml")
+            if not desc or "sonos" not in desc.lower():
+                return False, {"ok": False, "error": "no_sonos_at_ip", "ip": set_ip}
+            room = xml_tag("roomName", desc) or "Beam"
+            model = xml_tag("modelName", desc) or "Sonos"
+            udn = xml_tag("UDN", desc) or ""
+            r_id = udn[5:] if udn.lower().startswith("uuid:") else udn
+            cfg.update({"beam_ip": set_ip, "beam_rincon": r_id, "beam_room": room, "beam_model": model})
+            save_config(cfg)
+            return True, {"ok": True, "pinned": {"ip": set_ip, "room": room, "model": model, "rincon": r_id}}
+        found = discover_sonos_ssdp()
+        if args.get("pin", True) and found:
+            first = found[0]
+            cfg.update({"beam_ip": first["ip"], "beam_rincon": first["rincon"], "beam_room": first["room"], "beam_model": first["model"]})
+            save_config(cfg)
+        return True, {"ok": True, "standalone": True, "count": len(found), "speakers": found}
+
+    if not ip:
+        return False, {"ok": False, "error": "sonos_not_configured", "hint": "Call beam_discover first or start Beam.app / BeamWin."}
+
+    if name == "beam_volume":
+        act = str(args.get("action", "get")).lower()
+        force = bool(args.get("force", False))
+        if act == "get":
+            return True, standalone_status()["sonos"]
+        if act in ("mute", "unmute", "toggle_mute"):
+            cur_m = standalone_status()["sonos"]["muted"] if act == "toggle_mute" else (act != "mute")
+            nxt = (not cur_m) if act == "toggle_mute" else (act == "mute")
+            sonos_soap(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetMute", f"<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>{1 if nxt else 0}</DesiredMute>")
+            return True, {"ok": True, "muted": nxt}
+        if act in ("set", "step", "ramp"):
+            if "value" not in args:
+                return False, {"ok": False, "error": "missing_value"}
+            val = int(args["value"])
+            if act == "step":
+                val = standalone_status()["sonos"]["volume"] + val
+            val = max(0, min(100, val))
+            max_v = agent_max_volume(cfg)
+            if not force and val > max_v:
+                return False, {"ok": False, "error": "volume_exceeds_agent_max", "requested": val, "agent_max_volume": max_v}
+            if val > 0:
+                sonos_soap(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetMute", "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>0</DesiredMute>")
+            if act == "ramp":
+                sonos_soap(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "RampToVolume", f"<InstanceID>0</InstanceID><Channel>Master</Channel><RampType>SLEEP_TIMER_RAMP_TYPE</RampType><DesiredVolume>{val}</DesiredVolume><ResetVolumeAfter>0</ResetVolumeAfter><ProgramURI></ProgramURI>")
+            else:
+                sonos_soap(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetVolume", f"<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>{val}</DesiredVolume>")
+            return True, {"ok": True, "volume": val, "muted": False}
+
+    if name == "beam_eq_and_dsp":
+        applied: Dict[str, Any] = {}
+        pk = str(args.get("preset", "")).lower()
+        if pk:
+            if pk not in PRESETS:
+                return False, {"ok": False, "error": "unknown_preset", "preset": pk}
+            p = PRESETS[pk]
+            sonos_soap(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetBass", f"<InstanceID>0</InstanceID><DesiredBass>{p['bass']}</DesiredBass>")
+            sonos_soap(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetTreble", f"<InstanceID>0</InstanceID><DesiredTreble>{p['treble']}</DesiredTreble>")
+            sonos_soap(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetEQ", f"<InstanceID>0</InstanceID><EQType>HeightChannelLevel</EQType><DesiredValue>{p['height']}</DesiredValue>")
+            sonos_soap(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetLoudness", f"<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredLoudness>{1 if p['loudness'] else 0}</DesiredLoudness>")
+            sonos_soap(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetEQ", f"<InstanceID>0</InstanceID><EQType>NightMode</EQType><DesiredValue>{1 if p['night'] else 0}</DesiredValue>")
+            sonos_soap(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetEQ", f"<InstanceID>0</InstanceID><EQType>DialogLevel</EQType><DesiredValue>{1 if p['speech'] else 0}</DesiredValue>")
+            applied["preset"] = p["name"]
+        for k, act_name, tag in (("bass", "SetBass", "DesiredBass"), ("treble", "SetTreble", "DesiredTreble")):
+            if k in args and args[k] is not None:
+                v = max(-10, min(10, int(args[k])))
+                sonos_soap(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", act_name, f"<InstanceID>0</InstanceID><{tag}>{v}</{tag}>")
+                applied[k] = v
+        if "height" in args and args["height"] is not None:
+            v = max(-10, min(10, int(args["height"])))
+            sonos_soap(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetEQ", f"<InstanceID>0</InstanceID><EQType>HeightChannelLevel</EQType><DesiredValue>{v}</DesiredValue>")
+            applied["height"] = v
+        if "dialog_sync" in args and args["dialog_sync"] is not None:
+            v = max(0, min(5, int(args["dialog_sync"])))
+            sonos_soap(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetEQ", f"<InstanceID>0</InstanceID><EQType>AudioDelay</EQType><DesiredValue>{v}</DesiredValue>")
+            applied["dialog_sync"] = v
+        if "loudness" in args and args["loudness"] is not None:
+            sonos_soap(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetLoudness", f"<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredLoudness>{1 if args['loudness'] else 0}</DesiredLoudness>")
+            applied["loudness"] = bool(args["loudness"])
+        if "night_mode" in args and args["night_mode"] is not None:
+            sonos_soap(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetEQ", f"<InstanceID>0</InstanceID><EQType>NightMode</EQType><DesiredValue>{1 if args['night_mode'] else 0}</DesiredValue>")
+            applied["night_mode"] = bool(args["night_mode"])
+        if "speech_enhancement" in args and args["speech_enhancement"] is not None:
+            sonos_soap(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetEQ", f"<InstanceID>0</InstanceID><EQType>DialogLevel</EQType><DesiredValue>{1 if args['speech_enhancement'] else 0}</DesiredValue>")
+            applied["speech_enhancement"] = bool(args["speech_enhancement"])
+        return True, {"ok": True, "standalone": True, "applied": applied}
+
+    if name == "beam_audio_route" and (args.get("optical_tv") or args.get("ungroup")):
+        if args.get("ungroup") or args.get("optical_tv"):
+            sonos_soap(ip, "/MediaRenderer/AVTransport/Control", "AVTransport", "BecomeCoordinatorOfStandaloneGroup", "<InstanceID>0</InstanceID>")
+        if args.get("optical_tv") and rincon:
+            uri = f"x-sonos-htastream:{rincon}:spdif"
+            sonos_soap(ip, "/MediaRenderer/AVTransport/Control", "AVTransport", "SetAVTransportURI", f"<InstanceID>0</InstanceID><CurrentURI>{uri}</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>")
+            sonos_soap(ip, "/MediaRenderer/AVTransport/Control", "AVTransport", "Play", "<InstanceID>0</InstanceID><Speed>1</Speed>")
+        return True, {"ok": True, "standalone": True, "optical_tv": bool(args.get("optical_tv"))}
+
+    if name == "beam_hardware":
+        applied = {}
+        if "led" in args:
+            sonos_soap(ip, "/DeviceProperties/Control", "DeviceProperties", "SetLEDState", f"<DesiredLEDState>{'On' if args['led'] else 'Off'}</DesiredLEDState>")
+            applied["led"] = bool(args["led"])
+        if "buttons_locked" in args:
+            sonos_soap(ip, "/DeviceProperties/Control", "DeviceProperties", "SetButtonLockState", f"<DesiredButtonLockState>{'On' if args['buttons_locked'] else 'Off'}</DesiredButtonLockState>")
+            applied["buttons_locked"] = bool(args["buttons_locked"])
+        if "sleep_timer" in args:
+            raw = str(args["sleep_timer"]).strip().lower()
+            norm = {"": "", "off": "", "0": "", "15m": "00:15:00", "30m": "00:30:00", "60m": "01:00:00"}.get(raw, str(args["sleep_timer"]).strip())
+            sonos_soap(ip, "/MediaRenderer/AVTransport/Control", "AVTransport", "ConfigureSleepTimer", f"<InstanceID>0</InstanceID><NewSleepTimerDuration>{xml_escape(norm)}</NewSleepTimerDuration>")
+            applied["sleep_timer"] = norm or "off"
+        return True, {"ok": True, "standalone": True, "applied": applied}
+
+    return False, {
+        "ok": False,
+        "error": "desktop_app_required",
+        "tool": name,
+        "hint": "Start Beam.app (macOS) or BeamWin.exe --tray (Windows) so http://127.0.0.1:18420/mcp handles BeamLink, desktop outputs, Android audio, and Chime/TTS.",
+    }
+
+
+def handle_standalone_rpc(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    method = str(req.get("method", ""))
+    if "id" not in req or method.startswith("notifications/"):
+        return None
+    rid = req["id"]
+    params = req.get("params") or {}
+
+    if method == "initialize":
+        ver = params.get("protocolVersion", "2025-11-25")
+        return {
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "protocolVersion": ver if ver in SUPPORTED_PROTOCOLS else "2025-11-25",
+                "capabilities": {"tools": {"listChanged": False}, "resources": {"subscribe": False, "listChanged": False}, "prompts": {"listChanged": False}},
+                "serverInfo": {"name": "sonos-beam-stdio", "version": SERVER_VERSION},
+            },
+        }
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": rid, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": rid, "result": {"tools": TOOLS_SPEC}}
+    if method == "resources/list":
+        return {"jsonrpc": "2.0", "id": rid, "result": {"resources": RESOURCES_SPEC}}
+    if method == "resources/read":
+        uri = str(params.get("uri", ""))
+        if uri == "beam://status":
+            txt = json.dumps(standalone_status(), indent=2)
+        elif uri == "beam://config":
+            cfg = load_config()
+            for k in ("pixel_control_token", "agent_remote_token"):
+                if cfg.get(k):
+                    cfg[k] = "***REDACTED***"
+            txt = json.dumps(cfg, indent=2)
+        else:
+            txt = json.dumps({"note": "Start Beam.app or BeamWin.exe --tray for full live resource telemetry."}, indent=2)
+        return {"jsonrpc": "2.0", "id": rid, "result": {"contents": [{"uri": uri, "mimeType": "application/json", "text": txt}]}}
+    if method == "prompts/list":
+        return {"jsonrpc": "2.0", "id": rid, "result": {"prompts": PROMPTS_SPEC}}
+    if method == "prompts/get":
+        pname = str(params.get("name", ""))
+        return {"jsonrpc": "2.0", "id": rid, "result": {"description": f"Sonos Beam workflow: {pname}", "messages": [{"role": "user", "content": {"type": "text", "text": f"Run {pname} using beam_status and beam_scene/beam_announce."}}]}}
+    if method == "tools/call":
+        ok, payload = execute_standalone_tool(str(params.get("name", "")), params.get("arguments") or {})
+        return {
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "content": [{"type": "text", "text": json.dumps(payload, indent=2)}],
+                "structuredContent": payload,
+                "isError": not ok,
+            },
+        }
+    return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+
+
+def print_client_config(client: str) -> None:
+    script_path = str(Path(__file__).resolve())
+    c = client.lower()
+    if c == "vscode":
+        out = {"servers": {"sonos-beam": {"type": "http", "url": "http://127.0.0.1:18420/mcp"}}}
+    elif c in ("claude", "stdio"):
+        out = {"mcpServers": {"sonos-beam": {"command": "python3", "args": [script_path]}}}
+    else:
+        out = {"mcpServers": {"sonos-beam": {"url": "http://127.0.0.1:18420/mcp"}}}
+    print(json.dumps(out, indent=2))
+
+
+def run_self_test() -> int:
+    tests = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+        {"jsonrpc": "2.0", "id": 3, "method": "resources/list", "params": {}},
+        {"jsonrpc": "2.0", "id": 4, "method": "prompts/list", "params": {}},
+        {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "beam_status", "arguments": {"refresh": False}}},
+    ]
+    for req in tests:
+        line = json.dumps(req)
+        proxied = proxy_to_desktop_mcp(line)
+        if proxied is not None:
+            status, body = proxied
+            parsed = json.loads(body) if body else {}
+            via = "live_http_mcp"
+        else:
+            parsed = handle_standalone_rpc(req) or {}
+            via = "standalone_fallback"
+        ok = "result" in parsed and "error" not in parsed
+        print(f"[{'PASS' if ok else 'FAIL'}] {req['method']} via {via}")
+        if not ok:
+            print(json.dumps(parsed, indent=2))
+            return 1
+    return 0
+
+
+def serve_stdio() -> int:
+    for raw in sys.stdin:
+        line = raw.strip()
+        if not line:
+            continue
+        proxied = proxy_to_desktop_mcp(line)
+        if proxied is not None:
+            status, body = proxied
+            if status == 202 or not body.strip():
+                continue
+            sys.stdout.write(body.strip() + "\n")
+            sys.stdout.flush()
+            continue
+
+        try:
+            req = json.loads(line)
+        except Exception as e:
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(e)}}) + "\n")
+            sys.stdout.flush()
+            continue
+
+        resp = handle_standalone_rpc(req)
+        if resp is not None:
+            sys.stdout.write(json.dumps(resp) + "\n")
+            sys.stdout.flush()
+    return 0
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Sonos Beam & BeamLink Universal Stdio MCP Server")
+    parser.add_argument("--print-config", choices=["http", "claude", "cursor", "antigravity", "codex", "vscode", "stdio"])
+    parser.add_argument("--self-test", action="store_true")
+    args = parser.parse_args()
+
+    if args.print_config:
+        print_client_config(args.print_config)
+        return
+    if args.self_test:
+        sys.exit(run_self_test())
+    sys.exit(serve_stdio())
+
+
+if __name__ == "__main__":
+    main()

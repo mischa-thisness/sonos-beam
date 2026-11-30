@@ -1,0 +1,100 @@
+# MCP & AI Agent Integration (`sonos-beam` v1.5.0)
+
+`sonos-beam` ships as a **first-class, AI-agent-native audio platform** with zero cloud dependencies. Whenever `Beam.app` (macOS) or `BeamWin.exe` (Windows) is running, it exposes:
+
+- **Embedded Streamable HTTP MCP:** `POST http://127.0.0.1:18420/mcp` (zero runtime dependencies)
+- **Universal Stdio MCP:** `python3 mcp/sonos_beam_mcp.py` (macOS / Windows / Linux, zero pip packages, with standalone UPnP fallback when the GUI app is closed) or native `BeamWin.exe --mcp` (Windows, zero Python needed)
+- **Local REST API v1 + OpenAPI 3.1:** `GET http://127.0.0.1:18420/openapi.json` & `/api/v1/*`
+- **Live Server-Sent Events (SSE):** `GET http://127.0.0.1:18420/api/v1/events`
+- **Agent Discovery Manifest:** `GET http://127.0.0.1:18420/.well-known/agent.json`
+
+---
+
+## 1-Step Client Setup
+
+### Option A — Streamable HTTP MCP (Recommended: Zero Dependencies)
+Works with **Antigravity, Cursor, Claude Code, Codex, Windsurf, OpenAI Agents SDK**:
+```json
+{
+  "mcpServers": {
+    "sonos-beam": {
+      "url": "http://127.0.0.1:18420/mcp"
+    }
+  }
+}
+```
+**VS Code (`.vscode/mcp.json`):**
+```json
+{
+  "servers": {
+    "sonos-beam": {
+      "type": "http",
+      "url": "http://127.0.0.1:18420/mcp"
+    }
+  }
+}
+```
+*(You can also click **Copy MCP Config** inside the **Hardware** tab of `Beam.app` or `BeamWin`, or run `sonos-beam mcp-config` / `BeamWin.exe --mcp-config`.)*
+
+### Option B — Stdio MCP (Claude Desktop / Headless / Offline Fallback)
+Cross-platform Python 3 stdlib (zero pip installs):
+```json
+{
+  "mcpServers": {
+    "sonos-beam": {
+      "command": "python3",
+      "args": ["/absolute/path/to/sonos-beam/mcp/sonos_beam_mcp.py"]
+    }
+  }
+}
+```
+Windows native (zero Python required):
+```json
+{
+  "mcpServers": {
+    "sonos-beam": {
+      "command": "C:\\path\\to\\BeamWin.exe",
+      "args": ["--mcp"]
+    }
+  }
+}
+```
+
+---
+
+## MCP Capabilities
+
+### 10 Tools (with MCP Annotations & Structured Outputs)
+| Tool | Read-Only | What It Controls |
+|---|---|---|
+| `beam_status` | Yes | Complete live snapshot: Sonos + OS audio outputs + BeamLink + Android + safety caps |
+| `beam_discover` | No | SSDP + LAN scan for Sonos speakers, or pin a speaker via `set_ip` |
+| `beam_volume` | No | Context-aware (`active` / `beam` / `local`) get/set/step/ramp/mute (enforces `agent_max_volume`) |
+| `beam_eq_and_dsp` | No | Presets (`flat`, `music`, `cinema`, `night`, `voice`) or batch Bass/Treble/Height/Dialog/Loudness/Night/Speech |
+| `beam_audio_route` | No | Switch desktop output (`beam`/`headphones`/`speakers`/device), Optical TV, keep-alive, ungroup |
+| `beam_link` | No | Dual-PC BeamLink roles (`auto`/`host`/`client`/`off`), `swap`, `follow`/`spdif`, `pull_to_headphones`, peer gain/buffer |
+| `beam_android_audio` | No | Android/Pixel 48 kHz raw-PCM mixer (`start`/`beam`/`stop`/`toggle`/gain/mute/buffer/dup) |
+| `beam_announce` | No | Harmonic `chime`, native `tts` speech announcements, or lossless `push_file` (with auto-return to Optical TV) |
+| `beam_hardware` | No | Status LED, button lock, IR repeater/LED, TV autoplay, sleep timer, room rename, sleep auto-mute, volume keys |
+| `beam_scene` | No | 1-call macros: `cinema`, `music`, `late_night`, `focus_headphones`, `meeting_mute`, `stealth_hardware`, `tv_reset` |
+
+### 4 Live Resources (`resources/read`)
+- `beam://status` — Full unified state JSON
+- `beam://devices` — Desktop output devices + pinned Sonos speaker
+- `beam://link` — Live BeamLink RTT/buffer/RMS + Android mixer telemetry
+- `beam://config` — Current `~/.config/sonos-beam/config.json` (secret tokens automatically redacted)
+
+### 4 Built-In Prompts (`prompts/get`)
+- `movie-night`
+- `late-night-listening`
+- `diagnose-audio`
+- `announce` (`message`)
+
+---
+
+## Safety & Security Guardrails
+
+- **Max Agent Volume (`agent_max_volume`, default `50%`):** Configurable in `~/.config/sonos-beam/config.json` or via the **Max Agent Vol** slider in the **Hardware** tab. Prevents runaway volume commands unless explicitly overridden (`"force": true`).
+- **Loopback-Only by Default:** `/mcp`, `/api/v1/*`, `/openapi.json`, and `/api/v1/events` accept `127.0.0.1` only and reject any browser `Origin:` header (`403 browser_origin_forbidden`) against CSRF/DNS-rebinding.
+- **Optional Remote Agent Auth:** Set `"agent_remote_token"` in `~/.config/sonos-beam/config.json` to authorize remote LAN/Tailscale agents via `Authorization: Bearer <token>`.
+- **1-Click Kill Switch:** Toggle **AI Agent / MCP** off in the **Hardware** tab (`"agent_mcp_enabled": false`) to immediately disable all MCP/REST agent mutations (`503`).

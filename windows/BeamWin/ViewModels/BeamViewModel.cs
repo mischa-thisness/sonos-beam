@@ -593,6 +593,70 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
         }
     }
 
+    // AI Agent / MCP Server settings (Hardware tab)
+    private bool _agentMcpEnabled = true;
+    public bool AgentMcpEnabled
+    {
+        get => _agentMcpEnabled;
+        set
+        {
+            if (SetField(ref _agentMcpEnabled, value))
+            {
+                OnPropertyChanged(nameof(AgentMcpDotBrush));
+                BeamConfig.Update(c => c.AgentMcpEnabled = value);
+                BroadcastSseStatus(force: true);
+            }
+        }
+    }
+    public MediaBrush AgentMcpDotBrush => _agentMcpEnabled ? BrushGreen : BrushGray;
+
+    private double _agentMaxVolume = 50;
+    public double AgentMaxVolume
+    {
+        get => _agentMaxVolume;
+        set
+        {
+            var clamped = Math.Clamp(Math.Round(value), 10, 100);
+            if (SetField(ref _agentMaxVolume, clamped))
+            {
+                OnPropertyChanged(nameof(AgentMaxVolumeText));
+                int v = (int)clamped;
+                BeamConfig.Update(c => c.AgentMaxVolume = v);
+            }
+        }
+    }
+    public string AgentMaxVolumeText => $"{(int)Math.Round(_agentMaxVolume)}%";
+
+    private string _copyMcpButtonText = "Copy MCP Config";
+    public string CopyMcpButtonText { get => _copyMcpButtonText; private set => SetField(ref _copyMcpButtonText, value); }
+
+    public BeamAgentServer AgentServer { get; private set; } = null!;
+    private string _lastSseBroadcastKey = "";
+
+    public void CopyMcpConfig()
+    {
+        try
+        {
+            System.Windows.Clipboard.SetText(BeamAgentServer.FormatMcpClientConfig("http"));
+            CopyMcpButtonText = "Copied!";
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(1800).ConfigureAwait(false);
+                _ = _dispatcher.BeginInvoke(() => CopyMcpButtonText = "Copy MCP Config");
+            });
+        }
+        catch { }
+    }
+
+    public void BroadcastSseStatus(bool force = false)
+    {
+        if (AgentServer == null) return;
+        string key = $"{Online}|{Ip}|{RoomName}|{(int)Math.Round(Volume)}|{Muted}|{AudioInLabel}|{IsTvSource}|{PcAudio.DefaultOutputName}|{_link.ActiveRole}|{_link.PeerOnline}|{_pixelAudio.IsStreaming}|{_agentMcpEnabled}|{(int)_agentMaxVolume}";
+        if (!force && key == _lastSseBroadcastKey) return;
+        _lastSseBroadcastKey = key;
+        try { StreamServer.BroadcastSseEvent("status", AgentServer.BuildSseStatusJson()); } catch { }
+    }
+
     // Stream Push state
     private string _pushedTitle = "";
     public string PushedTitle { get => _pushedTitle; set { if (SetField(ref _pushedTitle, value)) OnPropertyChanged(nameof(ShowPushControls)); } }
@@ -794,13 +858,19 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
         _autoReturnToOptical = cfg.AutoReturnOptical;
         _captureVolumeKeys = cfg.CaptureVolumeKeys;
         _startWithWindows = BeamConfig.GetStartWithWindows();
+        _agentMcpEnabled = cfg.AgentMcpEnabled;
+        _agentMaxVolume = Math.Clamp(cfg.AgentMaxVolume, 10, 100);
 
         Client = new SonosUpnpClient(_ip, cfg.BeamRincon?.Trim() ?? "");
         PixelAudioEngine = new BeamPixelAudioEngine(LinkEngine);
+        AgentServer = new BeamAgentServer(this);
         StreamServer.StatusProvider = () => LinkEngine.GetStatusJsonBytes();
         StreamServer.BeamLinkHandler = HandleBeamLinkHttp;
         StreamServer.PixelAudioHandler = HandlePixelAudioHttp;
         StreamServer.PixelControlAuthorizer = AuthorizePixelRemoteControl;
+        StreamServer.AgentControlAuthorizer = BeamAgentServer.AuthorizeAgentRequest;
+        StreamServer.AgentHttpHandler = AgentServer.HandleHttpAsync;
+        StreamServer.SseInitialStatusProvider = () => AgentServer.BuildSseStatusJson();
         StreamServer.Start();
 
         LinkEngine.StateChanged += snap => _dispatcher.BeginInvoke(() =>
@@ -808,6 +878,7 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
             ApplyLinkSnapshot(snap);
             if (_isFlyoutVisible) ApplyPixelSnapshot(PixelAudioEngine.GetSnapshot());
             TrayNeedsUpdate?.Invoke();
+            BroadcastSseStatus();
         });
         LinkEngine.AudioDevicesChanged += () =>
         {
@@ -817,6 +888,7 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
                 PcAudio = fresh;
                 ApplyLinkSnapshot(LinkEngine.GetSnapshot(), force: _isFlyoutVisible);
                 ApplyPixelSnapshot(PixelAudioEngine.GetSnapshot(), force: _isFlyoutVisible);
+                BroadcastSseStatus();
             });
         };
         PixelAudioEngine.StateChanged += snap => _dispatcher.BeginInvoke(() =>
@@ -824,6 +896,7 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
             ApplyPixelSnapshot(snap, force: true);
             TrayNeedsUpdate?.Invoke();
             if (_isFlyoutVisible) LayoutNeedsUpdate?.Invoke();
+            BroadcastSseStatus();
         });
         PixelAudioEngine.StreamStarted += () => _dispatcher.BeginInvoke(() =>
         {
@@ -1305,6 +1378,7 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
                     _suppressOutbound = false;
                 }
                 TrayNeedsUpdate?.Invoke();
+                BroadcastSseStatus();
             });
         }
         finally

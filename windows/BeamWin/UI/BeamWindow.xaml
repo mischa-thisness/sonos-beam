@@ -967,7 +967,7 @@
                     </Border>
 
                     <!-- Sleep Timer Row -->
-                    <Grid>
+                    <Grid Margin="0,0,0,9">
                         <TextBlock Text="{Binding SleepTimerLabel}" FontSize="11.5" Foreground="{Binding SleepTimerLabelBrush}" VerticalAlignment="Center"/>
                         <Border Background="{StaticResource CardBgBrush}" CornerRadius="11" Padding="2" HorizontalAlignment="Right">
                             <StackPanel Orientation="Horizontal">
@@ -982,6 +982,42 @@
                             </StackPanel>
                         </Border>
                     </Grid>
+
+                    <!-- AI Agent / Embedded MCP Server Card -->
+                    <Border Background="{StaticResource CardBgBrush}" CornerRadius="11" Padding="10,8">
+                        <StackPanel>
+                            <Grid Margin="0,0,0,6">
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <Ellipse Width="7" Height="7" Fill="{Binding AgentMcpDotBrush}" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                    <TextBlock Text="AI Agent / MCP" FontSize="11.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                    <TextBlock Text="· :18420/mcp" FontFamily="Cascadia Mono, Consolas" FontSize="9.5"
+                                               Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="5,0,0,0"/>
+                                </StackPanel>
+                                <CheckBox Style="{StaticResource FluentSwitch}" HorizontalAlignment="Right" IsChecked="{Binding AgentMcpEnabled, Mode=TwoWay}"/>
+                            </Grid>
+
+                            <Grid Margin="0,0,0,6">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="34"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="Max Agent Vol" FontSize="10.5" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                <Slider Grid.Column="1" Style="{StaticResource FluentSlider}" Minimum="10" Maximum="100" SmallChange="5" LargeChange="10"
+                                        Value="{Binding AgentMaxVolume, Mode=TwoWay}"/>
+                                <TextBlock Grid.Column="2" Text="{Binding AgentMaxVolumeText}" FontFamily="Cascadia Mono, Consolas" FontSize="10"
+                                           Foreground="{StaticResource AccentLightBrush}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                            </Grid>
+
+                            <Grid>
+                                <TextBlock Text="Streamable HTTP · OpenAPI · SSE" FontSize="9.5" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center"/>
+                                <Button Style="{StaticResource FlatBtn}" ui:CornerProps.Radius="8" Background="{StaticResource AccentSoftBrush}"
+                                        Foreground="{StaticResource AccentLightBrush}" Padding="8,3" HorizontalAlignment="Right"
+                                        Content="{Binding CopyMcpButtonText}" FontSize="10" FontWeight="SemiBold"
+                                        Click="CopyMcpConfig_Click" ToolTip="Copy MCP JSON snippet for Claude, Cursor, Antigravity, or Codex"/>
+                            </Grid>
+                        </StackPanel>
+                    </Border>
                 </StackPanel>
 
                 <!-- 6. FOOTER ROW -->

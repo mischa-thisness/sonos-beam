@@ -1,7 +1,8 @@
 * text=auto
 
-# Keep Unix scripts & macOS/Android sources LF regardless of checkout OS
+# Keep Unix scripts & macOS/Android/MCP sources LF regardless of checkout OS
 *.sh text eol=lf
+*.py text eol=lf
 macos/cli/sonos-beam text eol=lf
 *.plist text eol=lf
 *.swift text eol=lf

@@ -1,0 +1,37 @@
+# Sonos Beam Control Suite, BeamLink & BeamPixel (v1.5.0)
+
+> Zero-cloud, ultra-low-latency Sonos Beam control center, symmetrical dual-PC audio bridge (BeamLink), native Android companion (BeamPixel), and embedded MCP/REST/SSE AI agent server across macOS, Windows 11, and Android.
+
+## Quick AI Agent Connection
+
+- **Streamable HTTP MCP (embedded in Beam.app & BeamWin):** `http://127.0.0.1:18420/mcp`
+- **Stdio MCP (cross-platform Python 3 stdlib, zero deps):** `python3 mcp/sonos_beam_mcp.py`
+- **Stdio MCP (Windows native, zero Python):** `BeamWin.exe --mcp`
+- **OpenAPI 3.1 Schema:** `http://127.0.0.1:18420/openapi.json`
+- **Live SSE State Stream:** `http://127.0.0.1:18420/api/v1/events`
+- **Agent Discovery Manifest:** `http://127.0.0.1:18420/.well-known/agent.json`
+
+## MCP Tools (10)
+- `beam_status` (read-only): Unified Sonos + OS audio + BeamLink + Android + safety snapshot
+- `beam_discover`: SSDP + LAN Sonos discovery or manual `set_ip`
+- `beam_volume`: Context-aware (`active`/`beam`/`local`) get/set/step/ramp/mute (enforces `agent_max_volume`, default 50%)
+- `beam_eq_and_dsp`: Presets (`flat`/`music`/`cinema`/`night`/`voice`) or batch Bass/Treble/Height/Dialog/Loudness/Night/Speech
+- `beam_audio_route`: Switch desktop output (`beam`/`headphones`/`speakers`/name), Optical TV, keep-alive, ungroup
+- `beam_link`: Dual-PC UDP PCM roles (`auto`/`host`/`client`/`off`), `swap`, `follow`/`spdif`, `pull_to_headphones`, peer gain/buffer
+- `beam_android_audio`: Android/Pixel 48 kHz raw-PCM mixer (`start`/`beam`/`stop`/`toggle`/gain/mute/buffer/dup)
+- `beam_announce`: Harmonic `chime`, native `tts` voice announcement, or lossless `push_file` (auto-returns to Optical TV)
+- `beam_hardware`: LED, touch button lock, IR repeater/LED, TV autoplay, sleep timer, rename, sleep auto-mute, volume keys
+- `beam_scene`: 1-call macros (`cinema`, `music`, `late_night`, `focus_headphones`, `meeting_mute`, `stealth_hardware`, `tv_reset`)
+
+## MCP Resources (4)
+- `beam://status`
+- `beam://devices`
+- `beam://link`
+- `beam://config` (secrets redacted)
+
+## Key Documentation
+- [README.md](README.md): Overview, quickstart, prerequisites, and configuration
+- [mcp/README.md](mcp/README.md): MCP client configs, REST/SSE API, and safety guardrails
+- [skills/sonos-beam/SKILL.md](skills/sonos-beam/SKILL.md): Portable cross-agent skill instructions
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): Wire protocol v1, latency benchmarks, and platform notes
+- [config/config.example.json](config/config.example.json): Shared `~/.config/sonos-beam/config.json` schema

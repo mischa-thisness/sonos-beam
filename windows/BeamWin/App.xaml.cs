@@ -39,7 +39,7 @@ public partial class App : System.Windows.Application
         if (BeamCliRunner.IsCliInvocation(e.Args))
         {
             int code = BeamCliRunner.Run(e.Args);
-            Shutdown(code);
+            Environment.Exit(code);
             return;
         }
 

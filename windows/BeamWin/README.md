@@ -1,4 +1,4 @@
-# BeamWin — Native Windows 11 Sonos Beam Tray Applet & CLI (v1.4.0)
+# BeamWin — Native Windows 11 Sonos Beam Tray Applet, CLI & MCP Server (v1.5.0)
 
 Native `.NET 8` WPF + Win32 system-tray control center for Sonos Beam Gen 2 (and compatible Sonos soundbars) with 1:1 feature parity with macOS `Beam.app` — direct UPnP/SOAP on port `1400` over Wi-Fi/LAN or direct Ethernet, zero cloud dependency.
 
@@ -13,7 +13,8 @@ Native `.NET 8` WPF + Win32 system-tray control center for Sonos Beam Gen 2 (and
   - Native **Android / Pixel** raw `48 kHz` stereo PCM receiver (`BeamPixelAudioEngine.cs`) + **Direct Android UDP (`BLNK flags=1`)** ingestion for the `BeamPixel` Android app: on-demand ADB / `adb mdns services` / TCP/IP discovery, direct WASAPI additive mixing into USB SPDIF / Beam (or forwarding over BeamLink when Secondary), `0–150%` phone mix + mute, `35/50/80 ms` adaptive jitter buffer, phone speaker duplicate (`Dup`), 3× auto-reconnect backoff, and clean zero-orphan teardown.
   - Authorized control API on `http://<host>:18420/pixel-audio[/{start|beam|stop|toggle|gain/<v>|mute/<m>|buffer/<35|50|80>|dup/<m>}]` (loopback or allowlisted phone IPs / optional `X-Beam-Token`, with browser `Origin:` CSRF protection).
 - **Push Tab:** Built-in `:18420` lossless HTTP `206` byte-range stream server (drag-and-drop or pick FLAC/WAV/ALAC/AIFF/MP3/OGG), 48 kHz two-tone harmonic **Chime**, native Windows SAPI **Speak (TTS)**, Play/Pause, and auto-return to Optical TV watcher.
-- **Hardware Tab:** Touch Button Lock, Status LED, IR Repeater, IR LED Feedback, TV Autoplay (Optical), Auto-Mute on PC Sleep + Auto-Unmute on Wake (`PowerModeChanged`), Capture Volume Keys, Start with Windows (elevated `\BeamWin-Tray` task or `HKCU\...\Run --tray`), and Sleep Timer (`Off / 15m / 30m / 60m`).
+- **Hardware & AI Agent / MCP Tab:** Touch Button Lock, Status LED, IR Repeater, IR LED Feedback, TV Autoplay (Optical), Auto-Mute on PC Sleep + Auto-Unmute on Wake (`PowerModeChanged`), Capture Volume Keys, Start with Windows (elevated `\BeamWin-Tray` task or `HKCU\...\Run --tray`), Sleep Timer (`Off / 15m / 30m / 60m`), and **AI Agent / MCP** card (`127.0.0.1:18420/mcp` toggle, `Max Agent Vol` safety slider, 1-click **Copy MCP Config**).
+- **Native Embedded MCP, REST, OpenAPI & SSE (`:18420`):** Built-in Streamable HTTP MCP (`POST /mcp`), REST API (`/api/v1/*`), OpenAPI 3.1 (`/openapi.json`), agent manifest (`/.well-known/agent.json`), and real-time SSE (`/api/v1/events`), plus zero-Python native stdio MCP via `BeamWin.exe --mcp` and config generator `BeamWin.exe --mcp-config`.
 - **Headless CLI & Raycast Integration (1:1 parity with macOS `sonos-beam`):** Works directly from Raycast (`windows/raycast/beam-*.ps1`) or PowerShell and signals the running tray icon to refresh immediately:
   ```powershell
   BeamWin.exe --status [--json]

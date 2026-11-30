@@ -11,7 +11,7 @@
     <AssemblyName>BeamWin</AssemblyName>
     <RootNamespace>BeamWin</RootNamespace>
     <ApplicationIcon Condition="Exists('Assets\beam.ico')">Assets\beam.ico</ApplicationIcon>
-    <Version>1.4.0</Version>
+    <Version>1.5.0</Version>
     <Product>BeamWin — Sonos Beam Control Center</Product>
   </PropertyGroup>
 

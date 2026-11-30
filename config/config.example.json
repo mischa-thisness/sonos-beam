@@ -22,5 +22,8 @@
   "pixel_lan_ip": "",
   "pixel_tailscale_ip": "",
   "pixel_allowed_ips": [],
-  "pixel_control_token": ""
+  "pixel_control_token": "",
+  "agent_mcp_enabled": true,
+  "agent_max_volume": 50,
+  "agent_remote_token": ""
 }

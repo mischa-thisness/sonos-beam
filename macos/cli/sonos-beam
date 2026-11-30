@@ -976,6 +976,9 @@ def main():
     p_slp = sub.add_parser("sleep", help="Set sleep timer (off or HH:MM:SS)")
     p_slp.add_argument("duration")
 
+    p_mcp = sub.add_parser("mcp-config", help="Print ready-to-paste MCP client JSON config")
+    p_mcp.add_argument("client", nargs="?", choices=["http", "claude", "cursor", "antigravity", "codex", "vscode", "stdio"], default="http")
+
     args = parser.parse_args()
     cmd = args.cmd or "status"
 
@@ -987,6 +990,17 @@ def main():
                 print(line)
         else:
             print(json.dumps(obj, indent=2))
+
+    if cmd == "mcp-config":
+        c = args.client
+        if c == "vscode":
+            cfg_out = {"servers": {"sonos-beam": {"type": "http", "url": "http://127.0.0.1:18420/mcp"}}}
+        elif c in ("claude", "stdio"):
+            cfg_out = {"mcpServers": {"sonos-beam": {"command": "python3", "args": [str(Path.home() / "Projects/sonos-beam/mcp/sonos_beam_mcp.py")]}}}
+        else:
+            cfg_out = {"mcpServers": {"sonos-beam": {"url": "http://127.0.0.1:18420/mcp"}}}
+        print(json.dumps(cfg_out, indent=2))
+        return
 
     if cmd == "discover":
         speakers = discover_sonos_speakers(subnet_override=args.subnet, quick=False)

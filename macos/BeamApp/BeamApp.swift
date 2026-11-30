@@ -197,6 +197,11 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
     var beamLinkHandler: ((String, String) -> (Int, Data))?
     var pixelAudioHandler: ((String, String) -> (Int, Data))?
     var pixelControlAuthorizer: ((String, String?) -> Bool)?
+    var agentControlAuthorizer: ((String, String?) -> Bool)?
+    var agentHttpHandler: ((String, String, Data) -> (Int, String, Data, [String: String]))?
+    var sseInitialStatusProvider: (() -> String)?
+    private var sseClients: [Int32] = []
+    private let sseLock = NSLock()
 
     init(port: UInt16 = 18420) {
         self.port = port
@@ -371,6 +376,69 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
         return nil
     }
 
+    func broadcastSseEvent(_ eventName: String, jsonData: String) {
+        sseLock.lock()
+        let clients = sseClients
+        sseLock.unlock()
+        guard !clients.isEmpty else { return }
+        let singleLine = jsonData.replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: " ")
+        let payload = Data("event: \(eventName)\ndata: \(singleLine)\n\n".utf8)
+        var dead: [Int32] = []
+        for fd in clients {
+            if !sendAll(fd, payload) {
+                dead.append(fd)
+            }
+        }
+        if !dead.isEmpty {
+            sseLock.lock()
+            sseClients.removeAll { dead.contains($0) }
+            sseLock.unlock()
+            for fd in dead { Darwin.close(fd) }
+        }
+    }
+
+    private func handleSseClient(_ fd: Int32) {
+        sseLock.lock()
+        let tooMany = sseClients.count >= 16
+        if !tooMany { sseClients.append(fd) }
+        sseLock.unlock()
+
+        if tooMany {
+            sendJSON(fd, status: "503 Service Unavailable", body: Data("{\"ok\":false,\"error\":\"too_many_sse_clients\"}".utf8), method: "GET")
+            return
+        }
+
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache, no-transform\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n"
+        guard sendAll(fd, Data(hdr.utf8)) else {
+            sseLock.lock()
+            sseClients.removeAll { $0 == fd }
+            sseLock.unlock()
+            return
+        }
+
+        if let initial = sseInitialStatusProvider?() {
+            let line = initial.replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: " ")
+            _ = sendAll(fd, Data("event: status\ndata: \(line)\n\n".utf8))
+        }
+
+        let ping = Data(": ping\n\n".utf8)
+        while running {
+            for _ in 0..<20 {
+                if !running { break }
+                usleep(1_000_000)
+            }
+            sseLock.lock()
+            let stillActive = sseClients.contains(fd)
+            sseLock.unlock()
+            if !stillActive || !running { break }
+            if !sendAll(fd, ping) { break }
+        }
+
+        sseLock.lock()
+        sseClients.removeAll { $0 == fd }
+        sseLock.unlock()
+    }
+
     private func handleClient(_ fd: Int32, remoteIP: String, isLoopback: Bool) {
         defer { Darwin.close(fd) }
         var noSigPipe: Int32 = 1
@@ -378,11 +446,42 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
         var tv = timeval(tv_sec: 10, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
-        var reqBuf = [UInt8](repeating: 0, count: 8192)
-        let n = Darwin.recv(fd, &reqBuf, reqBuf.count, 0)
-        guard n > 0, let reqStr = String(bytes: reqBuf[0..<n], encoding: .utf8) else { return }
+        // Read HTTP headers + full Content-Length body (capped safely at 256 KB)
+        let maxRequestBytes = 262_144
+        let sep = Data([0x0D, 0x0A, 0x0D, 0x0A])
+        var rawReq = Data()
+        var chunk = [UInt8](repeating: 0, count: 8192)
+        var headerEndOffset: Int? = nil
+        var contentLength = 0
 
-        let lines = reqStr.components(separatedBy: "\r\n")
+        while rawReq.count < maxRequestBytes {
+            let n = Darwin.recv(fd, &chunk, chunk.count, 0)
+            if n <= 0 { break }
+            rawReq.append(contentsOf: chunk[0..<n])
+            if headerEndOffset == nil, let range = rawReq.range(of: sep) {
+                headerEndOffset = range.lowerBound
+                if let hdrStr = String(data: rawReq[0..<range.lowerBound], encoding: .utf8) {
+                    for ln in hdrStr.components(separatedBy: "\r\n").dropFirst() {
+                        if ln.lowercased().hasPrefix("content-length:"),
+                           let cl = Int(ln.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)) {
+                            contentLength = max(0, min(maxRequestBytes, cl))
+                            break
+                        }
+                    }
+                }
+            }
+            if let hEnd = headerEndOffset, rawReq.count >= hEnd + 4 + contentLength {
+                break
+            }
+        }
+
+        guard let hEnd = headerEndOffset,
+              let headerStr = String(data: rawReq[0..<hEnd], encoding: .utf8) else { return }
+        let bodyStart = hEnd + 4
+        let bodyEnd = min(rawReq.count, bodyStart + contentLength)
+        let reqBody = (contentLength > 0 && bodyEnd > bodyStart) ? rawReq.subdata(in: bodyStart..<bodyEnd) : Data()
+
+        let lines = headerStr.components(separatedBy: "\r\n")
         guard let first = lines.first else { return }
         let parts = first.split(separator: " ")
         guard parts.count >= 2 else { return }
@@ -391,9 +490,10 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
         let key = rawPath.trimmingCharacters(in: CharacterSet(charactersIn: "/")).components(separatedBy: "?").first ?? ""
         let routeKey = key.lowercased()
 
-        // Parse security headers (CSRF Origin check + optional X-Beam-Token)
+        // Parse security headers (CSRF Origin check + optional X-Beam-Token / Authorization Bearer)
         var hasOrigin = false
         var authToken: String? = Self.extractQueryToken(from: rawPath)
+        var bearerToken: String? = nil
         for line in lines.dropFirst() {
             if line.isEmpty { break }
             let low = line.lowercased()
@@ -402,7 +502,57 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
             } else if low.hasPrefix("x-beam-token:") {
                 let val = line.dropFirst("x-beam-token:".count).trimmingCharacters(in: .whitespaces)
                 if !val.isEmpty { authToken = val }
+            } else if low.hasPrefix("authorization:") {
+                let val = line.dropFirst("authorization:".count).trimmingCharacters(in: .whitespaces)
+                if val.lowercased().hasPrefix("bearer ") {
+                    let b = String(val.dropFirst(7)).trimmingCharacters(in: .whitespaces)
+                    if !b.isEmpty { bearerToken = b }
+                }
             }
+        }
+
+        // Embedded AI Agent & MCP routes: /mcp, /api/v1/*, /openapi.json, /.well-known/agent.json
+        let isAgentRoute = (routeKey == "mcp" || routeKey == "openapi.json" || routeKey == ".well-known/agent.json" || routeKey.hasPrefix("api/v1/"))
+        if isAgentRoute, let handler = agentHttpHandler {
+            if hasOrigin {
+                sendJSON(fd, status: "403 Forbidden", body: Data("{\"ok\":false,\"error\":\"browser_origin_forbidden\"}".utf8), method: method)
+                return
+            }
+            let effectiveToken = bearerToken ?? authToken
+            let authorized = isLoopback || (agentControlAuthorizer?(remoteIP, effectiveToken) ?? false)
+            guard authorized else {
+                sendJSON(fd, status: "403 Forbidden", body: Data("{\"ok\":false,\"error\":\"loopback_or_token_required\"}".utf8), method: method)
+                return
+            }
+            if routeKey == "api/v1/events" && method == "GET" {
+                guard BeamAgentServer.isAgentMcpEnabled() else {
+                    sendJSON(fd, status: "503 Service Unavailable", body: Data("{\"ok\":false,\"error\":\"agent_mcp_disabled\"}".utf8), method: method)
+                    return
+                }
+                handleSseClient(fd)
+                return
+            }
+            let (code, ctype, respBody, extra) = handler(method, routeKey, reqBody)
+            let statusText: String
+            switch code {
+            case 200: statusText = "200 OK"
+            case 202: statusText = "202 Accepted"
+            case 204: statusText = "204 No Content"
+            case 400: statusText = "400 Bad Request"
+            case 403: statusText = "403 Forbidden"
+            case 404: statusText = "404 Not Found"
+            case 405: statusText = "405 Method Not Allowed"
+            case 503: statusText = "503 Service Unavailable"
+            default: statusText = "500 Internal Server Error"
+            }
+            var hdr = "HTTP/1.1 \(statusText)\r\n"
+            if !ctype.isEmpty { hdr += "Content-Type: \(ctype)\r\n" }
+            hdr += "Cache-Control: no-store\r\n"
+            for (hk, hv) in extra { hdr += "\(hk): \(hv)\r\n" }
+            hdr += "Content-Length: \(respBody.count)\r\nConnection: close\r\n\r\n"
+            _ = sendAll(fd, Data(hdr.utf8))
+            if method != "HEAD" && !respBody.isEmpty { _ = sendAll(fd, respBody) }
+            return
         }
 
         if routeKey == "beamlink", let provider = statusProvider {
@@ -963,6 +1113,9 @@ final class BeamViewModel: ObservableObject {
     @Published var autoMuteOnSleep: Bool = false
     @Published var captureVolumeKeys: Bool = true
     @Published var launchAtLogin: Bool = false
+    @Published var agentMcpEnabled: Bool = true
+    @Published var agentMaxVolume: Double = 50
+    @Published var copyMcpButtonText: String = "Copy MCP Config"
 
     // Local Lossless Ethernet Stream Push (AVTransport)
     @Published var pushedTitle: String = ""
@@ -986,6 +1139,8 @@ final class BeamViewModel: ObservableObject {
     let streamServer = LocalLosslessStreamServer()
     let linkEngine = BeamLinkEngine()
     let pixelAudioBridge: BeamPixelAudioBridge
+    var agentServer: BeamAgentServer?
+    private var lastSseBroadcastKey: String = ""
     var isPanelOpen: Bool = false
 
     private var pollTimer: Timer?
@@ -1043,6 +1198,8 @@ final class BeamViewModel: ObservableObject {
         self.captureVolumeKeys = (cfg["capture_volume_keys"] as? Bool) ?? true
         self.autoReturnToOptical = (cfg["auto_return_optical"] as? Bool) ?? true
         self.launchAtLogin = MacAudioHelper.getLaunchAtLogin()
+        self.agentMcpEnabled = BeamAgentServer.isAgentMcpEnabled(cfg: cfg)
+        self.agentMaxVolume = Double(BeamAgentServer.agentMaxVolume(cfg: cfg))
 
         let initialMac = MacAudioHelper.inspect()
         self.macAudio = initialMac
@@ -1053,6 +1210,18 @@ final class BeamViewModel: ObservableObject {
             self.link = linkEngine.snapshot()
             self.pixelAudio = pixelAudioBridge.snapshot()
             return
+        }
+
+        let agentSrv = BeamAgentServer(vm: self)
+        self.agentServer = agentSrv
+        streamServer.agentControlAuthorizer = { remoteIP, token in
+            BeamAgentServer.authorizeAgentRequest(remoteIP: remoteIP, token: token)
+        }
+        streamServer.agentHttpHandler = { method, routeKey, body in
+            agentSrv.handleHTTP(method: method, routeKey: routeKey, body: body)
+        }
+        streamServer.sseInitialStatusProvider = {
+            agentSrv.buildSseStatusJSON()
         }
 
         streamServer.statusProvider = { [weak self] in
@@ -1596,7 +1765,42 @@ final class BeamViewModel: ObservableObject {
                     self.discoverSpeaker(force: false)
                 }
                 self.onStatusBarNeedsUpdate?()
+                self.broadcastSseStatus()
             }
+        }
+    }
+
+    func broadcastSseStatus(force: Bool = false) {
+        guard let srv = agentServer else { return }
+        let key = "\(online)|\(ip)|\(roomName)|\(Int(volume.rounded()))|\(muted)|\(audioInLabel)|\(isTVSource)|\(macAudio.defaultOutputName)|\(link.activeRole.rawValue)|\(link.peerOnline)|\(pixelAudio.isStreaming)|\(agentMcpEnabled)|\(Int(agentMaxVolume.rounded()))"
+        if !force && key == lastSseBroadcastKey { return }
+        lastSseBroadcastKey = key
+        let json = srv.buildSseStatusJSON()
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            self?.streamServer.broadcastSseEvent("status", jsonData: json)
+        }
+    }
+
+    func setAgentMcpEnabled(_ on: Bool) {
+        agentMcpEnabled = on
+        MacAudioHelper.updateConfig { $0["agent_mcp_enabled"] = on }
+        broadcastSseStatus(force: true)
+    }
+
+    func setAgentMaxVolume(_ v: Double) {
+        let clamped = max(10, min(100, Int(v.rounded())))
+        agentMaxVolume = Double(clamped)
+        MacAudioHelper.updateConfig { $0["agent_max_volume"] = clamped }
+    }
+
+    func copyMcpConfig() {
+        let snippet = BeamAgentServer.formatMcpClientConfig(client: "http")
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(snippet, forType: .string)
+        copyMcpButtonText = "Copied!"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
+            self?.copyMcpButtonText = "Copy MCP Config"
         }
     }
 
@@ -1606,6 +1810,7 @@ final class BeamViewModel: ObservableObject {
             block(c)
             DispatchQueue.main.async {
                 self.onStatusBarNeedsUpdate?()
+                self.broadcastSseStatus()
             }
         }
     }
@@ -3217,6 +3422,58 @@ struct BeamControlCenterView: View {
                 .padding(2)
                 .background(BeamTheme.cardBg, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
             }
+
+            // AI Agent / Embedded MCP Server Card (1:1 parity with Windows BeamWin)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(vm.agentMcpEnabled ? BeamTheme.green : BeamTheme.textSecondary.opacity(0.6))
+                        .frame(width: 7, height: 7)
+                    Text("AI Agent / MCP")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(BeamTheme.textPrimary)
+                    Text("· :18420/mcp")
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .foregroundStyle(BeamTheme.textSecondary)
+                    Spacer()
+                    BeamToggleSwitch(isOn: Binding(get: { vm.agentMcpEnabled }, set: { vm.setAgentMcpEnabled($0) }))
+                }
+
+                HStack(spacing: 8) {
+                    Text("Max Agent Vol")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(BeamTheme.textSecondary)
+                    BeamSlider(
+                        value: Binding(get: { vm.agentMaxVolume }, set: { vm.setAgentMaxVolume($0) }),
+                        range: 10...100,
+                        step: 5
+                    )
+                    Text("\(Int(vm.agentMaxVolume.rounded()))%")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(BeamTheme.accentLight)
+                        .frame(width: 34, alignment: .trailing)
+                }
+
+                HStack {
+                    Text("Streamable HTTP · OpenAPI · SSE")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(BeamTheme.textSecondary)
+                    Spacer()
+                    Button { vm.copyMcpConfig() } label: {
+                        Text(vm.copyMcpButtonText)
+                            .font(.system(size: 10, weight: .semibold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(BeamTheme.accentSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .foregroundStyle(BeamTheme.accentLight)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Copy MCP JSON snippet for Claude, Cursor, Antigravity, or Codex")
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(BeamTheme.cardBg, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
         }
     }
 

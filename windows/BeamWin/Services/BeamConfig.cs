@@ -80,6 +80,15 @@ public sealed class BeamConfigData
 
     [JsonPropertyName("pixel_control_token")]
     public string PixelControlToken { get; set; } = "";
+
+    [JsonPropertyName("agent_mcp_enabled")]
+    public bool AgentMcpEnabled { get; set; } = true;
+
+    [JsonPropertyName("agent_max_volume")]
+    public int AgentMaxVolume { get; set; } = 50;
+
+    [JsonPropertyName("agent_remote_token")]
+    public string AgentRemoteToken { get; set; } = "";
 }
 
 public static class BeamConfig

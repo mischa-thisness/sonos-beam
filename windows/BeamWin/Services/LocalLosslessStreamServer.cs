@@ -14,10 +14,15 @@ public sealed class LocalLosslessStreamServer : IDisposable
     public Func<string, string, (int StatusCode, byte[] Body)>? BeamLinkHandler { get; set; }
     public Func<string, string, (int StatusCode, byte[] Body)>? PixelAudioHandler { get; set; }
     public Func<IPAddress, string?, bool>? PixelControlAuthorizer { get; set; }
+    public Func<IPAddress, string?, bool>? AgentControlAuthorizer { get; set; }
+    public Func<string, string, string, byte[], Dictionary<string, string>, Task<(int StatusCode, string ContentType, byte[] Body, Dictionary<string, string>? ExtraHeaders)>>? AgentHttpHandler { get; set; }
+    public Func<string>? SseInitialStatusProvider { get; set; }
     private TcpListener? _listener;
     private CancellationTokenSource? _cts;
     private readonly ConcurrentDictionary<string, (string FilePath, string Mime)> _fileMap = new();
     private readonly ConcurrentDictionary<string, (byte[] Data, string Mime)> _dataMap = new();
+    private readonly ConcurrentDictionary<long, (NetworkStream Stream, SemaphoreSlim WriteLock)> _sseClients = new();
+    private long _sseIdSeq;
     private int _counter;
 
     public LocalLosslessStreamServer(int preferredPort = 18420)
@@ -140,6 +145,102 @@ public sealed class LocalLosslessStreamServer : IDisposable
         }
     }
 
+    public void BroadcastSseEvent(string eventName, string jsonData)
+    {
+        if (_sseClients.IsEmpty) return;
+        var payload = Encoding.UTF8.GetBytes($"event: {eventName}\ndata: {jsonData.Replace("\r", "").Replace("\n", " ")}\n\n");
+        foreach (var kv in _sseClients)
+        {
+            long id = kv.Key;
+            var (stream, wlock) = kv.Value;
+            _ = Task.Run(async () =>
+            {
+                if (!await wlock.WaitAsync(1500).ConfigureAwait(false)) return;
+                try
+                {
+                    await stream.WriteAsync(payload).ConfigureAwait(false);
+                    await stream.FlushAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                    _sseClients.TryRemove(id, out _);
+                    try { stream.Close(); } catch { }
+                }
+                finally
+                {
+                    wlock.Release();
+                }
+            });
+        }
+    }
+
+    private async Task HandleSseClientAsync(NetworkStream stream, CancellationToken ct)
+    {
+        if (_sseClients.Count >= 16)
+        {
+            var full = Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"too_many_sse_clients\"}");
+            var fhdr = Encoding.ASCII.GetBytes($"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {full.Length}\r\nConnection: close\r\n\r\n");
+            await stream.WriteAsync(fhdr, ct).ConfigureAwait(false);
+            await stream.WriteAsync(full, ct).ConfigureAwait(false);
+            await stream.FlushAsync(ct).ConfigureAwait(false);
+            return;
+        }
+
+        var hdr = Encoding.ASCII.GetBytes(
+            "HTTP/1.1 200 OK\r\n" +
+            "Content-Type: text/event-stream; charset=utf-8\r\n" +
+            "Cache-Control: no-cache, no-transform\r\n" +
+            "Connection: keep-alive\r\n" +
+            "X-Accel-Buffering: no\r\n\r\n");
+        await stream.WriteAsync(hdr, ct).ConfigureAwait(false);
+
+        if (SseInitialStatusProvider != null)
+        {
+            var initial = SseInitialStatusProvider();
+            var initBytes = Encoding.UTF8.GetBytes($"event: status\ndata: {initial.Replace("\r", "").Replace("\n", " ")}\n\n");
+            await stream.WriteAsync(initBytes, ct).ConfigureAwait(false);
+        }
+        await stream.FlushAsync(ct).ConfigureAwait(false);
+
+        long id = Interlocked.Increment(ref _sseIdSeq);
+        var wlock = new SemaphoreSlim(1, 1);
+        _sseClients[id] = (stream, wlock);
+        var ping = Encoding.ASCII.GetBytes(": ping\n\n");
+        try
+        {
+            while (!ct.IsCancellationRequested && _sseClients.ContainsKey(id))
+            {
+                await Task.Delay(20000, ct).ConfigureAwait(false);
+                if (!await wlock.WaitAsync(2000, ct).ConfigureAwait(false)) break;
+                try
+                {
+                    await stream.WriteAsync(ping, ct).ConfigureAwait(false);
+                    await stream.FlushAsync(ct).ConfigureAwait(false);
+                }
+                finally
+                {
+                    wlock.Release();
+                }
+            }
+        }
+        catch { }
+        finally
+        {
+            _sseClients.TryRemove(id, out _);
+            wlock.Dispose();
+        }
+    }
+
+    private static int FindHeaderEnd(byte[] buf, int count)
+    {
+        for (int i = 0; i <= count - 4; i++)
+        {
+            if (buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n')
+                return i;
+        }
+        return -1;
+    }
+
     private async Task HandleClientAsync(TcpClient client, CancellationToken ct)
     {
         using (client)
@@ -149,12 +250,50 @@ public sealed class LocalLosslessStreamServer : IDisposable
                 client.ReceiveTimeout = 10000;
                 client.SendTimeout = 15000;
                 using var stream = client.GetStream();
-                var reqBuf = new byte[8192];
-                var read = await stream.ReadAsync(reqBuf, ct).ConfigureAwait(false);
-                if (read <= 0) return;
 
-                var reqText = Encoding.UTF8.GetString(reqBuf, 0, read);
-                var lines = reqText.Split("\r\n");
+                // Read HTTP headers + full Content-Length body (capped safely at 256 KB)
+                const int maxRequestBytes = 262144;
+                using var reqMs = new MemoryStream();
+                var reqChunk = new byte[8192];
+                int headerEnd = -1;
+                int contentLength = 0;
+
+                while (reqMs.Length < maxRequestBytes)
+                {
+                    int read = await stream.ReadAsync(reqChunk, ct).ConfigureAwait(false);
+                    if (read <= 0) break;
+                    reqMs.Write(reqChunk, 0, read);
+                    var rawArr = reqMs.GetBuffer();
+                    int totalLen = (int)reqMs.Length;
+                    if (headerEnd < 0)
+                    {
+                        headerEnd = FindHeaderEnd(rawArr, totalLen);
+                        if (headerEnd >= 0)
+                        {
+                            var hdrStr = Encoding.ASCII.GetString(rawArr, 0, headerEnd);
+                            foreach (var hln in hdrStr.Split("\r\n").Skip(1))
+                            {
+                                if (hln.StartsWith("content-length:", StringComparison.OrdinalIgnoreCase) &&
+                                    int.TryParse(hln["content-length:".Length..].Trim(), out int cl))
+                                {
+                                    contentLength = Math.Clamp(cl, 0, maxRequestBytes);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (headerEnd >= 0 && totalLen >= headerEnd + 4 + contentLength)
+                        break;
+                }
+
+                if (headerEnd < 0) return;
+                var fullBuf = reqMs.ToArray();
+                var headerText = Encoding.UTF8.GetString(fullBuf, 0, headerEnd);
+                var bodyOffset = headerEnd + 4;
+                var bodyLen = Math.Min(contentLength, Math.Max(0, fullBuf.Length - bodyOffset));
+                var reqBody = bodyLen > 0 ? fullBuf[bodyOffset..(bodyOffset + bodyLen)] : Array.Empty<byte>();
+
+                var lines = headerText.Split("\r\n");
                 if (lines.Length == 0) return;
                 var firstParts = lines[0].Split(' ');
                 if (firstParts.Length < 2) return;
@@ -167,13 +306,28 @@ public sealed class LocalLosslessStreamServer : IDisposable
 
                 bool hasOriginHeader = false;
                 string? authToken = null;
+                string? bearerToken = null;
+                var reqHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 foreach (var ln in lines.Skip(1))
                 {
                     if (string.IsNullOrEmpty(ln)) break;
+                    int colon = ln.IndexOf(':');
+                    if (colon > 0)
+                    {
+                        var hk = ln[..colon].Trim();
+                        var hv = ln[(colon + 1)..].Trim();
+                        reqHeaders[hk] = hv;
+                    }
                     if (ln.StartsWith("origin:", StringComparison.OrdinalIgnoreCase))
                         hasOriginHeader = true;
                     else if (ln.StartsWith("x-beam-token:", StringComparison.OrdinalIgnoreCase))
                         authToken = ln["x-beam-token:".Length..].Trim();
+                    else if (ln.StartsWith("authorization:", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var av = ln["authorization:".Length..].Trim();
+                        if (av.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+                            bearerToken = av["Bearer ".Length..].Trim();
+                    }
                 }
                 if (string.IsNullOrEmpty(authToken) && !string.IsNullOrEmpty(queryString))
                 {
@@ -189,6 +343,77 @@ public sealed class LocalLosslessStreamServer : IDisposable
 
                 var remoteIp = (client.Client.RemoteEndPoint as IPEndPoint)?.Address;
                 bool isLoopback = remoteIp != null && IPAddress.IsLoopback(remoteIp);
+
+                // Embedded AI Agent & MCP routes: /mcp, /api/v1/*, /openapi.json, /.well-known/agent.json
+                bool isAgentRoute =
+                    string.Equals(key, "mcp", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(key, "openapi.json", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(key, ".well-known/agent.json", StringComparison.OrdinalIgnoreCase) ||
+                    key.StartsWith("api/v1/", StringComparison.OrdinalIgnoreCase);
+
+                if (isAgentRoute && AgentHttpHandler != null)
+                {
+                    string? effectiveAgentToken = bearerToken ?? authToken;
+                    bool agentAllowed = !hasOriginHeader && (isLoopback || (remoteIp != null && (AgentControlAuthorizer?.Invoke(remoteIp, effectiveAgentToken) ?? false)));
+                    if (!agentAllowed)
+                    {
+                        var errJson = Encoding.UTF8.GetBytes(hasOriginHeader
+                            ? "{\"ok\":false,\"error\":\"browser_origin_forbidden\"}"
+                            : "{\"ok\":false,\"error\":\"loopback_or_token_required\"}");
+                        var ehdr = Encoding.ASCII.GetBytes($"HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {errJson.Length}\r\nConnection: close\r\n\r\n");
+                        await stream.WriteAsync(ehdr, ct).ConfigureAwait(false);
+                        if (method != "HEAD") await stream.WriteAsync(errJson, ct).ConfigureAwait(false);
+                        await stream.FlushAsync(ct).ConfigureAwait(false);
+                        return;
+                    }
+
+                    if (string.Equals(key, "api/v1/events", StringComparison.OrdinalIgnoreCase) && method == "GET")
+                    {
+                        if (!BeamConfig.Load().AgentMcpEnabled)
+                        {
+                            var dis = Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"agent_mcp_disabled\"}");
+                            var dhdr = Encoding.ASCII.GetBytes($"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {dis.Length}\r\nConnection: close\r\n\r\n");
+                            await stream.WriteAsync(dhdr, ct).ConfigureAwait(false);
+                            await stream.WriteAsync(dis, ct).ConfigureAwait(false);
+                            await stream.FlushAsync(ct).ConfigureAwait(false);
+                            return;
+                        }
+                        client.ReceiveTimeout = Timeout.Infinite;
+                        client.SendTimeout = 5000;
+                        await HandleSseClientAsync(stream, ct).ConfigureAwait(false);
+                        return;
+                    }
+
+                    var (code, contentType, body, extraHeaders) = await AgentHttpHandler(method, key.ToLowerInvariant(), queryString, reqBody, reqHeaders).ConfigureAwait(false);
+                    string statusText = code switch
+                    {
+                        200 => "200 OK",
+                        202 => "202 Accepted",
+                        204 => "204 No Content",
+                        400 => "400 Bad Request",
+                        403 => "403 Forbidden",
+                        404 => "404 Not Found",
+                        405 => "405 Method Not Allowed",
+                        503 => "503 Service Unavailable",
+                        _ => "500 Internal Server Error"
+                    };
+                    var sbHdr = new StringBuilder();
+                    sbHdr.Append($"HTTP/1.1 {statusText}\r\n");
+                    if (!string.IsNullOrEmpty(contentType))
+                        sbHdr.Append($"Content-Type: {contentType}\r\n");
+                    sbHdr.Append("Cache-Control: no-store\r\n");
+                    if (extraHeaders != null)
+                    {
+                        foreach (var kv in extraHeaders)
+                            sbHdr.Append($"{kv.Key}: {kv.Value}\r\n");
+                    }
+                    sbHdr.Append($"Content-Length: {body.Length}\r\nConnection: close\r\n\r\n");
+                    await stream.WriteAsync(Encoding.ASCII.GetBytes(sbHdr.ToString()), ct).ConfigureAwait(false);
+                    if (method != "HEAD" && body.Length > 0)
+                        await stream.WriteAsync(body, ct).ConfigureAwait(false);
+                    await stream.FlushAsync(ct).ConfigureAwait(false);
+                    return;
+                }
 
                 if (string.Equals(key, "beamlink", StringComparison.OrdinalIgnoreCase) && StatusProvider != null)
                 {
