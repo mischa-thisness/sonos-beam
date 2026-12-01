@@ -654,8 +654,43 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
         get => _startWithWindows;
         set
         {
-            if (SetField(ref _startWithWindows, value))
-                BeamConfig.SetStartWithWindows(value);
+            if (!SetField(ref _startWithWindows, value)) return;
+            // HKCU Run registry write only: no child process, safe on the UI thread.
+            BeamConfig.SetStartWithWindows(value);
+            // An elevated logon task left by an older build would keep starting BeamWin as
+            // administrator whatever this switch says, so retry its removal in the background.
+            _ = Task.Run(() =>
+            {
+                var result = BeamConfig.RemoveLegacyElevatedTask();
+                _dispatcher.BeginInvoke(() => ApplyLegacyAutostartResult(result, reloadToggle: false));
+            });
+        }
+    }
+
+    private string? _startWithWindowsHint;
+    /// <summary>Tooltip for the Start with Windows row; set when a legacy elevated task could not be removed.</summary>
+    public string? StartWithWindowsHint
+    {
+        get => _startWithWindowsHint;
+        private set => SetField(ref _startWithWindowsHint, value);
+    }
+
+    /// <summary>
+    /// Applies the outcome of the legacy BeamWin-Tray task clean-up (UI thread).
+    /// <paramref name="reloadToggle"/> re-reads the HKCU Run state after the start-up migration.
+    /// </summary>
+    public void ApplyLegacyAutostartResult(BeamConfig.LegacyTaskResult result, bool reloadToggle)
+    {
+        StartWithWindowsHint = result == BeamConfig.LegacyTaskResult.NeedsElevation
+            ? "An elevated startup task from an older BeamWin version is still registered. "
+              + "Remove it once from an administrator prompt: " + BeamConfig.LegacyTaskRemovalCommand
+            : null;
+        if (!reloadToggle) return;
+        bool enabled = BeamConfig.GetStartWithWindows();
+        if (_startWithWindows != enabled)
+        {
+            _startWithWindows = enabled;
+            OnPropertyChanged(nameof(StartWithWindows));
         }
     }
 

@@ -983,7 +983,7 @@
                                 <CheckBox Style="{StaticResource FluentSwitch}" HorizontalAlignment="Right" IsChecked="{Binding CaptureVolumeKeys, Mode=TwoWay}"/>
                             </Grid>
 
-                            <Grid>
+                            <Grid ToolTip="{Binding StartWithWindowsHint}">
                                 <StackPanel Orientation="Horizontal">
                                     <TextBlock Text="&#xE7E8;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" Width="20" VerticalAlignment="Center"/>
                                     <TextBlock Text="Start with Windows" FontSize="11.5" VerticalAlignment="Center"/>

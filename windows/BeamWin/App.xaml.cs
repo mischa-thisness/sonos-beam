@@ -128,6 +128,14 @@ public partial class App : System.Windows.Application
         UpdateTrayVisuals();
         WriteStartupDiagnostics();
 
+        // Upgrade path: older builds registered an elevated BeamWin-Tray logon task. Remove it
+        // (keeping autostart as the HKCU Run entry) in the background, after the tray icon is up.
+        _ = Task.Run(() =>
+        {
+            var result = BeamConfig.MigrateLegacyElevatedAutostart();
+            Dispatcher.BeginInvoke(() => _vm?.ApplyLegacyAutostartResult(result, reloadToggle: true));
+        });
+
         bool startHidden = e.Args.Any(a => a.Equals("--tray", StringComparison.OrdinalIgnoreCase) || a.Equals("--minimized", StringComparison.OrdinalIgnoreCase));
         if (!startHidden)
         {

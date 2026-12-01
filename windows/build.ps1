@@ -3,6 +3,12 @@
 .SYNOPSIS
     Build and publish BeamWin (.NET 8 WPF + WASAPI) in-place into windows/BeamWin/publish.
     Supports live hot-redeploy via publish_stage when -RestartTray is passed.
+.NOTES
+    -RestartTray stops the running tray app and starts the new build as a normal process at
+    the caller's integrity level; run it from a regular (non-administrator) shell.
+    BeamWin no longer uses the elevated "\BeamWin-Tray" scheduled task. If an older build
+    registered one, delete it once from an administrator prompt:
+        schtasks /Delete /TN "\BeamWin-Tray" /F
 #>
 param(
     [switch]$RestartTray,
@@ -25,10 +31,15 @@ Write-Host "==> Publishing BeamWin to $stageDir ..."
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
 
 if ($RestartTray) {
-    Write-Host "==> Stopping \BeamWin-Tray ..."
-    schtasks /End /TN "\BeamWin-Tray" 2>$null | Out-Null
+    Write-Host "==> Stopping BeamWin ..."
     Get-Process BeamWin -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 400
+    if (Get-Process BeamWin -ErrorAction SilentlyContinue) {
+        Remove-Item -Recurse -Force $stageDir -ErrorAction SilentlyContinue
+        throw ('BeamWin is still running and could not be stopped from this shell. It was probably started ' +
+               'elevated by the legacy \BeamWin-Tray task of an older build. From an administrator prompt run ' +
+               '[schtasks /End /TN "\BeamWin-Tray"] and [schtasks /Delete /TN "\BeamWin-Tray" /F], then run this script again.')
+    }
 }
 
 New-Item -ItemType Directory -Force -Path $publishDir | Out-Null
@@ -38,8 +49,8 @@ Remove-Item -Recurse -Force $stageDir -ErrorAction SilentlyContinue
 Write-Host "==> Published: $(Join-Path $publishDir 'BeamWin.exe')"
 
 if ($RestartTray) {
-    Write-Host "==> Restarting \BeamWin-Tray ..."
-    schtasks /Run /TN "\BeamWin-Tray" | Out-Null
+    Write-Host "==> Restarting BeamWin (--tray) ..."
+    Start-Process -FilePath (Join-Path $publishDir 'BeamWin.exe') -ArgumentList '--tray' -WorkingDirectory $publishDir
     Start-Sleep -Milliseconds 900
     Get-Process BeamWin -ErrorAction SilentlyContinue | Select-Object Name, Id, Path
 }

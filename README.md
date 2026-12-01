@@ -232,7 +232,9 @@ cd sonos-beam\windows
 .\build.ps1
 .\BeamWin\publish\BeamWin.exe --tray
 ```
-Toggle **Start with Windows** in the **Hardware** tab to install an automatic startup entry (or elevated `\BeamWin-Tray` task when run as Administrator).
+Toggle **Start with Windows** in the **Hardware** tab to add a per-user startup entry (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, `BeamWin.exe --tray`). Autostart always runs at standard (non-administrator) integrity, so the volume-key hook does not see key presses while an elevated (administrator) window has focus.
+
+> **Upgrading from v1.5.0 or earlier:** older builds registered an elevated `\BeamWin-Tray` logon task when the toggle was switched on from an administrator session. BeamWin no longer creates that task and deletes it on the next start when it has the rights to (your autostart choice is kept as the per-user entry). If the **Start with Windows** row shows a tooltip saying the task is still registered, remove it once from an administrator prompt: `schtasks /Delete /TN "\BeamWin-Tray" /F`.
 
 *(If using BeamLink or Android Direct UDP across machines on Windows, allow `UDP 18422`, `UDP 18423`, and `TCP 18420` inbound for `BeamWin.exe` in Windows Defender Firewall on your Private network.)*
 

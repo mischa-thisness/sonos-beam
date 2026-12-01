@@ -1,5 +1,5 @@
-using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -101,7 +101,17 @@ public static class BeamConfig
 {
     private const string RunRegistryPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string RunValueName = "BeamWin";
-    public const string ScheduledTaskName = "BeamWin-Tray";
+
+    /// <summary>
+    /// Name of the RunLevel Highest logon task that builds up to 1.5.0 registered when
+    /// "Start with Windows" was enabled from an elevated session. It is never created any more;
+    /// the name is kept only so <see cref="RemoveLegacyElevatedTask"/> can delete it.
+    /// </summary>
+    public const string LegacyScheduledTaskName = "BeamWin-Tray";
+
+    /// <summary>Command an administrator can run to delete the legacy task by hand.</summary>
+    public const string LegacyTaskRemovalCommand = "schtasks /Delete /TN \"\\" + LegacyScheduledTaskName + "\" /F";
+
     private static readonly object FileLock = new();
 
     public static bool IsElevated()
@@ -114,42 +124,101 @@ public static class BeamConfig
         catch { return false; }
     }
 
-    public static bool IsScheduledTaskInstalled()
+    public enum LegacyTaskResult
     {
-        try
-        {
-            var psi = new ProcessStartInfo("schtasks.exe", $"/Query /TN \"{ScheduledTaskName}\"")
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            };
-            using var proc = Process.Start(psi);
-            if (proc == null) return false;
-            proc.WaitForExit(2000);
-            return proc.ExitCode == 0;
-        }
-        catch { return false; }
+        /// <summary>No legacy task is registered (or the Task Scheduler could not be queried).</summary>
+        Absent,
+        /// <summary>The legacy task existed and has been deleted.</summary>
+        Removed,
+        /// <summary>The legacy task exists but this process is not allowed to delete it.</summary>
+        NeedsElevation
     }
 
-    private static bool RunHiddenPowerShell(string script)
+    private const int HResultFileNotFound = unchecked((int)0x80070002);
+    private const int HResultPathNotFound = unchecked((int)0x80070003);
+    private const int HResultAccessDenied = unchecked((int)0x80070005);
+
+    /// <summary>
+    /// Deletes the elevated "\BeamWin-Tray" logon task left behind by older builds. Uses the
+    /// Task Scheduler COM API in-process, so no schtasks.exe / powershell.exe child is launched.
+    /// The COM calls can take a moment: call this from a background thread, never the UI thread.
+    /// </summary>
+    public static LegacyTaskResult RemoveLegacyElevatedTask()
+    {
+        object? service = null;
+        object? folder = null;
+        object? task = null;
+        try
+        {
+            var type = Type.GetTypeFromProgID("Schedule.Service");
+            if (type == null) return LegacyTaskResult.Absent;
+            service = Activator.CreateInstance(type);
+            if (service == null) return LegacyTaskResult.Absent;
+
+            dynamic svc = service;
+            svc.Connect();
+            folder = svc.GetFolder("\\");
+            dynamic root = folder!;
+
+            try
+            {
+                task = root.GetTask(LegacyScheduledTaskName);
+            }
+            catch (Exception ex) when (ex.HResult == HResultFileNotFound || ex.HResult == HResultPathNotFound)
+            {
+                return LegacyTaskResult.Absent;
+            }
+            catch (Exception ex) when (ex.HResult == HResultAccessDenied)
+            {
+                // Present, but registered by an elevated session this process cannot read.
+                return LegacyTaskResult.NeedsElevation;
+            }
+
+            try
+            {
+                root.DeleteTask(LegacyScheduledTaskName, 0);
+                return LegacyTaskResult.Removed;
+            }
+            catch (Exception ex) when (ex.HResult == HResultFileNotFound || ex.HResult == HResultPathNotFound)
+            {
+                return LegacyTaskResult.Absent;
+            }
+            catch
+            {
+                return LegacyTaskResult.NeedsElevation;
+            }
+        }
+        catch
+        {
+            return LegacyTaskResult.Absent;
+        }
+        finally
+        {
+            ReleaseCom(task);
+            ReleaseCom(folder);
+            ReleaseCom(service);
+        }
+    }
+
+    private static void ReleaseCom(object? o)
     {
         try
         {
-            var psi = new ProcessStartInfo("powershell.exe", $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"{script.Replace("\"", "\\\"")}\"")
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            };
-            using var p = Process.Start(psi);
-            if (p == null) return false;
-            p.WaitForExit(5000);
-            return p.ExitCode == 0;
+            if (o != null && Marshal.IsComObject(o)) Marshal.ReleaseComObject(o);
         }
-        catch { return false; }
+        catch { }
+    }
+
+    /// <summary>
+    /// One-time upgrade step: remove the legacy elevated logon task and, when it was removed,
+    /// keep the user's choice by registering the standard-integrity HKCU Run entry instead.
+    /// Call from a background thread.
+    /// </summary>
+    public static LegacyTaskResult MigrateLegacyElevatedAutostart()
+    {
+        var result = RemoveLegacyElevatedTask();
+        if (result == LegacyTaskResult.Removed) SetStartWithWindows(true);
+        return result;
     }
 
     public static string ConfigDir =>
@@ -227,9 +296,12 @@ public static class BeamConfig
         }
     }
 
+    /// <summary>
+    /// True when the per-user HKCU Run entry exists. Registry read only (no process launch),
+    /// so it is cheap enough for the view-model constructor.
+    /// </summary>
     public static bool GetStartWithWindows()
     {
-        if (IsScheduledTaskInstalled()) return true;
         try
         {
             using var key = Registry.CurrentUser.OpenSubKey(RunRegistryPath, writable: false);
@@ -242,40 +314,24 @@ public static class BeamConfig
         }
     }
 
+    /// <summary>
+    /// Adds or removes the HKCU Run entry. Autostart always runs at standard integrity: no
+    /// scheduled task is registered, even when the app is currently running elevated.
+    /// </summary>
     public static void SetStartWithWindows(bool enable)
     {
         try
         {
-            using var key = Registry.CurrentUser.OpenSubKey(RunRegistryPath, writable: true);
+            using var key = Registry.CurrentUser.CreateSubKey(RunRegistryPath, writable: true);
             if (enable)
             {
                 var exePath = Environment.ProcessPath;
                 if (string.IsNullOrWhiteSpace(exePath)) return;
-
-                // Prefer elevated interactive Scheduled Task so global volume-key hook works inside elevated apps
-                if (IsElevated())
-                {
-                    string ps = $@"
-$action = New-ScheduledTaskAction -Execute '{exePath.Replace("'", "''")}' -Argument '--tray'
-$trigger = New-ScheduledTaskTrigger -AtLogOn -User ""$env:COMPUTERNAME\$env:USERNAME""
-$principal = New-ScheduledTaskPrincipal -UserId ""$env:COMPUTERNAME\$env:USERNAME"" -LogonType Interactive -RunLevel Highest
-$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
-Register-ScheduledTask -TaskName '{ScheduledTaskName}' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null";
-                    if (RunHiddenPowerShell(ps))
-                    {
-                        key?.DeleteValue(RunValueName, throwOnMissingValue: false);
-                        return;
-                    }
-                }
                 key?.SetValue(RunValueName, $"\"{exePath}\" --tray");
             }
             else
             {
                 key?.DeleteValue(RunValueName, throwOnMissingValue: false);
-                if (IsScheduledTaskInstalled())
-                {
-                    RunHiddenPowerShell($"Unregister-ScheduledTask -TaskName '{ScheduledTaskName}' -Confirm:$false -ErrorAction SilentlyContinue");
-                }
             }
         }
         catch

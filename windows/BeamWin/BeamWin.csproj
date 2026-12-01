@@ -15,6 +15,13 @@
     <Product>BeamWin — Sonos Beam Control Center</Product>
   </PropertyGroup>
 
+  <!-- Release builds ignore DOTNET_STARTUP_HOOKS, so a per-user environment variable cannot
+       inject code into BeamWin (matters most if it is ever started elevated). Debug builds keep
+       startup hooks for Hot Reload / dotnet watch. -->
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <StartupHookSupport>false</StartupHookSupport>
+  </PropertyGroup>
+
   <ItemGroup>
     <PackageReference Include="NAudio.Wasapi" Version="2.2.1" />
     <PackageReference Include="System.Speech" Version="8.0.0" />
