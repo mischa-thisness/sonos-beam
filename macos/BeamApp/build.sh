@@ -11,7 +11,7 @@ swiftc -O -whole-module-optimization \
   -target arm64-apple-macosx14.0 \
   -sdk "$SDK_PATH" \
   -framework AppKit -framework SwiftUI -framework Combine -framework Foundation \
-  -framework CoreAudio -framework AudioToolbox -framework UniformTypeIdentifiers \
+  -framework CoreAudio -framework AudioToolbox -framework UniformTypeIdentifiers -framework Network \
   "${DIR}/BeamConfigStore.swift" \
   "${DIR}/BeamLinkEngine.swift" \
   "${DIR}/BeamPixelAudioEngine.swift" \

@@ -14,6 +14,7 @@ import argparse
 import concurrent.futures
 import contextlib
 import ctypes
+import functools
 import http.client
 import http.server
 import ipaddress
@@ -543,9 +544,18 @@ def switch_macos_output(target_name: str) -> dict:
 # Sonos UPnP / SOAP local LAN client (Port 1400, zero cloud / zero app)
 # ---------------------------------------------------------------------------
 
-def _get_lan_interfaces() -> list[tuple[str, str, str]]:
-    """Return [(iface, ip, netmask_hex_or_dotted)] for active en* IPv4 interfaces."""
-    out = subprocess.check_output(["/sbin/ifconfig"]).decode("utf-8", errors="ignore")
+@functools.lru_cache(maxsize=1)
+def _get_lan_interfaces() -> tuple[tuple[str, str, str], ...]:
+    """
+    Return ((iface, ip, dotted_netmask), ...) for active en* IPv4 interfaces.
+
+    Memoized for the life of the process: every HTTP request and every discovery probe asks for
+    the interface list, and each uncached call used to start an /sbin/ifconfig process.
+    """
+    try:
+        out = subprocess.check_output(["/sbin/ifconfig"], stderr=subprocess.DEVNULL).decode("utf-8", errors="ignore")
+    except (OSError, subprocess.SubprocessError):
+        return ()
     res = []
     cur = None
     for line in out.splitlines():
@@ -560,7 +570,24 @@ def _get_lan_interfaces() -> list[tuple[str, str, str]]:
                     nm_int = int(nm, 16)
                     nm = socket.inet_ntoa(struct.pack(">I", nm_int))
                 res.append((cur, ip, nm))
-    return res
+    return tuple(res)
+
+
+@functools.lru_cache(maxsize=1)
+def _lan_networks() -> tuple[tuple[str, int, ipaddress.IPv4Network], ...]:
+    """((iface, interface_index, subnet), ...) for _get_lan_interfaces(); index 0 means unknown."""
+    nets = []
+    for iface, local_ip, nm in _get_lan_interfaces():
+        try:
+            net = ipaddress.ip_network(f"{local_ip}/{nm}", strict=False)
+        except ValueError:
+            continue
+        try:
+            idx = socket.if_nametoindex(iface)
+        except (OSError, AttributeError):
+            idx = 0
+        nets.append((iface, idx, net))
+    return tuple(nets)
 
 
 def _iface_for_ip(target_ip: str) -> str | None:
@@ -569,14 +596,22 @@ def _iface_for_ip(target_ip: str) -> str | None:
         t = ipaddress.ip_address(target_ip)
     except ValueError:
         return None
-    for iface, local_ip, nm in _get_lan_interfaces():
-        try:
-            net = ipaddress.ip_network(f"{local_ip}/{nm}", strict=False)
-            if t in net:
-                return iface
-        except ValueError:
-            pass
+    for iface, _, net in _lan_networks():
+        if t in net:
+            return iface
     return None
+
+
+def _ifindex_for_ip(target_ip: str) -> int:
+    """Interface index of the local subnet that contains target_ip, or 0 (do not bind)."""
+    try:
+        t = ipaddress.ip_address(target_ip)
+    except ValueError:
+        return 0
+    for _, idx, net in _lan_networks():
+        if t in net:
+            return idx
+    return 0
 
 
 class _BoundHTTPConnection(http.client.HTTPConnection):
@@ -670,29 +705,34 @@ def discover_sonos_speakers(subnet_override: str | None = None, quick: bool = Fa
             pass
 
     # 2. If SSDP found nothing (or explicit subnet scan), scan port 1400 across LAN subnet(s)
+    #    `quick` (used by Beam.app's automatic offline retries) never sweeps.
     if not found_ips and not quick:
-        targets = []
+        # (target ip, interface index to bind to). The index is resolved once per interface here,
+        # not once per probe inside the worker threads.
+        targets: list[tuple[str, int]] = []
         if subnet_override:
             net = ipaddress.ip_network(subnet_override, strict=False)
-            targets = [str(h) for h in net.hosts()]
+            targets = [(str(h), _ifindex_for_ip(str(h))) for h in net.hosts()]
         else:
-            for _, local_ip, nm in ifaces:
+            for iface, local_ip, nm in ifaces:
+                try:
+                    ifindex = socket.if_nametoindex(iface)
+                except (OSError, AttributeError):
+                    ifindex = 0
                 net = ipaddress.ip_network(f"{local_ip}/{nm}", strict=False)
                 # Cap scan to /22 (1022 hosts) so it finishes in ~1.2s
-                if net.num_addresses <= 1024:
-                    targets.extend(str(h) for h in net.hosts() if str(h) != local_ip)
-                else:
-                    net24 = ipaddress.ip_network(f"{local_ip}/24", strict=False)
-                    targets.extend(str(h) for h in net24.hosts() if str(h) != local_ip)
+                if net.num_addresses > 1024:
+                    net = ipaddress.ip_network(f"{local_ip}/24", strict=False)
+                targets.extend((str(h), ifindex) for h in net.hosts() if str(h) != local_ip)
 
-        def probe1400(ip):
+        def probe1400(target):
+            ip, ifindex = target
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             s.settimeout(0.25)
             try:
-                ifc = _iface_for_ip(ip)
-                if ifc:
+                if ifindex:
                     try:
-                        s.setsockopt(socket.IPPROTO_IP, 25, socket.if_nametoindex(ifc))
+                        s.setsockopt(socket.IPPROTO_IP, 25, ifindex)  # macOS IP_BOUND_IF
                     except OSError:
                         pass
                 if s.connect_ex((ip, 1400)) == 0:
@@ -1191,6 +1231,8 @@ def main():
 
     p_disc = sub.add_parser("discover", help="Discover Sonos speakers on LAN")
     p_disc.add_argument("--subnet", help="Optional CIDR subnet, e.g. 192.168.1.0/24")
+    p_disc.add_argument("--quick", action="store_true",
+                        help="SSDP only: skip the TCP :1400 subnet sweep that normally runs when SSDP finds nothing")
 
     p_setip = sub.add_parser("set-ip", help="Pin Sonos Beam IP manually")
     p_setip.add_argument("beam_ip", help="IP address of Sonos Beam")
@@ -1258,7 +1300,7 @@ def main():
         return
 
     if cmd == "discover":
-        speakers = discover_sonos_speakers(subnet_override=args.subnet, quick=False)
+        speakers = discover_sonos_speakers(subnet_override=args.subnet, quick=args.quick)
         if speakers:
             update_config({"beam_ip": speakers[0]["ip"], "beam_rincon": speakers[0]["rincon"],
                            "beam_room": speakers[0]["room"], "beam_model": speakers[0]["model"]})

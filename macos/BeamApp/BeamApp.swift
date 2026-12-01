@@ -3,6 +3,7 @@ import SwiftUI
 import CoreAudio
 import Darwin
 import Foundation
+import Network
 import UniformTypeIdentifiers
 
 // MARK: - Low-Latency Direct-Ethernet UPnP Client (IP_BOUND_IF -> en8)
@@ -1198,6 +1199,11 @@ final class BeamViewModel: ObservableObject {
     private var pushReturnWatcher: Timer?
     private var idlePollTick: Int = 0
     private var lastAutoDiscover: Date = .distantPast
+    /// Discovery attempts since the speaker was last online, the network last changed, or the user
+    /// last asked for a rescan. Drives the backoff in `autoDiscoverGap`.
+    private var autoDiscoverAttempts: Int = 0
+    private let pathMonitor = NWPathMonitor()
+    private var pathMonitorPrimed: Bool = false
     private var lastUserAdjust: Date = .distantPast
     private var isDiscovering: Bool = false
     private var wasHeadphonesSelected: Bool = false
@@ -1484,6 +1490,13 @@ final class BeamViewModel: ObservableObject {
             Task { @MainActor in self?.refresh() }
         }
 
+        // A new network (other Wi-Fi, Ethernet plugged in, VPN up) is the one event that makes an
+        // immediate rediscovery worthwhile, so it resets the offline backoff.
+        pathMonitor.pathUpdateHandler = { [weak self] _ in
+            Task { @MainActor in self?.networkPathChanged() }
+        }
+        pathMonitor.start(queue: DispatchQueue.global(qos: .utility))
+
         refresh(full: true)
         // Adaptive polling: 5s full refresh only while popover is open; lightweight check every 25s when closed
         pollTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
@@ -1521,6 +1534,7 @@ final class BeamViewModel: ObservableObject {
     }
 
     func shutdown() {
+        pathMonitor.cancel()
         pollTimer?.invalidate()
         meterTimer?.invalidate()
         pushReturnWatcher?.invalidate()
@@ -1646,12 +1660,37 @@ final class BeamViewModel: ObservableObject {
         return BeamTheme.orange
     }
 
+    /// Wait required before the next automatic discovery: none for the first attempt, then
+    /// 15 s, 30 s, 60 s, ... capped at 10 minutes.
+    private var autoDiscoverGap: TimeInterval {
+        if autoDiscoverAttempts <= 0 { return 0 }
+        return min(15.0 * pow(2.0, Double(min(autoDiscoverAttempts - 1, 8))), 600.0)
+    }
+
+    private func networkPathChanged() {
+        // NWPathMonitor reports the current path once right after start(); that is not a change.
+        if !pathMonitorPrimed {
+            pathMonitorPrimed = true
+            return
+        }
+        autoDiscoverAttempts = 0
+        if !online { refresh(full: false) }
+    }
+
+    /// `force` is the explicit Rescan (header button, status-bar menu): it runs at once, resets the
+    /// backoff and may fall back to the TCP :1400 subnet sweep. Automatic calls (speaker offline
+    /// during a poll) back off exponentially and use SSDP only, so an unplugged Beam or a laptop
+    /// away from home no longer causes a sweep every 15-25 s. The one automatic sweep left is the
+    /// first attempt while no speaker is configured at all (zero-config first launch).
     func discoverSpeaker(force: Bool = false) {
         if isDiscovering { return }
-        if !force && Date().timeIntervalSince(lastAutoDiscover) < 15.0 { return }
+        if !force && Date().timeIntervalSince(lastAutoDiscover) < autoDiscoverGap { return }
+        let sweepAllowed = force || (ip.isEmpty && autoDiscoverAttempts == 0)
+        autoDiscoverAttempts = force ? 1 : min(autoDiscoverAttempts + 1, 64)
         isDiscovering = true
         lastAutoDiscover = Date()
-        MacAudioHelper.runCLI(["discover"]) { [weak self] in
+        let previousIp = ip
+        MacAudioHelper.runCLI(sweepAllowed ? ["discover"] : ["discover", "--quick"]) { [weak self] in
             guard let self = self else { return }
             self.isDiscovering = false
             let cfg = MacAudioHelper.loadConfig()
@@ -1659,7 +1698,9 @@ final class BeamViewModel: ObservableObject {
                 self.ip = bip
                 self.client.ip = bip
                 if let br = cfg["beam_rincon"] as? String, !br.isEmpty { self.client.rincon = br }
-                self.refresh()
+                // An unchanged address was polled a moment ago and found offline; the regular
+                // poll timer picks the speaker up again when it returns.
+                if force || bip != previousIp { self.refresh() }
             }
         }
     }
@@ -1825,6 +1866,7 @@ final class BeamViewModel: ObservableObject {
                 }
                 if self.online != box.isOnline { self.online = box.isOnline }
                 if box.isOnline {
+                    self.autoDiscoverAttempts = 0
                     if !self.isRenaming && self.roomName != box.room {
                         self.roomName = box.room
                         MacAudioHelper.updateConfig { cfg in
