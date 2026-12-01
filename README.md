@@ -276,6 +276,15 @@ Both `Beam.app` and `BeamWin` share the exact same config schema at `~/.config/s
    - `"agent_max_volume"` (default `50`): Hard volume ceiling enforced on AI agent volume mutations unless `"force": true` is passed (adjustable via the **Max Agent Vol** slider in the **Hardware** tab).
    - `"agent_remote_token"` (default `""`): Leave blank for loopback-only (`127.0.0.1`), or set a strong secret to allow remote LAN/Tailscale agents via `Authorization: Bearer <token>`.
 
+### Hand-editing safely
+
+`Beam.app`, `BeamWin`, the `sonos-beam` CLI, and `mcp/sonos_beam_mcp.py` all read and write this one file, and all follow the same rules:
+
+- **A file that cannot be parsed is never overwritten.** If an edit leaves a typo, the apps keep running on the last settings they read (after a restart: on defaults, with the agent API switched **off** rather than back on), show the problem (a red banner in the flyout / panel, `stderr` in the CLIs), keep a copy as `config.json.corrupt-<timestamp>`, and refuse to save anything until you fix the file in place or delete it to start over. A missing or empty file simply means defaults.
+- **Writes are atomic and serialized.** Every save goes to a temporary file that is renamed over `config.json`, under a writer lock (`config.json.lock`), so a reader never sees a half-written file and two writers do not drop each other's changes.
+- **Check or change a key without opening an editor (Windows):** `BeamWin.exe --config check`, `BeamWin.exe --config get <key>`, `BeamWin.exe --config set <key> <value>` (exit code `3` means the file is broken and nothing was written). BeamWin also tolerates trailing commas and `//` comments when reading; the other apps need strict JSON, and comments are dropped the next time BeamWin saves.
+- **`SONOS_BEAM_CONFIG`** (environment variable) points all four at a different file, for tests or a portable setup.
+
 ---
 
 ## Security Model

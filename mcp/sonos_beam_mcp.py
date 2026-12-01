@@ -18,12 +18,18 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import http.client
 import json
 import os
 import re
+import shutil
 import socket
+import stat
 import sys
+import tempfile
+import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -32,7 +38,6 @@ from xml.sax.saxutils import escape as xml_escape
 
 SERVER_VERSION = "1.5.0"
 SUPPORTED_PROTOCOLS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-01-26"}
-CONFIG_PATH = Path.home() / ".config" / "sonos-beam" / "config.json"
 
 PRESETS = {
     "flat":   {"name": "Flat",   "bass": 0,  "treble": 0, "height": 0, "loudness": False, "night": False, "speech": False},
@@ -57,18 +62,269 @@ HT_AUDIO_IN_MAP = {
 }
 
 
-def load_config() -> Dict[str, Any]:
+CONFIG_PATH_ENV = "SONOS_BEAM_CONFIG"  # overrides the config file location (tests, portable setups)
+
+
+def _resolve_config_path() -> Path:
+    override = os.environ.get(CONFIG_PATH_ENV, "").strip()
+    if override:
+        return Path(os.path.abspath(os.path.expanduser(override)))
+    return Path.home() / ".config" / "sonos-beam" / "config.json"
+
+
+CONFIG_PATH = _resolve_config_path()
+
+# State of the last read: "ok" | "missing" | "corrupt" | "unreadable".
+# A corrupt or unreadable file is never overwritten: the last good in-memory config keeps being
+# used, a copy of the bad file is kept as config.json.corrupt-<timestamp>, and saves are refused
+# until the file is fixed (or deleted to start over).
+_CONFIG_MAX_CORRUPT_BACKUPS = 10
+_config_mutex = threading.RLock()
+_config_state = "missing"
+_config_problem = None  # type: Optional[str]
+_config_last_good = None  # type: Optional[bytes]
+_config_last_bad = None  # type: Optional[bytes]
+
+
+def config_state() -> str:
+    return _config_state
+
+
+def config_problem() -> Optional[str]:
+    """Why config.json is not being used or saved, or None when it is fine. Never includes file contents."""
+    return _config_problem
+
+
+def _set_config_state(state: str, problem: Optional[str]) -> None:
+    global _config_state, _config_problem
+    _config_state = state
+    if problem != _config_problem:
+        _config_problem = problem
+        if problem:
+            print(f"sonos-beam: {problem}", file=sys.stderr)
+
+
+def _read_config_bytes() -> Optional[bytes]:
+    """File contents, or None when the file does not exist. Raises OSError when it cannot be read."""
+    attempts = 4
+    for attempt in range(1, attempts + 1):
+        try:
+            return CONFIG_PATH.read_bytes()
+        except FileNotFoundError:
+            return None
+        except OSError:
+            if attempt == attempts:
+                raise
+            time.sleep(0.03)
+    return None
+
+
+def _parse_config(raw: bytes) -> Tuple[Optional[Dict[str, Any]], str]:
+    """(config, "") or (None, where it went wrong). The reason never echoes file contents."""
     try:
-        if CONFIG_PATH.exists():
-            return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-    except Exception:
+        obj = json.loads(raw.decode("utf-8-sig"))
+    except UnicodeDecodeError:
+        return None, "not UTF-8 text"
+    except json.JSONDecodeError as e:
+        return None, f"line {e.lineno}, column {e.colno}"
+    except ValueError:
+        return None, "invalid JSON"
+    if not isinstance(obj, dict):
+        return None, "the top-level value must be a JSON object"
+    return obj, ""
+
+
+def _backup_corrupt_config() -> Optional[Path]:
+    """Copy the unparseable file next to itself, named after its mtime so one bad file is copied once."""
+    try:
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(CONFIG_PATH.stat().st_mtime))
+        backup = CONFIG_PATH.with_name(CONFIG_PATH.name + ".corrupt-" + stamp)
+        if backup.exists():
+            return backup
+        if len(list(CONFIG_PATH.parent.glob(CONFIG_PATH.name + ".corrupt-*"))) >= _CONFIG_MAX_CORRUPT_BACKUPS:
+            return None
+        shutil.copy2(str(CONFIG_PATH), str(backup))
+        return backup
+    except OSError:
+        return None
+
+
+def _config_fallback() -> Dict[str, Any]:
+    """Config to run on while the file is corrupt or unreadable."""
+    if _config_last_good is not None:
+        cfg, _ = _parse_config(_config_last_good)
+        if cfg is not None:
+            return cfg
+    # Nothing trustworthy to go on: do not fail open on the agent kill switch.
+    return {"agent_mcp_enabled": False}
+
+
+def load_config() -> Dict[str, Any]:
+    """
+    Read config.json. A missing (or empty) file yields {}. A file that cannot be parsed or read
+    is left alone: see the state comment above.
+    """
+    global _config_last_good, _config_last_bad
+    with _config_mutex:
+        unreadable = "Could not read {} ({}). Settings are not being saved."
+        try:
+            raw = _read_config_bytes()
+        except OSError as e:
+            _set_config_state("unreadable", unreadable.format(CONFIG_PATH, type(e).__name__))
+            return _config_fallback()
+
+        cfg, err = (None, "") if raw is None or not raw.strip() else _parse_config(raw)
+        if cfg is None and raw is not None and raw != _config_last_bad:
+            # Writers that are not atomic (older builds, editors) can be caught mid-write:
+            # look once more before deciding the file is empty or broken.
+            time.sleep(0.12)
+            try:
+                raw = _read_config_bytes()
+            except OSError as e:
+                _set_config_state("unreadable", unreadable.format(CONFIG_PATH, type(e).__name__))
+                return _config_fallback()
+            cfg, err = (None, "") if raw is None or not raw.strip() else _parse_config(raw)
+
+        if raw is None or (cfg is None and not raw.strip()):
+            # No file, or an empty one: nothing to lose, defaults apply.
+            _config_last_good = None
+            _config_last_bad = raw
+            _set_config_state("missing", None)
+            return {}
+
+        if cfg is None:
+            if raw != _config_last_bad:
+                _config_last_bad = raw
+                backup = _backup_corrupt_config()
+                _set_config_state(
+                    "corrupt",
+                    f"{CONFIG_PATH} is not valid config JSON ({err}). Settings are not being saved and the agent API "
+                    "stays off until the file is fixed (or deleted to start over)."
+                    + (f" A copy was kept as {backup.name}." if backup else ""),
+                )
+            return _config_fallback()
+
+        _config_last_bad = None
+        _config_last_good = raw
+        _set_config_state("ok", None)
+        return cfg
+
+
+@contextlib.contextmanager
+def _config_file_lock():
+    """
+    Advisory cross-process writer lock on config.json.lock: flock() on POSIX (as Beam.app does),
+    byte 0 through msvcrt on Windows (as BeamWin does). The OS drops it when the process ends.
+    If it cannot be taken within 2 s the write still goes ahead (the rename stays atomic); only
+    the read-modify-write window is then unprotected.
+    """
+    fd = None
+    locked = False
+    try:
+        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(CONFIG_PATH) + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+        deadline = time.monotonic() + 2.0
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.025)
+    except OSError:
         pass
-    return {}
+    try:
+        yield
+    finally:
+        if fd is not None:
+            try:
+                if locked and os.name == "nt":
+                    import msvcrt
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                elif locked:
+                    import fcntl
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
-def save_config(cfg: Dict[str, Any]) -> None:
-    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    CONFIG_PATH.write_text(json.dumps(cfg, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+def _write_config(cfg: Dict[str, Any]) -> bool:
+    """Temp file in the same directory, fsync, then os.replace() over config.json."""
+    global _config_last_good, _config_last_bad
+    data = (json.dumps(cfg, indent=2) + "\n").encode("utf-8")
+    tmp = None
+    try:
+        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=str(CONFIG_PATH.parent), prefix=CONFIG_PATH.name + ".tmp-")
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        if os.name == "posix":
+            try:
+                os.chmod(tmp, stat.S_IMODE(os.stat(str(CONFIG_PATH)).st_mode))  # keep the file's mode
+            except OSError:
+                pass  # new file: stays 0600 from mkstemp
+        attempts = 12
+        for attempt in range(1, attempts + 1):
+            try:
+                os.replace(tmp, str(CONFIG_PATH))
+                break
+            except PermissionError:
+                # Windows: a reader has the file open for a moment.
+                if attempt == attempts:
+                    raise
+                time.sleep(0.025)
+        tmp = None
+    except OSError as e:
+        print(f"sonos-beam: could not write {CONFIG_PATH} ({type(e).__name__})", file=sys.stderr)
+        return False
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    _config_last_good = data
+    _config_last_bad = None
+    _set_config_state("ok", None)
+    return True
+
+
+def save_config(cfg: Dict[str, Any]) -> bool:
+    """Replace the whole config atomically. Returns False (nothing written) while the file is corrupt or unreadable."""
+    with _config_mutex, _config_file_lock():
+        load_config()
+        if _config_state not in ("ok", "missing"):
+            return False
+        return _write_config(cfg)
+
+
+def update_config(changes: Dict[str, Any]) -> bool:
+    """
+    Merge `changes` into the current file contents under the writer lock, so keys written by the
+    desktop apps in the meantime (and keys this script does not know) are kept.
+    Returns False (nothing written) while the file is corrupt or unreadable.
+    """
+    with _config_mutex, _config_file_lock():
+        cfg = load_config()
+        if _config_state not in ("ok", "missing"):
+            return False
+        cfg.update(changes)
+        return _write_config(cfg)
 
 
 def agent_max_volume(cfg: Optional[Dict[str, Any]] = None) -> int:
@@ -341,14 +597,16 @@ def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict
             model = xml_tag("modelName", desc) or "Sonos"
             udn = xml_tag("UDN", desc) or ""
             r_id = udn[5:] if udn.lower().startswith("uuid:") else udn
-            cfg.update({"beam_ip": set_ip, "beam_rincon": r_id, "beam_room": room, "beam_model": model})
-            save_config(cfg)
+            if not update_config({"beam_ip": set_ip, "beam_rincon": r_id, "beam_room": room, "beam_model": model}):
+                return False, {"ok": False, "error": "config_not_saved", "hint": config_problem() or "config.json could not be written."}
             return True, {"ok": True, "pinned": {"ip": set_ip, "room": room, "model": model, "rincon": r_id}}
         found = discover_sonos_ssdp()
         if args.get("pin", True) and found:
             first = found[0]
-            cfg.update({"beam_ip": first["ip"], "beam_rincon": first["rincon"], "beam_room": first["room"], "beam_model": first["model"]})
-            save_config(cfg)
+            pinned = update_config({"beam_ip": first["ip"], "beam_rincon": first["rincon"], "beam_room": first["room"], "beam_model": first["model"]})
+            if not pinned:
+                return True, {"ok": True, "standalone": True, "count": len(found), "speakers": found,
+                              "pinned": False, "config_problem": config_problem() or "config.json could not be written."}
         return True, {"ok": True, "standalone": True, "count": len(found), "speakers": found}
 
     if not ip:

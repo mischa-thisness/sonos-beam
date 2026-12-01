@@ -844,7 +844,7 @@ struct MacAudioState: Equatable {
 enum MacAudioHelper {
     static let cliBin = NSString(string: "~/.local/bin/sonos-beam").expandingTildeInPath
     static let keepAlivePidPath = NSString(string: "~/.config/sonos-beam/keepalive.pid").expandingTildeInPath
-    static let configPath = NSString(string: "~/.config/sonos-beam/config.json").expandingTildeInPath
+    static var configPath: String { BeamConfigStore.path }
     static let launchAgentPath = NSString(string: "~/Library/LaunchAgents/us.thisness.beam.plist").expandingTildeInPath
 
     private static func getStringProp(_ obj: AudioObjectID, _ sel: AudioObjectPropertySelector, _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> String? {
@@ -1058,22 +1058,16 @@ enum MacAudioHelper {
         }
     }
 
+    // config.json access lives in BeamConfigStore: a file that cannot be parsed is never
+    // overwritten, writes are atomic and serialized, and unknown keys are kept.
     static func loadConfig() -> [String: Any] {
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: configPath)),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return [:]
-        }
-        return obj
+        return BeamConfigStore.load()
     }
 
-    static func updateConfig(_ mutate: (inout [String: Any]) -> Void) {
-        var cfg = loadConfig()
-        mutate(&cfg)
-        let dir = (configPath as NSString).deletingLastPathComponent
-        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-        if let data = try? JSONSerialization.data(withJSONObject: cfg, options: [.prettyPrinted, .sortedKeys]) {
-            try? data.write(to: URL(fileURLWithPath: configPath))
-        }
+    /// Returns false (nothing written) while config.json is corrupt or unreadable.
+    @discardableResult
+    static func updateConfig(_ mutate: (inout [String: Any]) -> Void) -> Bool {
+        return BeamConfigStore.update(mutate)
     }
 }
 
@@ -1184,6 +1178,8 @@ final class BeamViewModel: ObservableObject {
     @Published var autoPullHeadphones: Bool = false
     @Published var autoPixelOnHeadphones: Bool = false
     @Published var statusNote: String = ""
+    /// Non-empty while config.json cannot be parsed or read (settings are not saved then).
+    @Published var configProblem: String = ""
     @Published var isRenaming: Bool = false
     @Published var renameDraft: String = ""
     @Published var isEditingIp: Bool = false
@@ -1265,6 +1261,7 @@ final class BeamViewModel: ObservableObject {
         self.launchAtLogin = MacAudioHelper.getLaunchAtLogin()
         self.agentMcpEnabled = BeamAgentServer.isAgentMcpEnabled(cfg: cfg)
         self.agentMaxVolume = Double(BeamAgentServer.agentMaxVolume(cfg: cfg))
+        self.configProblem = BeamConfigStore.problem ?? ""
 
         let initialMac = MacAudioHelper.inspect()
         self.macAudio = initialMac
@@ -1276,6 +1273,10 @@ final class BeamViewModel: ObservableObject {
             self.link = linkEngine.snapshot()
             self.pixelAudio = pixelAudioBridge.snapshot()
             return
+        }
+
+        BeamConfigStore.onProblemChanged = { [weak self] problem in
+            DispatchQueue.main.async { self?.configProblem = problem ?? "" }
         }
 
         let agentSrv = BeamAgentServer(vm: self)
@@ -2723,6 +2724,9 @@ struct BeamControlCenterView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             headerRow
+            if !vm.configProblem.isEmpty {
+                configProblemBanner
+            }
             outputRow
             volumeCard
             tabBar
@@ -2853,6 +2857,19 @@ struct BeamControlCenterView: View {
             .background(BeamTheme.pillBg, in: Circle())
             .help(vm.online ? "Refresh state" : "Scan Wi-Fi & Ethernet for Beam")
         }
+    }
+
+    // Shown while config.json cannot be parsed or read, because nothing is saved then.
+    private var configProblemBanner: some View {
+        Text(vm.configProblem)
+            .font(.system(size: 10.5))
+            .foregroundStyle(BeamTheme.danger)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(BeamTheme.dangerSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .help(vm.configProblem)
     }
 
     // MARK: 2. Output Capsule Row

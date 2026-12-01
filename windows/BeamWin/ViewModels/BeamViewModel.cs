@@ -694,6 +694,24 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
         }
     }
 
+    private string? _configProblem;
+    /// <summary>
+    /// Set while config.json cannot be parsed or read: settings are then not saved, so the
+    /// flyout says so instead of silently dropping changes. Null when the file is fine.
+    /// </summary>
+    public string? ConfigProblem
+    {
+        get => _configProblem;
+        private set
+        {
+            if (SetField(ref _configProblem, value)) OnPropertyChanged(nameof(HasConfigProblem));
+        }
+    }
+    public bool HasConfigProblem => !string.IsNullOrEmpty(_configProblem);
+
+    private void OnConfigProblemChanged(string? problem) =>
+        _dispatcher.BeginInvoke(() => ConfigProblem = problem);
+
     // AI Agent / MCP Server settings (Hardware tab)
     private bool _agentMcpEnabled = true;
     public bool AgentMcpEnabled
@@ -953,6 +971,8 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
     {
         _dispatcher = dispatcher;
         var cfg = BeamConfig.Load();
+        _configProblem = BeamConfig.Problem;
+        BeamConfig.ProblemChanged += OnConfigProblemChanged;
         _ip = cfg.BeamIp?.Trim() ?? "";
         _roomName = string.IsNullOrWhiteSpace(cfg.BeamRoom) ? "Beam" : cfg.BeamRoom;
         _autoMuteOnSleep = cfg.AutoMuteOnSleep;

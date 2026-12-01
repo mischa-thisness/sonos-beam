@@ -36,7 +36,7 @@ public static class BeamCliRunner
             or "--led" or "--buttons" or "--ir" or "--sleep" or "--rename" or "--discover" or "--set-ip"
             or "--pixel-audio" or "--pixel"
             or "--beamlink" or "--link"
-            or "--mcp" or "--mcp-config"
+            or "--mcp" or "--mcp-config" or "--config"
             or "--help" or "-h";
     }
 
@@ -50,6 +50,11 @@ public static class BeamCliRunner
         {
             try { Console.OutputEncoding = System.Text.Encoding.UTF8; } catch { }
         }
+        // A config.json that cannot be parsed is never overwritten; say so instead of failing silently.
+        BeamConfig.ProblemChanged += problem =>
+        {
+            if (problem != null) Console.Error.WriteLine("BeamWin: " + problem);
+        };
         try
         {
             // Run on ThreadPool so awaits never deadlock against WPF's DispatcherSynchronizationContext
@@ -63,6 +68,90 @@ public static class BeamCliRunner
         finally
         {
             try { Console.Out.Flush(); Console.Error.Flush(); } catch { }
+        }
+    }
+
+    /// <summary>
+    /// --config: inspect and edit config.json without hand-editing it. Touches only the config
+    /// file (no speaker, no network). Exit codes: 0 ok, 2 usage / unknown key / bad value,
+    /// 3 the file is corrupt or unreadable (nothing was written).
+    /// </summary>
+    private static int RunConfigCli(List<string> args, bool asJson)
+    {
+        string sub = args.Count > 0 ? args[0].ToLowerInvariant() : "check";
+        switch (sub)
+        {
+            case "path":
+                Console.WriteLine(BeamConfig.ConfigPath);
+                return 0;
+
+            case "check":
+            {
+                BeamConfig.Load();
+                var state = BeamConfig.State;
+                string? problem = BeamConfig.Problem;
+                bool usable = state is BeamConfig.ConfigFileState.Ok or BeamConfig.ConfigFileState.Missing;
+                if (asJson)
+                {
+                    Console.WriteLine(JsonSerializer.Serialize(
+                        new { ok = usable, path = BeamConfig.ConfigPath, state = state.ToString().ToLowerInvariant(), problem },
+                        new JsonSerializerOptions { WriteIndented = true }));
+                }
+                else
+                {
+                    Console.WriteLine(state switch
+                    {
+                        BeamConfig.ConfigFileState.Ok => $"OK: {BeamConfig.ConfigPath}",
+                        BeamConfig.ConfigFileState.Missing => $"No config yet (defaults apply): {BeamConfig.ConfigPath}",
+                        _ => $"NOT USABLE ({state.ToString().ToLowerInvariant()}): {BeamConfig.ConfigPath}"
+                    });
+                }
+                return usable ? 0 : 3;
+            }
+
+            case "get":
+            {
+                if (args.Count < 2)
+                {
+                    Console.Error.WriteLine("Usage: --config get <key>");
+                    return 2;
+                }
+                if (!BeamConfig.KnownKeys.Contains(args[1]))
+                {
+                    Console.Error.WriteLine($"Unknown config key '{args[1]}'. Known keys: {string.Join(", ", BeamConfig.KnownKeys)}");
+                    return 2;
+                }
+                var value = BeamConfig.GetValue(args[1]);
+                Console.WriteLine(value?.ToJsonString() ?? "null");
+                return BeamConfig.State is BeamConfig.ConfigFileState.Ok or BeamConfig.ConfigFileState.Missing ? 0 : 3;
+            }
+
+            case "set":
+            {
+                if (args.Count < 3)
+                {
+                    Console.Error.WriteLine("Usage: --config set <key> <value>   (value is JSON, or plain text for strings)");
+                    return 2;
+                }
+                var result = BeamConfig.SetValue(args[1], args[2], out string? error);
+                switch (result)
+                {
+                    case BeamConfig.SetValueResult.Saved:
+                        Console.WriteLine($"Saved {args[1]} to {BeamConfig.ConfigPath} (restart BeamWin to apply)");
+                        return 0;
+                    case BeamConfig.SetValueResult.NotSaved:
+                        Console.Error.WriteLine($"Not saved: {error}");
+                        return 3;
+                    default:
+                        Console.Error.WriteLine(error + (result == BeamConfig.SetValueResult.UnknownKey
+                            ? $" Known keys: {string.Join(", ", BeamConfig.KnownKeys)}" : ""));
+                        return 2;
+                }
+            }
+
+            default:
+                Console.Error.WriteLine("Usage: --config [check|path|get <key>|set <key> <value>] [--json]");
+                return 2;
         }
     }
 
@@ -84,8 +173,14 @@ public static class BeamCliRunner
                 "--optical | --output <beam|speakers|headphones|<name>> | --chime | --tts <text> | --push <file> | " +
                 "--beamlink [status|mode <auto|host|client|off>|swap|output <follow|spdif>] [--json] | " +
                 "--pixel-audio [status|on|off|start|beam|stop|toggle|gain <0..150>|mute [on|off|toggle]|buffer <35|50|80>|dup [on|off|toggle]] [--json] | " +
-                "--mcp (stdio MCP server) | --mcp-config [http|claude|stdio|vscode|python]");
+                "--mcp (stdio MCP server) | --mcp-config [http|claude|stdio|vscode|python] | " +
+                "--config [check|path|get <key>|set <key> <value>] [--json]");
             return 0;
+        }
+
+        if (cmd == "--config")
+        {
+            return RunConfigCli(filtered.Skip(1).ToList(), asJson);
         }
 
         if (cmd == "--mcp")

@@ -42,6 +42,7 @@ Native `.NET 8` WPF + Win32 system-tray control center for Sonos Beam Gen 2 (and
   BeamWin.exe --pixel-audio [status|on|off|start|beam|stop|toggle|gain <0..150>|mute [on|off|toggle]|buffer <35|50|80>|dup [on|off|toggle]] [--json]
   BeamWin.exe --mcp
   BeamWin.exe --mcp-config [http|claude|stdio|vscode|python]
+  BeamWin.exe --config [check|path|get <key>|set <key> <value>] [--json]   # config.json only; exit 3 = file broken, nothing written
   ```
 
 ## Build & Publish

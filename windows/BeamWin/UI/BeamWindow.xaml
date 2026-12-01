@@ -276,6 +276,14 @@
                     </Button>
                 </Grid>
 
+                <!-- Config file problem: shown while config.json cannot be parsed, because nothing is saved then -->
+                <Border Background="{StaticResource DangerSoftBrush}" CornerRadius="8" Padding="8,6" Margin="0,0,0,10"
+                        Visibility="{Binding HasConfigProblem, Converter={StaticResource BoolVis}}"
+                        ToolTip="{Binding ConfigProblem}">
+                    <TextBlock Text="{Binding ConfigProblem}" FontSize="10.5" TextWrapping="Wrap" MaxWidth="320"
+                               Foreground="{StaticResource DangerBrush}"/>
+                </Border>
+
                 <!-- 2. OUTPUT CAPSULE ROW -->
                 <Grid Margin="0,0,0,10">
                     <Grid.ColumnDefinitions>

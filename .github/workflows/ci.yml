@@ -26,6 +26,9 @@ jobs:
         run: |
           python3 -c 'import json; d = json.load(open("config/config.example.json", encoding="utf-8")); assert d["agent_mcp_enabled"] is True and d["agent_max_volume"] == 50'
 
+      - name: Config safety tests (temp config paths only)
+        run: python3 -m unittest discover -s tests -v
+
       - name: Run MCP self-test & config generators
         run: |
           python3 mcp/sonos_beam_mcp.py --self-test
@@ -94,3 +97,9 @@ jobs:
           assert cfg["mcpServers"]["sonos-beam"]["url"].endswith("/mcp")
           print("BeamWin --mcp-config verified:", cfg["mcpServers"]["sonos-beam"]["url"])
           '@ | python -
+
+      - name: Config safety tests incl. BeamWin.exe --config (temp config paths only)
+        shell: pwsh
+        run: |
+          $env:BEAMWIN_EXE = (Resolve-Path windows/BeamWin/bin/Release/net8.0-windows/BeamWin.exe).Path
+          python -m unittest discover -s tests -v
