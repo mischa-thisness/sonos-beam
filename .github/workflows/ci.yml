@@ -26,7 +26,7 @@ jobs:
         run: |
           python3 -c 'import json; d = json.load(open("config/config.example.json", encoding="utf-8")); assert d["agent_mcp_enabled"] is True and d["agent_max_volume"] == 50'
 
-      - name: Config safety tests (temp config paths only)
+      - name: Config safety, round-trip & schema tests (temp config paths only)
         run: python3 -m unittest discover -s tests -v
 
       - name: Run MCP self-test & config generators
@@ -98,8 +98,20 @@ jobs:
           print("BeamWin --mcp-config verified:", cfg["mcpServers"]["sonos-beam"]["url"])
           '@ | python -
 
-      - name: Config safety tests incl. BeamWin.exe --config (temp config paths only)
+      - name: Config safety & round-trip tests incl. BeamWin.exe --config (temp config paths only)
         shell: pwsh
         run: |
           $env:BEAMWIN_EXE = (Resolve-Path windows/BeamWin/bin/Release/net8.0-windows/BeamWin.exe).Path
           python -m unittest discover -s tests -v
+
+  macos-config-store:
+    name: macOS BeamConfigStore (Swift) config tests
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile BeamConfigStore with its test tool
+        run: swiftc -o "$RUNNER_TEMP/config-tool" macos/BeamApp/BeamConfigStore.swift macos/tests/config-tool/main.swift
+
+      - name: Config safety & round-trip tests incl. Swift BeamConfigStore (temp config paths only)
+        run: BEAM_SWIFT_CONFIG_TOOL="$RUNNER_TEMP/config-tool" python3 -m unittest discover -s tests -v

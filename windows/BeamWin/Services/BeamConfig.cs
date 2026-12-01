@@ -8,6 +8,10 @@ using Microsoft.Win32;
 
 namespace BeamWin.Services;
 
+/// <summary>
+/// Typed view of config.json. Key names, types and defaults are specified in
+/// config/config.schema.json (tests/test_config_roundtrip.py checks this class against it).
+/// </summary>
 public sealed class BeamConfigData
 {
     [JsonPropertyName("beam_ip")]
@@ -96,6 +100,13 @@ public sealed class BeamConfigData
 
     [JsonPropertyName("agent_remote_token")]
     public string AgentRemoteToken { get; set; } = "";
+
+    /// <summary>
+    /// Keys this build does not know (added by a newer build or another platform). They are
+    /// read here and written back unchanged, so saving from BeamWin never strips them.
+    /// </summary>
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? UnknownKeys { get; set; }
 }
 
 public static class BeamConfig

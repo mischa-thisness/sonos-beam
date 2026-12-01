@@ -1,0 +1,177 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/mischa-thisness/sonos-beam/blob/main/config/config.schema.json",
+  "title": "sonos-beam config.json",
+  "description": "Single source of key names, types and defaults for ~/.config/sonos-beam/config.json, shared by Beam.app, BeamWin, the sonos-beam CLI, the Python MCP script and the Hammerspoon script. Every key is optional; a missing key takes its default. Unknown keys are allowed and every writer must carry them through unchanged, so a key added by one platform is not stripped by another. tests/test_config_roundtrip.py checks config.example.json and the per-platform defaults against this file.",
+  "type": "object",
+  "additionalProperties": true,
+  "properties": {
+    "beam_ip": {
+      "type": "string",
+      "default": "",
+      "description": "IPv4 address of the pinned Sonos speaker. Empty means: discover on the LAN and save the result."
+    },
+    "beam_rincon": {
+      "type": "string",
+      "default": "",
+      "description": "Sonos UDN of the pinned speaker (RINCON_...). Filled in by discovery."
+    },
+    "beam_room": {
+      "type": "string",
+      "default": "Beam",
+      "description": "Room name shown in the UI. Filled in by discovery or rename."
+    },
+    "beam_model": {
+      "type": "string",
+      "default": "Sonos Beam",
+      "description": "Model name shown in the UI. Filled in by discovery."
+    },
+    "auto_mute_on_sleep": {
+      "type": "boolean",
+      "default": false,
+      "description": "Mute the speaker when the computer sleeps or locks, unmute on wake."
+    },
+    "auto_return_optical": {
+      "type": "boolean",
+      "default": true,
+      "description": "Switch the speaker back to TV/Optical input after a pushed file, chime or TTS finishes."
+    },
+    "capture_volume_keys": {
+      "type": "boolean",
+      "default": true,
+      "description": "Route the keyboard volume keys to the speaker while it is the active output."
+    },
+    "link_mode": {
+      "type": "string",
+      "enum": [
+        "auto",
+        "host",
+        "client",
+        "off"
+      ],
+      "default": "auto",
+      "description": "BeamLink role: auto, host, client or off."
+    },
+    "link_host_output": {
+      "type": "string",
+      "enum": [
+        "follow",
+        "spdif"
+      ],
+      "default": "follow",
+      "description": "Where the BeamLink host plays the mix: follow (default output) or spdif."
+    },
+    "link_auto_pull_headphones": {
+      "type": "boolean",
+      "default": false,
+      "description": "Pull the peer's audio over when headphones are selected on this computer."
+    },
+    "link_buffer_ms": {
+      "type": "integer",
+      "default": 10,
+      "description": "BeamLink jitter buffer in milliseconds (the apps offer 6, 10 and 16)."
+    },
+    "link_remote_gain": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1.5,
+      "default": 1.0,
+      "description": "Mix level of the BeamLink peer, 0.0 to 1.5."
+    },
+    "link_local_name": {
+      "type": "string",
+      "default": "",
+      "description": "Name this computer announces to its BeamLink peer."
+    },
+    "link_peer_name": {
+      "type": "string",
+      "default": "",
+      "description": "Display name of the BeamLink peer."
+    },
+    "link_peer_ip": {
+      "type": "string",
+      "default": "",
+      "description": "Single BeamLink peer address (legacy; prefer link_peer_ips)."
+    },
+    "link_peer_ips": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": [],
+      "description": "Candidate addresses of the BeamLink peer. Also the allowlist for inbound BeamLink UDP."
+    },
+    "pixel_gain": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1.5,
+      "default": 1.0,
+      "description": "Mix level of the Android audio stream, 0.0 to 1.5."
+    },
+    "pixel_muted": {
+      "type": "boolean",
+      "default": false,
+      "description": "Mute the Android audio stream in the mix."
+    },
+    "pixel_buffer_ms": {
+      "type": "integer",
+      "default": 50,
+      "description": "Android audio jitter buffer in milliseconds (the apps offer 35, 50 and 80)."
+    },
+    "pixel_dup": {
+      "type": "boolean",
+      "default": false,
+      "description": "Keep audio playing on the phone as well while it is bridged."
+    },
+    "pixel_auto_on_headphones": {
+      "type": "boolean",
+      "default": false,
+      "description": "Start the Android bridge automatically when headphones are selected."
+    },
+    "pixel_usb_serial": {
+      "type": "string",
+      "default": "",
+      "description": "adb serial of the phone to use over USB. Empty means the first online device."
+    },
+    "pixel_lan_ip": {
+      "type": "string",
+      "default": "",
+      "description": "LAN address of the phone (Wireless ADB reconnect, allowlist)."
+    },
+    "pixel_tailscale_ip": {
+      "type": "string",
+      "default": "",
+      "description": "Tailscale address of the phone (Wireless ADB reconnect, allowlist)."
+    },
+    "pixel_allowed_ips": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": [],
+      "description": "Addresses allowed to send Android audio and remote-control requests."
+    },
+    "pixel_control_token": {
+      "type": "string",
+      "default": "",
+      "description": "Optional shared secret the Android app must send. Secret: never commit or log it."
+    },
+    "agent_mcp_enabled": {
+      "type": "boolean",
+      "default": true,
+      "description": "Master switch for the MCP / REST agent API."
+    },
+    "agent_max_volume": {
+      "type": "integer",
+      "minimum": 10,
+      "maximum": 100,
+      "default": 50,
+      "description": "Volume ceiling for agent-initiated volume changes (clamped to 10..100)."
+    },
+    "agent_remote_token": {
+      "type": "string",
+      "default": "",
+      "description": "Optional bearer token that lets non-loopback agents use the agent API. Secret: never commit or log it."
+    }
+  }
+}

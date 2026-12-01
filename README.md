@@ -173,7 +173,9 @@ sonos-beam/
 ├── skills/
 │   └── sonos-beam/SKILL.md       # Portable cross-agent skill definition
 ├── config/
-│   └── config.example.json       # Shared ~/.config/sonos-beam/config.json schema
+│   ├── config.schema.json        # Key names, types & defaults of ~/.config/sonos-beam/config.json
+│   └── config.example.json       # The same defaults as a ready-to-copy file
+├── tests/                        # Config safety & cross-writer round-trip tests (temp paths only)
 ├── docs/
 │   └── ARCHITECTURE.md           # Wire protocol v1, MCP/REST/SSE spec & benchmarks
 ├── .github/workflows/ci.yml      # CI: Python MCP self-test, Zero-PII audit & Windows .NET 8 build
@@ -253,7 +255,7 @@ Open **Beam** on your phone, tap **⚙ Settings** to enter your Sonos Beam IP an
 
 ## Configuration (`~/.config/sonos-beam/config.json`)
 
-Both `Beam.app` and `BeamWin` share the exact same config schema at `~/.config/sonos-beam/config.json` (see [config/config.example.json](config/config.example.json)).
+Both `Beam.app` and `BeamWin` share the exact same config schema at `~/.config/sonos-beam/config.json`: key names, types and defaults are defined in [config/config.schema.json](config/config.schema.json), and [config/config.example.json](config/config.example.json) is the same set of defaults as a file you can copy.
 
 1. **Single-PC Sonos Control (Zero Config):** On first launch with an empty `beam_ip`, both apps automatically discover your Sonos Beam on the local LAN via SSDP + TCP `:1400` scan and save `beam_ip`, `beam_rincon`, `beam_room`, and `beam_model`. You can also click the IP subtitle in the header (or run `--set-ip <ip>`) to pin an IP manually.
 2. **Dual-PC BeamLink Setup:** Add the other computer's IP address(es) on both machines:
@@ -283,6 +285,7 @@ Both `Beam.app` and `BeamWin` share the exact same config schema at `~/.config/s
 - **A file that cannot be parsed is never overwritten.** If an edit leaves a typo, the apps keep running on the last settings they read (after a restart: on defaults, with the agent API switched **off** rather than back on), show the problem (a red banner in the flyout / panel, `stderr` in the CLIs), keep a copy as `config.json.corrupt-<timestamp>`, and refuse to save anything until you fix the file in place or delete it to start over. A missing or empty file simply means defaults.
 - **Writes are atomic and serialized.** Every save goes to a temporary file that is renamed over `config.json`, under a writer lock (`config.json.lock`), so a reader never sees a half-written file and two writers do not drop each other's changes.
 - **Check or change a key without opening an editor (Windows):** `BeamWin.exe --config check`, `BeamWin.exe --config get <key>`, `BeamWin.exe --config set <key> <value>` (exit code `3` means the file is broken and nothing was written). BeamWin also tolerates trailing commas and `//` comments when reading; the other apps need strict JSON, and comments are dropped the next time BeamWin saves.
+- **Unknown keys are kept.** A key written by a newer version or another platform survives a save by any of the four writers.
 - **`SONOS_BEAM_CONFIG`** (environment variable) points all four at a different file, for tests or a portable setup.
 
 ---
@@ -310,7 +313,7 @@ This project — including its native platform implementations, embedded & stdio
 - [skills/sonos-beam/SKILL.md](skills/sonos-beam/SKILL.md) — Drop-in portable AI agent skill.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Wire protocol v1 specification, measured acoustic latency benchmarks, and platform engineering notes.
 - [windows/BeamWin/README.md](windows/BeamWin/README.md) — Windows tray applet features and full CLI reference.
-- [config/config.example.json](config/config.example.json) — Shared `~/.config/sonos-beam/config.json` schema.
+- [config/config.schema.json](config/config.schema.json) — Key names, types and defaults of `~/.config/sonos-beam/config.json` ([config/config.example.json](config/config.example.json) is the same as a ready-to-copy file).
 - [SECURITY.md](SECURITY.md) — Local-first threat model, volume/CSRF guardrails, and vulnerability reporting.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Build instructions, parity standards, and PR checklist.
 - [LICENSE](LICENSE) — MIT License.

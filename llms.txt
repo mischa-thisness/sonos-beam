@@ -34,4 +34,5 @@
 - [mcp/README.md](mcp/README.md): MCP client configs, REST/SSE API, and safety guardrails
 - [skills/sonos-beam/SKILL.md](skills/sonos-beam/SKILL.md): Portable cross-agent skill instructions
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): Wire protocol v1, latency benchmarks, and platform notes
-- [config/config.example.json](config/config.example.json): Shared `~/.config/sonos-beam/config.json` schema
+- [config/config.schema.json](config/config.schema.json): Key names, types and defaults of `~/.config/sonos-beam/config.json` (unknown keys are preserved by every writer)
+- [config/config.example.json](config/config.example.json): The schema defaults as a ready-to-copy config file
