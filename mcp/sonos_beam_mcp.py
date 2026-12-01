@@ -283,10 +283,9 @@ TOOLS_SPEC = [
         "buffer_ms": {"type": "integer"},
         "dup": {"type": "boolean"},
     }, required=["action"]),
-    _tool("beam_announce", "Play Chime, TTS Announcement, or Lossless File", "Play harmonic chime, speak TTS notification, or push lossless local audio file.", {
-        "action": {"type": "string", "enum": ["chime", "tts", "push_file", "pause", "resume", "stop"]},
+    _tool("beam_announce", "Play Chime or TTS Announcement", "Play harmonic chime or speak TTS notification, or pause/resume/stop that playback.", {
+        "action": {"type": "string", "enum": ["chime", "tts", "pause", "resume", "stop"]},
         "text": {"type": "string"},
-        "file_path": {"type": "string"},
         "volume": {"type": "integer"},
         "auto_return_optical": {"type": "boolean"},
         "force": {"type": "boolean"},

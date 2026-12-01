@@ -1859,6 +1859,11 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
     {
         if (!File.Exists(filePath)) return;
         var streamUrl = StreamServer.RegisterFile(filePath, Ip);
+        if (streamUrl == null)
+        {
+            PushStatusNote = "Unsupported file type (FLAC/WAV/AIFF/M4A/MP3/OGG only)";
+            return;
+        }
         var title = Path.GetFileNameWithoutExtension(filePath);
         var ext = Path.GetExtension(filePath).TrimStart('.').ToUpperInvariant();
         PushedTitle = title;
@@ -1994,6 +1999,7 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
     public void ReturnToOpticalTv()
     {
         StopPushWatcher();
+        StreamServer.RevokeAllMedia();
         IsPushActive = false;
         PushStatusNote = "Returned to Optical TV";
         var uri = $"x-sonos-htastream:{Client.Rincon}:spdif";

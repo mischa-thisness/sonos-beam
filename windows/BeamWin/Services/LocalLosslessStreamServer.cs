@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Speech.Synthesis;
 using System.Text;
 
@@ -19,11 +20,26 @@ public sealed class LocalLosslessStreamServer : IDisposable
     public Func<string>? SseInitialStatusProvider { get; set; }
     private TcpListener? _listener;
     private CancellationTokenSource? _cts;
-    private readonly ConcurrentDictionary<string, (string FilePath, string Mime)> _fileMap = new();
-    private readonly ConcurrentDictionary<string, (byte[] Data, string Mime)> _dataMap = new();
+    // Media published for the speaker. Keys are 128-bit random, entries are bound to the
+    // speaker they were registered for, and expire (see RegisterFile / RegisterData).
+    private sealed class MediaEntry
+    {
+        public string? FilePath;
+        public byte[]? Data;
+        public string Mime = "application/octet-stream";
+        public IPAddress[] AllowedPeers = Array.Empty<IPAddress>();
+        public long Seq;
+        public TimeSpan Ttl;
+        public long ExpiresUtcTicks;
+    }
+    private const int MaxFileEntries = 4;
+    private const int MaxDataEntries = 8;
+    private static readonly TimeSpan FileTtl = TimeSpan.FromHours(4);
+    private static readonly TimeSpan DataTtl = TimeSpan.FromMinutes(10);
+    private readonly ConcurrentDictionary<string, MediaEntry> _media = new(StringComparer.Ordinal);
+    private long _mediaSeq;
     private readonly ConcurrentDictionary<long, (NetworkStream Stream, SemaphoreSlim WriteLock)> _sseClients = new();
     private long _sseIdSeq;
-    private int _counter;
 
     public LocalLosslessStreamServer(int preferredPort = 18420)
     {
@@ -82,10 +98,11 @@ public sealed class LocalLosslessStreamServer : IDisposable
         return lan.LocalIp?.ToString() ?? "127.0.0.1";
     }
 
-    public string RegisterFile(string filePath, string peerIp)
+    /// <summary>MIME type for the audio extensions the push feature accepts, or null.</summary>
+    public static string? AudioMimeForPath(string filePath)
     {
         var ext = Path.GetExtension(filePath).TrimStart('.').ToLowerInvariant();
-        var mime = ext switch
+        return ext switch
         {
             "flac" => "audio/flac",
             "wav" => "audio/wav",
@@ -93,39 +110,97 @@ public sealed class LocalLosslessStreamServer : IDisposable
             "m4a" or "alac" or "aac" => "audio/mp4",
             "mp3" => "audio/mpeg",
             "ogg" => "audio/ogg",
-            _ => "application/octet-stream"
+            _ => null
         };
-        var n = Interlocked.Increment(ref _counter);
-        var key = $"track_{n}.{(string.IsNullOrEmpty(ext) ? "wav" : ext)}";
-        _fileMap[key] = (filePath, mime);
-        TrimDict(_fileMap, 12);
+    }
+
+    public static bool IsSupportedAudioFile(string filePath) => AudioMimeForPath(filePath) != null;
+
+    /// <summary>
+    /// Publishes a local audio file for the speaker at <paramref name="peerIp"/> and returns its URL,
+    /// or null when the file is missing or is not one of the supported audio types.
+    /// The URL carries a random 128-bit key, is answered only for that speaker and loopback,
+    /// and stops working after <see cref="FileTtl"/> without requests or after <see cref="RevokeAllMedia"/>.
+    /// </summary>
+    public string? RegisterFile(string filePath, string peerIp)
+    {
+        var mime = AudioMimeForPath(filePath);
+        if (mime == null) return null;
+        string fullPath;
+        try { fullPath = Path.GetFullPath(filePath); }
+        catch { return null; }
+        if (!File.Exists(fullPath)) return null;
+
+        var ext = Path.GetExtension(fullPath).TrimStart('.').ToLowerInvariant();
+        var key = AddMedia(new MediaEntry { FilePath = fullPath, Mime = mime, Ttl = FileTtl }, peerIp, ext);
         return $"http://{GetLocalIpForPeer(peerIp)}:{Port}/{key}";
     }
 
+    /// <summary>Publishes in-memory audio (chime, TTS) for the speaker at <paramref name="peerIp"/>.</summary>
     public string RegisterData(byte[] data, string peerIp, string ext = "wav", string mime = "audio/wav")
     {
-        var n = Interlocked.Increment(ref _counter);
-        var key = $"mem_{n}.{ext}";
-        _dataMap[key] = (data, mime);
-        TrimDict(_dataMap, 8);
+        var key = AddMedia(new MediaEntry { Data = data, Mime = mime, Ttl = DataTtl }, peerIp, ext);
         return $"http://{GetLocalIpForPeer(peerIp)}:{Port}/{key}";
     }
 
-    private static void TrimDict<T>(ConcurrentDictionary<string, T> dict, int maxCount)
+    /// <summary>Stops serving everything registered so far (playback finished or was stopped).</summary>
+    public void RevokeAllMedia() => _media.Clear();
+
+    private string AddMedia(MediaEntry entry, string peerIp, string ext)
     {
-        if (dict.Count <= maxCount) return;
-        static int ExtractNum(string k)
+        var safeExt = new string((ext ?? "").Where(char.IsAsciiLetterOrDigit).Take(8).ToArray()).ToLowerInvariant();
+        if (safeExt.Length == 0) safeExt = "wav";
+        entry.AllowedPeers = ResolvePeer(peerIp);
+        entry.Seq = Interlocked.Increment(ref _mediaSeq);
+        entry.ExpiresUtcTicks = (DateTime.UtcNow + entry.Ttl).Ticks;
+        var key = $"media/{Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant()}.{safeExt}";
+        _media[key] = entry;
+        TrimMedia();
+        return key;
+    }
+
+    private static IPAddress[] ResolvePeer(string peerIp)
+    {
+        if (string.IsNullOrWhiteSpace(peerIp)) return Array.Empty<IPAddress>();
+        if (IPAddress.TryParse(peerIp.Trim(), out var addr)) return new[] { NormalizeIp(addr) };
+        try { return Dns.GetHostAddresses(peerIp.Trim()).Select(NormalizeIp).ToArray(); }
+        catch { return Array.Empty<IPAddress>(); }
+    }
+
+    private static IPAddress NormalizeIp(IPAddress addr) => addr.IsIPv4MappedToIPv6 ? addr.MapToIPv4() : addr;
+
+    private void TrimMedia()
+    {
+        long now = DateTime.UtcNow.Ticks;
+        foreach (var kv in _media)
         {
-            int us = k.IndexOf('_');
-            int dot = k.IndexOf('.');
-            if (us >= 0 && dot > us && int.TryParse(k[(us + 1)..dot], out int num))
-                return num;
-            return 0;
+            if (Interlocked.Read(ref kv.Value.ExpiresUtcTicks) <= now) _media.TryRemove(kv.Key, out _);
         }
-        foreach (var oldKey in dict.Keys.OrderBy(ExtractNum).Take(dict.Count - maxCount))
+        var snapshot = _media.ToArray();
+        foreach (var old in snapshot.Where(kv => kv.Value.FilePath != null).OrderByDescending(kv => kv.Value.Seq).Skip(MaxFileEntries))
+            _media.TryRemove(old.Key, out _);
+        foreach (var old in snapshot.Where(kv => kv.Value.FilePath == null).OrderByDescending(kv => kv.Value.Seq).Skip(MaxDataEntries))
+            _media.TryRemove(old.Key, out _);
+    }
+
+    /// <summary>
+    /// Looks up a media key for a request from <paramref name="remoteIp"/>. Returns null (served as 404)
+    /// for unknown or expired keys and for any client other than loopback or the speaker the entry was
+    /// registered for. A successful lookup extends the entry's lifetime, so long playback keeps working.
+    /// </summary>
+    private MediaEntry? LookupMedia(string key, IPAddress? remoteIp)
+    {
+        if (remoteIp == null || !_media.TryGetValue(key, out var entry)) return null;
+        long now = DateTime.UtcNow.Ticks;
+        if (Interlocked.Read(ref entry.ExpiresUtcTicks) <= now)
         {
-            dict.TryRemove(oldKey, out _);
+            _media.TryRemove(key, out _);
+            return null;
         }
+        var remote = NormalizeIp(remoteIp);
+        if (!IPAddress.IsLoopback(remote) && !entry.AllowedPeers.Any(p => p.Equals(remote))) return null;
+        Interlocked.Exchange(ref entry.ExpiresUtcTicks, now + entry.Ttl.Ticks);
+        return entry;
     }
 
     private async Task AcceptLoopAsync(CancellationToken ct)
@@ -514,32 +589,34 @@ public sealed class LocalLosslessStreamServer : IDisposable
                     }
                 }
 
-                if (_dataMap.TryGetValue(key, out var mem))
+                var media = LookupMedia(key, remoteIp);
+
+                if (media?.Data is { } memData)
                 {
-                    long total = mem.Data.Length;
+                    long total = memData.Length;
                     long start = Math.Clamp(rangeStart, 0, Math.Max(0, total - 1));
                     long end = Math.Min(rangeEnd ?? (total - 1), Math.Max(0, total - 1));
                     long len = Math.Max(0, end - start + 1);
 
-                    var hdr = BuildHeaders(isRange, mem.Mime, start, end, total, len);
+                    var hdr = BuildHeaders(isRange, media.Mime, start, end, total, len);
                     await stream.WriteAsync(hdr, ct).ConfigureAwait(false);
                     if (method != "HEAD" && len > 0)
                     {
-                        await stream.WriteAsync(mem.Data.AsMemory((int)start, (int)len), ct).ConfigureAwait(false);
+                        await stream.WriteAsync(memData.AsMemory((int)start, (int)len), ct).ConfigureAwait(false);
                     }
                     await stream.FlushAsync(ct).ConfigureAwait(false);
                     return;
                 }
 
-                if (_fileMap.TryGetValue(key, out var f) && File.Exists(f.FilePath))
+                if (media?.FilePath is { } mediaPath && File.Exists(mediaPath))
                 {
-                    await using var fs = new FileStream(f.FilePath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, useAsync: true);
+                    await using var fs = new FileStream(mediaPath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, useAsync: true);
                     long total = fs.Length;
                     long start = Math.Clamp(rangeStart, 0, Math.Max(0, total - 1));
                     long end = Math.Min(rangeEnd ?? (total - 1), Math.Max(0, total - 1));
                     long len = Math.Max(0, end - start + 1);
 
-                    var hdr = BuildHeaders(isRange, f.Mime, start, end, total, len);
+                    var hdr = BuildHeaders(isRange, media.Mime, start, end, total, len);
                     await stream.WriteAsync(hdr, ct).ConfigureAwait(false);
                     if (method != "HEAD" && len > 0)
                     {

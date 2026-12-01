@@ -867,12 +867,9 @@ final class BeamAgentServer: @unchecked Sendable {
             DispatchQueue.main.async { vm.pushTTS(text) }
             return (true, ["ok": true, "action": "tts", "text": text])
         case "push_file":
-            guard let path = (args["file_path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !path.isEmpty, FileManager.default.fileExists(atPath: path) else {
-                return (false, ["ok": false, "error": "file_not_found"])
-            }
-            DispatchQueue.main.async { vm.pushLocalFile(url: URL(fileURLWithPath: path)) }
-            return (true, ["ok": true, "action": "push_file", "file_path": path])
+            // Removed from the agent surface: agents must not be able to publish local files over HTTP.
+            return (false, ["ok": false, "error": "push_file_not_available",
+                            "hint": "Pushing local files is only possible from the app window (drag and drop / Choose File) or the CLI (sonos-beam push)."])
         case "pause":
             _ = try? vm.client.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "Pause", body: "<InstanceID>0</InstanceID>")
             triggerRefresh()
@@ -1186,7 +1183,7 @@ final class BeamAgentServer: @unchecked Sendable {
                 "/api/v1/audio/route": ["post": ["summary": "Switch macOS output, Optical TV, keep-alive, or ungroup"]],
                 "/api/v1/link": ["post": ["summary": "Control dual-PC BeamLink roles, routing, mix gain, and jitter buffer"]],
                 "/api/v1/android": ["post": ["summary": "Control Android/Pixel 48 kHz raw-PCM audio mixer"]],
-                "/api/v1/announce": ["post": ["summary": "Play harmonic chime, TTS voice announcement, or lossless file push"]],
+                "/api/v1/announce": ["post": ["summary": "Play harmonic chime or TTS voice announcement"]],
                 "/api/v1/scene": ["post": ["summary": "Run 1-call high-level scene macro"]],
             ],
         ]
@@ -1309,12 +1306,11 @@ final class BeamAgentServer: @unchecked Sendable {
                      "dup": prop("boolean", "Also play audio on the phone speaker while streaming."),
                      "auto_on_headphones": prop("boolean", "Auto-stream Pixel audio into Headphones when Headphones are plugged in/selected (stops on unplug)."),
                  ], required: ["action"]),
-        makeTool("beam_announce", title: "Play Chime, TTS Announcement, or Lossless File",
-                 description: "Play a non-destructive harmonic chime, speak a TTS notification through Sonos Beam, or stream a local lossless audio file (with automatic return to Optical TV).",
+        makeTool("beam_announce", title: "Play Chime or TTS Announcement",
+                 description: "Play a non-destructive harmonic chime or speak a TTS notification through Sonos Beam (with automatic return to Optical TV), or pause/resume/stop that playback.",
                  properties: [
-                     "action": prop("string", "Playback/announcement action.", enumVals: ["chime", "tts", "push_file", "pause", "resume", "stop"]),
+                     "action": prop("string", "Playback/announcement action.", enumVals: ["chime", "tts", "pause", "resume", "stop"]),
                      "text": prop("string", "Text to speak aloud via TTS (for action='tts')."),
-                     "file_path": prop("string", "Absolute local path to FLAC/WAV/ALAC/MP3/OGG audio file (for action='push_file')."),
                      "volume": prop("integer", "Optional announcement volume 0-100 (enforces agent_max_volume unless force=true)."),
                      "auto_return_optical": prop("boolean", "Automatically return Sonos Beam to Optical TV when finished (default true)."),
                      "force": prop("boolean", "Override agent_max_volume if explicitly requested."),

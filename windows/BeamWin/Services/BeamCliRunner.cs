@@ -495,7 +495,12 @@ public static class BeamCliRunner
                 string title = System.IO.Path.GetFileNameWithoutExtension(filePath);
                 using var srv = new LocalLosslessStreamServer(0);
                 srv.Start();
-                string streamUrl = srv.RegisterFile(filePath, client.Ip);
+                string? streamUrl = srv.RegisterFile(filePath, client.Ip);
+                if (streamUrl == null)
+                {
+                    Console.Error.WriteLine("Unsupported file type. --push accepts FLAC, WAV, AIFF, M4A/ALAC/AAC, MP3 and OGG files.");
+                    return 2;
+                }
                 string escapedUri = SonosUpnpClient.XmlEscape(streamUrl);
                 string safeTitle = SonosUpnpClient.XmlEscape(title);
                 string didl = SonosUpnpClient.XmlEscape(

@@ -898,13 +898,8 @@ public sealed class BeamAgentServer
                 return (true, new { ok = true, action = "tts", text, auto_return_optical = _vm.AutoReturnToOptical });
             }
             case "push_file":
-            {
-                var path = GetString(args, "file_path");
-                if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
-                    return (false, new { ok = false, error = "file_not_found", file_path = path });
-                _vm.PushLocalFile(path);
-                return (true, new { ok = true, action = "push_file", file_path = path });
-            }
+                // Removed from the agent surface: agents must not be able to publish local files over HTTP.
+                return (false, new { ok = false, error = "push_file_not_available", hint = "Pushing local files is only possible from the app window (drag and drop / Choose File) or the CLI (--push)." });
             case "pause":
                 await _vm.Client.SoapAsync("/MediaRenderer/AVTransport/Control", "AVTransport", "Pause", "<InstanceID>0</InstanceID>").ConfigureAwait(false);
                 _ = _vm.RefreshAsync(fullOverride: true);
@@ -1368,13 +1363,12 @@ public sealed class BeamAgentServer
                 },
                 new[] { "action" }, readOnly: false, idempotent: true),
 
-            Tool("beam_announce", "Play Chime, TTS Announcement, or Lossless File",
-                "Play a non-destructive harmonic chime, speak a TTS notification through Sonos Beam, or stream a local lossless audio file (with automatic return to Optical TV).",
+            Tool("beam_announce", "Play Chime or TTS Announcement",
+                "Play a non-destructive harmonic chime or speak a TTS notification through Sonos Beam (with automatic return to Optical TV), or pause/resume/stop that playback.",
                 new JsonObject
                 {
-                    ["action"] = Prop("string", "Playback/announcement action.", new[] { "chime", "tts", "push_file", "pause", "resume", "stop" }),
+                    ["action"] = Prop("string", "Playback/announcement action.", new[] { "chime", "tts", "pause", "resume", "stop" }),
                     ["text"] = Prop("string", "Text to speak aloud via TTS (for action='tts')."),
-                    ["file_path"] = Prop("string", "Absolute local path to FLAC/WAV/ALAC/MP3/OGG audio file (for action='push_file')."),
                     ["volume"] = Prop("integer", "Optional announcement volume 0-100 (enforces agent_max_volume unless force=true)."),
                     ["auto_return_optical"] = Prop("boolean", "Automatically return Sonos Beam to Optical TV when finished (default true)."),
                     ["force"] = Prop("boolean", "Override agent_max_volume if explicitly requested.")
@@ -1486,7 +1480,7 @@ public sealed class BeamAgentServer
             ["/api/v1/audio/route"] = new { post = new { summary = "Switch desktop output, Optical TV, keep-alive, or ungroup" } },
             ["/api/v1/link"] = new { post = new { summary = "Control dual-PC BeamLink roles, routing, mix gain, and jitter buffer" } },
             ["/api/v1/android"] = new { post = new { summary = "Control Android/Pixel 48 kHz raw-PCM audio mixer" } },
-            ["/api/v1/announce"] = new { post = new { summary = "Play harmonic chime, TTS voice announcement, or lossless file push" } },
+            ["/api/v1/announce"] = new { post = new { summary = "Play harmonic chime or TTS voice announcement" } },
             ["/api/v1/scene"] = new { post = new { summary = "Run 1-call high-level scene macro (cinema, late_night, focus_headphones, etc.)" } }
         }
     };

@@ -18,9 +18,12 @@
 4. **Master Kill Switch & Agent Volume Ceiling:**
    - `"agent_mcp_enabled": false` (also togglable 1-click in the **Hardware** tab) immediately disables `/mcp` and `/api/v1/*` with `503 Service Unavailable`.
    - `"agent_max_volume"` (default `50%`, adjustable via the **Max Agent Vol** slider in the **Hardware** tab) enforces a hard upper bound on AI-agent volume mutations unless `"force": true` is explicitly passed.
-5. **Strict UDP Peer IP Allowlists:**
+5. **Local File Push Is User-Only, Media URLs Are Unguessable:**
+   - Pushing a local audio file is possible only from the app window (drag and drop / **Choose File**) and the CLI. The MCP/REST `beam_announce` tool offers `chime` and `tts` only; `push_file` is rejected with `push_file_not_available`.
+   - Media for the speaker is served from `TCP :18420` under one-off `/media/<128-bit random>.<ext>` URLs, only to the speaker it was pushed to and to loopback, only for audio file types, and only until playback ends or the entry times out.
+6. **Strict UDP Peer IP Allowlists:**
    - `UDP :18422` (audio) and `UDP :18423` (control/RTT) silently drop packets from any IP address not present in your configured `link_peer_ips` / `link_peer_ip` / `pixel_allowed_ips`.
-6. **Externalized Runtime Config & Zero-PII Hygiene:**
+7. **Externalized Runtime Config & Zero-PII Hygiene:**
    - Speaker IPs, Sonos UDNs (`beam_rincon`), peer routes, device serials, and tokens live strictly outside the repository in `~/.config/sonos-beam/config.json`.
 
 ## Reporting a Vulnerability

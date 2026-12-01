@@ -190,9 +190,23 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
     private var listenFD: Int32 = -1
     private var running = false
     private let lock = NSLock()
-    private var fileMap: [String: (url: URL, mime: String)] = [:]
-    private var dataMap: [String: (data: Data, mime: String)] = [:]
-    private var counter: Int = 0
+    // Media published for the speaker. Keys are 128-bit random, entries are bound to the
+    // speaker they were registered for, and expire (see registerFile / registerData).
+    private struct MediaEntry {
+        var url: URL?
+        var data: Data?
+        var mime: String
+        var peerIP: String
+        var seq: Int
+        var ttl: TimeInterval
+        var expires: Date
+    }
+    private static let maxFileEntries = 4
+    private static let maxDataEntries = 8
+    private static let fileTTL: TimeInterval = 4 * 3600
+    private static let dataTTL: TimeInterval = 600
+    private var media: [String: MediaEntry] = [:]
+    private var mediaSeq: Int = 0
     var statusProvider: (() -> Data)?
     var beamLinkHandler: ((String, String) -> (Int, Data))?
     var pixelAudioHandler: ((String, String) -> (Int, Data))?
@@ -254,51 +268,90 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
         }
     }
 
-    func registerFile(url: URL, peerIP: String) -> String {
-        let hostIP = Self.localIP(forPeer: peerIP)
+    /// MIME type for the audio extensions the push feature accepts, or nil.
+    static func audioMime(forExtension ext: String) -> String? {
+        switch ext.lowercased() {
+        case "flac": return "audio/flac"
+        case "wav": return "audio/wav"
+        case "aif", "aiff": return "audio/aiff"
+        case "m4a", "alac", "aac": return "audio/mp4"
+        case "mp3": return "audio/mpeg"
+        case "ogg": return "audio/ogg"
+        default: return nil
+        }
+    }
+
+    /// Publishes a local audio file for the speaker at `peerIP` and returns its URL, or nil when the
+    /// file is missing or is not one of the supported audio types. The URL carries a random 128-bit
+    /// key, is answered only for that speaker and loopback, and stops working after `fileTTL`
+    /// without requests or after `revokeAllMedia()`.
+    func registerFile(url: URL, peerIP: String) -> String? {
         let ext = url.pathExtension.lowercased()
-        let mime: String
-        switch ext {
-        case "flac": mime = "audio/flac"
-        case "wav": mime = "audio/wav"
-        case "aif", "aiff": mime = "audio/aiff"
-        case "m4a", "alac", "aac": mime = "audio/mp4"
-        case "mp3": mime = "audio/mpeg"
-        case "ogg": mime = "audio/ogg"
-        default: mime = "application/octet-stream"
-        }
-        lock.lock()
-        counter += 1
-        let key = "track_\(counter).\(ext.isEmpty ? "wav" : ext)"
-        fileMap[key] = (url, mime)
-        if fileMap.count > 12 {
-            let sorted = fileMap.keys.sorted { a, b in
-                let na = Int(a.split(separator: "_").last?.split(separator: ".").first ?? "0") ?? 0
-                let nb = Int(b.split(separator: "_").last?.split(separator: ".").first ?? "0") ?? 0
-                return na < nb
-            }
-            for old in sorted.prefix(fileMap.count - 12) { fileMap.removeValue(forKey: old) }
-        }
-        lock.unlock()
+        guard let mime = Self.audioMime(forExtension: ext) else { return nil }
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else { return nil }
+        let hostIP = Self.localIP(forPeer: peerIP)
+        let key = addMedia(url: url.standardizedFileURL, data: nil, mime: mime, ttl: Self.fileTTL, peerIP: peerIP, ext: ext)
         return "http://\(hostIP):\(port)/\(key)"
     }
 
+    /// Publishes in-memory audio (chime, TTS) for the speaker at `peerIP`.
     func registerData(_ data: Data, peerIP: String, ext: String = "wav", mime: String = "audio/wav") -> String {
         let hostIP = Self.localIP(forPeer: peerIP)
+        let key = addMedia(url: nil, data: data, mime: mime, ttl: Self.dataTTL, peerIP: peerIP, ext: ext)
+        return "http://\(hostIP):\(port)/\(key)"
+    }
+
+    /// Stops serving everything registered so far (playback finished or was stopped).
+    func revokeAllMedia() {
         lock.lock()
-        counter += 1
-        let key = "mem_\(counter).\(ext)"
-        dataMap[key] = (data, mime)
-        if dataMap.count > 8 {
-            let sorted = dataMap.keys.sorted { a, b in
-                let na = Int(a.split(separator: "_").last?.split(separator: ".").first ?? "0") ?? 0
-                let nb = Int(b.split(separator: "_").last?.split(separator: ".").first ?? "0") ?? 0
-                return na < nb
-            }
-            for old in sorted.prefix(dataMap.count - 8) { dataMap.removeValue(forKey: old) }
+        media.removeAll()
+        lock.unlock()
+    }
+
+    private func addMedia(url: URL?, data: Data?, mime: String, ttl: TimeInterval, peerIP: String, ext: String) -> String {
+        // SystemRandomNumberGenerator is cryptographically secure on Apple platforms.
+        var rng = SystemRandomNumberGenerator()
+        var token = ""
+        for _ in 0..<16 {
+            token += String(format: "%02x", Int(UInt8.random(in: UInt8.min...UInt8.max, using: &rng)))
+        }
+        let safeExt = String(ext.lowercased().filter { $0.isASCII && ($0.isLetter || $0.isNumber) }.prefix(8))
+        let key = "media/\(token).\(safeExt.isEmpty ? "wav" : safeExt)"
+        let now = Date()
+        lock.lock()
+        mediaSeq += 1
+        media[key] = MediaEntry(url: url, data: data, mime: mime,
+                                peerIP: peerIP.trimmingCharacters(in: .whitespacesAndNewlines),
+                                seq: mediaSeq, ttl: ttl, expires: now.addingTimeInterval(ttl))
+        for (k, e) in media where e.expires <= now { media.removeValue(forKey: k) }
+        for wantFile in [true, false] {
+            let cap = wantFile ? Self.maxFileEntries : Self.maxDataEntries
+            let newestFirst = media.filter { ($0.value.url != nil) == wantFile }
+                .sorted { $0.value.seq > $1.value.seq }
+                .map { $0.key }
+            for old in newestFirst.dropFirst(cap) { media.removeValue(forKey: old) }
         }
         lock.unlock()
-        return "http://\(hostIP):\(port)/\(key)"
+        return key
+    }
+
+    /// Looks up a media key for a request from `remoteIP`. Returns nil (served as 404) for unknown or
+    /// expired keys and for any client other than loopback or the speaker the entry was registered
+    /// for. A successful lookup extends the entry's lifetime, so long playback keeps working.
+    private func lookupMedia(_ key: String, remoteIP: String, isLoopback: Bool) -> MediaEntry? {
+        let now = Date()
+        lock.lock()
+        defer { lock.unlock() }
+        guard var entry = media[key] else { return nil }
+        if entry.expires <= now {
+            media.removeValue(forKey: key)
+            return nil
+        }
+        guard isLoopback || (!entry.peerIP.isEmpty && remoteIP == entry.peerIP) else { return nil }
+        entry.expires = now.addingTimeInterval(entry.ttl)
+        media[key] = entry
+        return entry
     }
 
     private func serveLoop() {
@@ -614,10 +667,9 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
             }
         }
 
-        lock.lock()
-        let fileEntry = fileMap[key]
-        let memEntry = dataMap[key]
-        lock.unlock()
+        let mediaEntry = lookupMedia(key, remoteIP: remoteIP, isLoopback: isLoopback)
+        let fileEntry: (url: URL, mime: String)? = mediaEntry.flatMap { e in e.url.map { (url: $0, mime: e.mime) } }
+        let memEntry: (data: Data, mime: String)? = mediaEntry.flatMap { e in e.data.map { (data: $0, mime: e.mime) } }
 
         if let mem = memEntry {
             let total = mem.data.count
@@ -2090,7 +2142,10 @@ final class BeamViewModel: ObservableObject {
             pushStatusNote = "File not found"
             return
         }
-        let streamURL = streamServer.registerFile(url: url, peerIP: ip)
+        guard let streamURL = streamServer.registerFile(url: url, peerIP: ip) else {
+            pushStatusNote = "Unsupported file type (FLAC/WAV/AIFF/M4A/MP3/OGG only)"
+            return
+        }
         let title = url.deletingPathExtension().lastPathComponent
         let ext = url.pathExtension.uppercased()
         pushedTitle = title
@@ -2208,6 +2263,7 @@ final class BeamViewModel: ObservableObject {
     func returnToOpticalTV() {
         pushReturnWatcher?.invalidate()
         pushReturnWatcher = nil
+        streamServer.revokeAllMedia()
         isPushActive = false
         pushStatusNote = "Returned to Optical TV"
         sendAsync { [weak self] c in

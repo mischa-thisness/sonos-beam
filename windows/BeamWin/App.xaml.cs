@@ -295,7 +295,7 @@ public partial class App : System.Windows.Application
             using var srv = new LocalLosslessStreamServer(0);
             srv.Start();
             var url = srv.RegisterData(chime, "127.0.0.1");
-            var localUrl = $"http://127.0.0.1:{srv.Port}/{url.Split('/').Last()}";
+            var localUrl = $"http://127.0.0.1:{srv.Port}{new Uri(url).AbsolutePath}";
             using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(5) };
             var fetched = http.GetByteArrayAsync(localUrl).GetAwaiter().GetResult();
 
@@ -303,6 +303,13 @@ public partial class App : System.Windows.Application
             rangeReq.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(0, 43);
             using var rangeResp = http.Send(rangeReq);
             var rangeBytes = rangeResp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult();
+
+            // Media keys must be unguessable, non-audio files must be refused, and revoked media must 404.
+            bool keyIsRandom = System.Text.RegularExpressions.Regex.IsMatch(new Uri(url).AbsolutePath, "^/media/[0-9a-f]{32}\\.wav$");
+            using var legacyResp = http.GetAsync($"http://127.0.0.1:{srv.Port}/mem_1.wav").GetAwaiter().GetResult();
+            bool nonAudioRejected = srv.RegisterFile(Environment.ProcessPath ?? "BeamWin.exe", "127.0.0.1") == null;
+            srv.RevokeAllMedia();
+            using var revokedResp = http.GetAsync(localUrl).GetAwaiter().GetResult();
 
             using var vm = new BeamViewModel(System.Windows.Application.Current.Dispatcher, startLinkEngine: false);
             var win = new BeamWindow(vm);
@@ -323,6 +330,10 @@ public partial class App : System.Windows.Application
                 registered_url = url,
                 stream_roundtrip_match = fetched.Length == chime.Length,
                 range_206_ok = rangeResp.StatusCode == System.Net.HttpStatusCode.PartialContent && rangeBytes.Length == 44,
+                media_key_random = keyIsRandom,
+                counter_url_404 = legacyResp.StatusCode == System.Net.HttpStatusCode.NotFound,
+                non_audio_rejected = nonAudioRejected,
+                revoked_url_404 = revokedResp.StatusCode == System.Net.HttpStatusCode.NotFound,
                 xaml_window_loaded = true,
                 tray_icon_size = $"{icon.Width}x{icon.Height}"
             };

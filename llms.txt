@@ -19,7 +19,7 @@
 - `beam_audio_route`: Switch desktop output (`beam`/`headphones`/`speakers`/name), Optical TV, keep-alive, ungroup
 - `beam_link`: Dual-PC UDP PCM roles (`auto`/`host`/`client`/`off`), `swap`, `follow`/`spdif`, `pull_to_headphones`, peer gain/buffer
 - `beam_android_audio`: Android/Pixel 48 kHz raw-PCM mixer (`start`/`beam`/`stop`/`toggle`/gain/mute/buffer/dup)
-- `beam_announce`: Harmonic `chime`, native `tts` voice announcement, or lossless `push_file` (auto-returns to Optical TV)
+- `beam_announce`: Harmonic `chime` or native `tts` voice announcement (auto-returns to Optical TV); local file push is GUI/CLI only, not available to agents
 - `beam_hardware`: LED, touch button lock, IR repeater/LED, TV autoplay, sleep timer, rename, sleep auto-mute, volume keys
 - `beam_scene`: 1-call macros (`cinema`, `music`, `late_night`, `focus_headphones`, `meeting_mute`, `stealth_hardware`, `tv_reset`)
 

@@ -74,7 +74,7 @@ Windows native (zero Python required):
 | `beam_audio_route` | No | Switch desktop output (`beam`/`headphones`/`speakers`/device), Optical TV, keep-alive, ungroup |
 | `beam_link` | No | Dual-PC BeamLink roles (`auto`/`host`/`client`/`off`), `swap`, `follow`/`spdif`, `pull_to_headphones`, peer gain/buffer |
 | `beam_android_audio` | No | Android/Pixel 48 kHz raw-PCM mixer (`start`/`beam`/`stop`/`toggle`/gain/mute/buffer/dup) |
-| `beam_announce` | No | Harmonic `chime`, native `tts` speech announcements, or lossless `push_file` (with auto-return to Optical TV) |
+| `beam_announce` | No | Harmonic `chime` or native `tts` speech announcements (with auto-return to Optical TV). Local file push is GUI/CLI only |
 | `beam_hardware` | No | Status LED, button lock, IR repeater/LED, TV autoplay, sleep timer, room rename, sleep auto-mute, volume keys |
 | `beam_scene` | No | 1-call macros: `cinema`, `music`, `late_night`, `focus_headphones`, `meeting_mute`, `stealth_hardware`, `tv_reset` |
 
