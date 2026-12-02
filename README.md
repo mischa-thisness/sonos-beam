@@ -259,6 +259,7 @@ Both `Beam.app` and `BeamWin` share the exact same config schema at `~/.config/s
 
 1. **Single-PC Sonos Control (Zero Config):** On first launch with an empty `beam_ip`, both apps automatically discover your Sonos Beam on the local LAN via SSDP + TCP `:1400` scan and save `beam_ip`, `beam_rincon`, `beam_room`, and `beam_model`. You can also click the IP subtitle in the header (or run `--set-ip <ip>`) to pin an IP manually.
    Once `beam_rincon` is set, automatic rediscovery (speaker offline, Rescan, `sonos-beam discover`, `beam_discover` without `pin`) only follows that same speaker to a new IP; it never switches to another Sonos room that happens to answer while the Beam is unplugged. To switch speakers, pin an IP, run `sonos-beam discover --pin`, or call `beam_discover` with `pin: true` (`pin: false` / `discover --list` only lists).
+   While the speaker is offline, automatic retries use SSDP only and back off (BeamWin: 20 s, 1 min, 5 min, then every 15 min; Beam.app: 15 s doubling up to 10 min); a network change or the speaker coming back resets the backoff. The TCP `:1400` subnet sweep runs only on an explicit Rescan or on first launch with no speaker configured.
 2. **Dual-PC BeamLink Setup:** Add the other computer's IP address(es) on both machines:
    ```json
    {

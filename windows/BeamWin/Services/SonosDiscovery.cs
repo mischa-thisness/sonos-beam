@@ -90,7 +90,14 @@ public static class SonosDiscovery
         return (ip.Length > 0 ? found.FirstOrDefault(d => d.Ip == ip) : null) ?? found[0];
     }
 
-    public static async Task<List<DiscoveredSonos>> DiscoverAsync(string? cachedIp = null, CancellationToken ct = default)
+    /// <summary>
+    /// Finds Sonos speakers: a probe of <paramref name="cachedIp"/>, SSDP on every LAN NIC and, when
+    /// nothing answered and <paramref name="subnetSweep"/> is true, a TCP :1400 sweep of up to a /22
+    /// per NIC. Automatic offline retries pass subnetSweep=false; the sweep is for an explicit Rescan
+    /// and for first run.
+    /// </summary>
+    public static async Task<List<DiscoveredSonos>> DiscoverAsync(string? cachedIp = null, CancellationToken ct = default,
+        bool subnetSweep = true)
     {
         var candidateIps = new ConcurrentDictionary<string, byte>();
 
@@ -142,7 +149,7 @@ public static class SonosDiscovery
         })).ConfigureAwait(false);
 
         // 3. Fallback parallel TCP:1400 subnet scan if SSDP found nothing (handles direct Ethernet & multicast-filtered Wi-Fi)
-        if (candidateIps.IsEmpty && ifaces.Count > 0)
+        if (subnetSweep && candidateIps.IsEmpty && ifaces.Count > 0)
         {
             var scanTargets = new List<string>();
             foreach (var (_, localIp, mask) in ifaces)

@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.IO;
+using System.Net.NetworkInformation;
 using System.Runtime.CompilerServices;
 using System.Windows;
 using System.Windows.Media;
@@ -58,6 +59,11 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
     private CancellationTokenSource? _trebleDebounce;
     private CancellationTokenSource? _heightDebounce;
     private DateTime _lastAutoDiscover = DateTime.MinValue;
+    /// <summary>
+    /// Discovery attempts since the speaker was last online, the network last changed, or the user
+    /// last asked for a Rescan. Drives <see cref="AutoDiscoverDelay"/>. UI thread only.
+    /// </summary>
+    private int _autoDiscoverAttempts;
     private DateTime _lastUserAdjustUtc = DateTime.MinValue;
     private bool _isDiscovering;
     private int _isRefreshing;
@@ -1057,6 +1063,8 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
 
         SystemEvents.PowerModeChanged += OnPowerModeChanged;
         SystemEvents.SessionSwitch += OnSessionSwitch;
+        NetworkChange.NetworkAddressChanged += OnNetworkChanged;
+        NetworkChange.NetworkAvailabilityChanged += OnNetworkAvailabilityChanged;
 
         _pollTimer = new DispatcherTimer(DispatcherPriority.Background, _dispatcher)
         {
@@ -1527,6 +1535,14 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
         ApplyPixelSnapshot(PixelAudioEngine.GetSnapshot(), force: true);
     }
 
+    // A new network (other Wi-Fi, cable plugged in, VPN up) is the one event that makes an
+    // immediate rediscovery worthwhile, so it resets the offline backoff.
+    private void OnNetworkChanged(object? sender, EventArgs e) =>
+        _dispatcher.BeginInvoke(() => _autoDiscoverAttempts = 0);
+
+    private void OnNetworkAvailabilityChanged(object? sender, NetworkAvailabilityEventArgs e) =>
+        OnNetworkChanged(sender, e);
+
     private void OnSessionSwitch(object? sender, SessionSwitchEventArgs e)
     {
         if (e.Reason == SessionSwitchReason.SessionLock)
@@ -1620,6 +1636,7 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
                     Online = snap.Online;
                     if (snap.Online)
                     {
+                        _autoDiscoverAttempts = 0;
                         if (!string.IsNullOrWhiteSpace(snap.Rincon) && snap.Rincon != Client.Rincon)
                         {
                             Client.Rincon = snap.Rincon;
@@ -1688,16 +1705,39 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
         }
     }
 
+    /// <summary>
+    /// Wait before the next automatic discovery after <paramref name="attempts"/> attempts without
+    /// finding the speaker: none for the first, then 20 s, 1 min, 5 min, and 15 min from then on.
+    /// </summary>
+    public static TimeSpan AutoDiscoverDelay(int attempts) => attempts switch
+    {
+        <= 0 => TimeSpan.Zero,
+        1 => TimeSpan.FromSeconds(20),
+        2 => TimeSpan.FromMinutes(1),
+        3 => TimeSpan.FromMinutes(5),
+        _ => TimeSpan.FromMinutes(15),
+    };
+
+    /// <summary>
+    /// <paramref name="force"/> is the explicit Rescan (tray menu, header button): it runs at once,
+    /// resets the backoff and may fall back to the TCP :1400 subnet sweep. Automatic calls (speaker
+    /// offline during a poll) back off exponentially and use SSDP only, so an unplugged Beam or a
+    /// laptop away from home no longer sweeps up to a /22 every 20 s. The one automatic sweep left
+    /// is the first attempt while no speaker IP is configured at all (zero-config first launch).
+    /// Must be called on the UI thread.
+    /// </summary>
     public async Task DiscoverSpeakerAsync(bool force)
     {
         if (_isDiscovering) return;
-        if (!force && (DateTime.UtcNow - _lastAutoDiscover).TotalSeconds < 20) return;
+        if (!force && DateTime.UtcNow - _lastAutoDiscover < AutoDiscoverDelay(_autoDiscoverAttempts)) return;
 
+        bool sweepAllowed = force || (string.IsNullOrWhiteSpace(Ip) && _autoDiscoverAttempts == 0);
+        _autoDiscoverAttempts = force ? 1 : Math.Min(_autoDiscoverAttempts + 1, 64);
         _isDiscovering = true;
         _lastAutoDiscover = DateTime.UtcNow;
         try
         {
-            var found = await SonosDiscovery.DiscoverAsync(Ip).ConfigureAwait(false);
+            var found = await SonosDiscovery.DiscoverAsync(Ip, subnetSweep: sweepAllowed).ConfigureAwait(false);
             // Follow the configured speaker (by RINCON) to a new IP; never adopt another room
             // just because it answered while the Beam is unplugged. Only first run (no RINCON yet)
             // pins the best match. Switching speakers is an explicit action (IP field, agent pin).
@@ -2245,6 +2285,8 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
     {
         SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         SystemEvents.SessionSwitch -= OnSessionSwitch;
+        NetworkChange.NetworkAddressChanged -= OnNetworkChanged;
+        NetworkChange.NetworkAvailabilityChanged -= OnNetworkAvailabilityChanged;
         _pollTimer.Stop();
         _meterTimer.Stop();
         StopPushWatcher();
