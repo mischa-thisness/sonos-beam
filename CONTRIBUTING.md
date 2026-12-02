@@ -19,6 +19,7 @@ Requires macOS 14+ (Apple Silicon), Xcode Command Line Tools (`swiftc`), and Pyt
 cd macos/BeamApp
 ./build.sh
 ```
+Older toolchains (macOS 14, or macOS 15 with pre-26 Command Line Tools) build the panel with the `NSVisualEffectView` vibrancy background; the macOS 26 Liquid Glass panel (`NSGlassEffectView`) is compiled in only with Xcode 26 / Swift 6.2 or newer. Wrap any other macOS 26-only API in `#if compiler(>=6.2)` as well as `#available`, since `#available` alone does not hide a symbol the SDK lacks.
 
 ### Android (`android/BeamPixel`)
 Requires Android SDK (API 35), JDK 17+, Gradle, and `adb`:

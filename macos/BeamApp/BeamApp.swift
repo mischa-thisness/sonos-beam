@@ -3892,12 +3892,23 @@ final class BeamAppDelegate: NSObject, NSApplicationDelegate {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         panel.hidesOnDeactivate = false
 
-        let container: NSView
+        // NSGlassEffectView exists only in the macOS 26 SDK (Xcode 26 / Swift 6.2).
+        // `#available` is a runtime check and does not hide a symbol the SDK lacks,
+        // so the glass path is also gated at compile time; older toolchains (the
+        // documented macOS 14 / pre-26 Command Line Tools build) use the vibrancy fallback.
+        var glassContainer: NSView? = nil
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             let glass = NSGlassEffectView(frame: NSRect(x: 0, y: 0, width: 352, height: 420))
             glass.cornerRadius = 16
             hostingView.frame = glass.bounds
             glass.contentView = hostingView
+            glassContainer = glass
+        }
+        #endif
+
+        let container: NSView
+        if let glass = glassContainer {
             container = glass
         } else {
             let vfx = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: 352, height: 420))
