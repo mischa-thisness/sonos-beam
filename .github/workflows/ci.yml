@@ -104,6 +104,94 @@ jobs:
           $env:BEAMWIN_EXE = (Resolve-Path windows/BeamWin/bin/Release/net8.0-windows/BeamWin.exe).Path
           python -m unittest discover -s tests -v
 
+      - name: BeamWin --smoke-test (media server, chime/TTS, XAML window; no speaker needed)
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $report = Join-Path ([IO.Path]::GetTempPath()) "beamwin-smoketest.json"
+          Remove-Item $report -ErrorAction SilentlyContinue
+          Start-Process -FilePath (Resolve-Path windows/BeamWin/bin/Release/net8.0-windows/BeamWin.exe).Path -ArgumentList "--smoke-test" -Wait
+          if (-not (Test-Path $report)) { throw "smoke test wrote no report" }
+          Get-Content $report -Raw
+          $r = Get-Content $report -Raw | ConvertFrom-Json
+          foreach ($k in "ok", "stream_roundtrip_match", "range_206_ok", "media_key_random", "counter_url_404", "non_audio_rejected", "revoked_url_404", "xaml_window_loaded") {
+            if ($r.$k -ne $true) { throw "smoke test check failed: $k" }
+          }
+
+      # No .NET test project exists yet; add `dotnet test` here when one lands.
+
+  macos-build:
+    name: macOS build (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # macos-14 and macos-15 ship pre-26 SDKs (the documented minimum toolchains);
+        # macos-26 compiles the Liquid Glass path.
+        os: [macos-14, macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          sw_vers
+          xcrun --show-sdk-version
+          swiftc --version
+
+      - name: Compile Beam.app sources (no install, no signing)
+        run: BEAM_OUT="$RUNNER_TEMP/Beam" macos/BeamApp/build.sh --no-install
+
+      - name: Compile measure_latency.swift
+        run: swiftc -O macos/cli/measure_latency.swift -o "$RUNNER_TEMP/measure_latency"
+
+      - name: Compile spdif_keepalive.c (warnings are errors)
+        run: |
+          clang -O2 -Wall -Wextra -Werror \
+            -framework CoreAudio -framework AudioToolbox -framework CoreFoundation \
+            macos/cli/spdif_keepalive.c -o "$RUNNER_TEMP/sonos-spdif-keepalive"
+
+  android-build:
+    name: Android BeamPixel (unit tests, assemble, lint)
+    runs-on: ubuntu-latest
+    env:
+      # AGP 8.5.x needs Gradle 8.7+. No wrapper is committed yet; keep this in step
+      # with gradle/wrapper/gradle-wrapper.properties once one is added.
+      GRADLE_VERSION: "8.7"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+
+      - name: Unit tests and debug APK
+        working-directory: android/BeamPixel
+        run: |
+          if [ -x ./gradlew ]; then GRADLE=./gradlew; else GRADLE=gradle; fi
+          "$GRADLE" --no-daemon --stacktrace testDebugUnitTest assembleDebug
+
+      - name: Android lint (report only until lint findings are triaged)
+        working-directory: android/BeamPixel
+        continue-on-error: true
+        run: |
+          if [ -x ./gradlew ]; then GRADLE=./gradlew; else GRADLE=gradle; fi
+          "$GRADLE" --no-daemon lintDebug
+
+      - name: Upload unit test and lint reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: beampixel-reports
+          path: |
+            android/BeamPixel/app/build/reports/
+            android/BeamPixel/app/build/test-results/
+          if-no-files-found: ignore
+
   macos-config-store:
     name: macOS BeamConfigStore (Swift) config tests
     runs-on: macos-latest

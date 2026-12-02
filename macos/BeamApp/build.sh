@@ -1,10 +1,19 @@
 #!/usr/bin/env bash
+# Usage: ./build.sh               compile, install to /Applications/Beam.app and ad-hoc sign
+#        ./build.sh --no-install  compile only (CI); output path from $BEAM_OUT (default ./Beam)
 set -euo pipefail
+
+INSTALL=1
+case "${1:-}" in
+  "") ;;
+  --no-install) INSTALL=0 ;;
+  *) echo "Usage: $0 [--no-install]" >&2; exit 2 ;;
+esac
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_BUNDLE="/Applications/Beam.app"
 SDK_PATH="$(xcrun --show-sdk-path)"
-OUT_BIN="${DIR}/Beam"
+OUT_BIN="${BEAM_OUT:-${DIR}/Beam}"
 
 echo "==> 1. Compiling native arm64 Beam.app..."
 swiftc -O -whole-module-optimization \
@@ -19,6 +28,11 @@ swiftc -O -whole-module-optimization \
   "${DIR}/BeamTrayIconRenderer.swift" \
   "${DIR}/BeamApp.swift" \
   -o "$OUT_BIN"
+
+if [[ "$INSTALL" -eq 0 ]]; then
+  echo "==> Compiled ${OUT_BIN} (install skipped)."
+  exit 0
+fi
 
 echo "==> 2. Installing & signing ${APP_BUNDLE}..."
 pkill -x Beam 2>/dev/null || true

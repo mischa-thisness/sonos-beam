@@ -22,7 +22,7 @@ cd macos/BeamApp
 Older toolchains (macOS 14, or macOS 15 with pre-26 Command Line Tools) build the panel with the `NSVisualEffectView` vibrancy background; the macOS 26 Liquid Glass panel (`NSGlassEffectView`) is compiled in only with Xcode 26 / Swift 6.2 or newer. Wrap any other macOS 26-only API in `#if compiler(>=6.2)` as well as `#available`, since `#available` alone does not hide a symbol the SDK lacks.
 
 ### Android (`android/BeamPixel`)
-Requires Android SDK (API 35), JDK 17+, Gradle, and `adb`:
+Requires Android SDK (API 35), JDK 17+, Gradle 8.7+ (AGP 8.5), and `adb`:
 ```bash
 ./android/install.sh
 ```
@@ -44,6 +44,7 @@ python3 mcp/sonos_beam_mcp.py --self-test
 
 1. Confirm `dotnet build windows/BeamWin/BeamWin.csproj -c Release` succeeds with 0 errors (when editing C#).
 2. Confirm `macos/BeamApp/build.sh` succeeds on macOS 14+ (when editing Swift).
+   `./build.sh --no-install` compiles without touching `/Applications` (set `BEAM_OUT` to choose the output path). CI compiles the Swift app, `measure_latency.swift` and `spdif_keepalive.c` on macOS 14, 15 and 26 runners, and runs the Android unit tests plus `assembleDebug`; for Android changes run `gradle -p android/BeamPixel testDebugUnitTest assembleDebug` locally too.
 3. Run `python3 -m py_compile mcp/sonos_beam_mcp.py macos/cli/sonos-beam`, `python3 mcp/sonos_beam_mcp.py --self-test` and `python3 -m unittest discover -s tests` (config tests; they use temporary paths via `SONOS_BEAM_CONFIG`, set `BEAMWIN_EXE` to include the built `BeamWin.exe`) and verify exit code `0`.
 4. Confirm no personal hostnames, IPs, serials, UDNs, hardcoded user paths, or tokens appear in `git diff`.
 5. Update `README.md`, `mcp/README.md`, `llms.txt`, `config/config.schema.json`, and `config/config.example.json` if adding tools, endpoints, or configuration fields.
