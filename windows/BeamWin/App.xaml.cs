@@ -70,6 +70,14 @@ public partial class App : System.Windows.Application
         _singleInstanceMutex = new Mutex(true, MutexName, out bool createdNew);
         if (!createdNew)
         {
+            // An elevated second instance is most likely the legacy \BeamWin-Tray task losing the
+            // race to the HKCU Run entry. The running instance cannot delete that task without
+            // admin rights, so use this one's rights now; otherwise the task would keep starting
+            // this user-writable exe elevated at every logon.
+            if (BeamConfig.IsElevated())
+            {
+                try { BeamConfig.MigrateLegacyElevatedAutostart(); } catch { }
+            }
             try
             {
                 using var existing = EventWaitHandle.OpenExisting(WakeEventName);
