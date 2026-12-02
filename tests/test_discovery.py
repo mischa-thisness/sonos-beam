@@ -163,7 +163,7 @@ class SweepTests(CliDiscoveryCase):
 
 DEN = speaker("192.0.2.50", "Den", "Sonos Beam", "RINCON_000E58A1B2C301400")
 DEN_MOVED = speaker("192.0.2.77", "Den", "Sonos Beam", "RINCON_000E58A1B2C301400")
-KITCHEN = speaker("192.0.2.60", "Kitchen", "Sonos One", "RINCON_000E58A1B2C401400")
+KITCHEN = speaker("192.0.2.60", "Kitchen", "Sonos One", "RINCON_PLACEHOLDER_KITCHEN")
 
 
 class SpeakerSelectionTests(unittest.TestCase):
