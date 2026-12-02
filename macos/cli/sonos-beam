@@ -762,6 +762,35 @@ def discover_sonos_speakers(subnet_override: str | None = None, quick: bool = Fa
     return speakers
 
 
+def select_speaker(speakers: list[dict], configured_rincon: str | None = None,
+                   configured_ip: str | None = None, pin: bool = False) -> dict | None:
+    """
+    Pick the speaker a discovery run may write into config.json, or None to leave config alone.
+
+    - pin=True (explicit `discover --pin`): the best-ranked speaker found.
+    - A speaker is configured (beam_rincon set): only that same speaker, so discovery can follow
+      it to a new IP but never switches to another room while it is offline.
+    - Nothing configured yet (first run): the speaker at beam_ip if one answered there, otherwise
+      the best-ranked one.
+    """
+    if not speakers:
+        return None
+    if pin:
+        return speakers[0]
+    want = (configured_rincon or "").strip().lower()
+    if want:
+        for s in speakers:
+            if str(s.get("rincon") or "").strip().lower() == want:
+                return s
+        return None
+    ip = (configured_ip or "").strip()
+    if ip:
+        for s in speakers:
+            if s.get("ip") == ip:
+                return s
+    return speakers[0]
+
+
 def resolve_beam(explicit_ip: str | None = None, allow_scan: bool = True) -> dict | None:
     cfg = load_config()
     if explicit_ip:
@@ -781,9 +810,11 @@ def resolve_beam(explicit_ip: str | None = None, allow_scan: bool = True) -> dic
     if not allow_scan:
         return None
 
+    # The cached address did not answer: look for the configured speaker (it may have a new
+    # DHCP lease). Another Sonos speaker is never adopted in its place.
     speakers = discover_sonos_speakers(quick=False)
-    if speakers:
-        beam = speakers[0]
+    beam = select_speaker(speakers, cfg.get("beam_rincon"), cached_ip)
+    if beam:
         update_config({"beam_ip": beam["ip"], "beam_rincon": beam["rincon"],
                        "beam_room": beam["room"], "beam_model": beam["model"]})
         return beam
@@ -1229,7 +1260,16 @@ def main():
 
     sub.add_parser("ungroup", help="Ungroup Sonos Beam to remove multi-room delay")
 
-    p_disc = sub.add_parser("discover", help="Discover Sonos speakers on LAN")
+    p_disc = sub.add_parser(
+        "discover",
+        help="List Sonos speakers on the LAN; follows the configured speaker to a new IP, pins one on first run",
+        description="Lists the Sonos speakers found on the LAN. If a speaker is already configured "
+                    "(beam_rincon), only its address is refreshed; another speaker is never selected "
+                    "automatically. If none is configured yet, the best match is pinned.")
+    p_disc_save = p_disc.add_mutually_exclusive_group()
+    p_disc_save.add_argument("--pin", action="store_true",
+                             help="Pin the best-ranked speaker found, replacing the configured one")
+    p_disc_save.add_argument("--list", action="store_true", help="List only; never write config.json")
     p_disc.add_argument("--subnet", help="Optional CIDR subnet, e.g. 192.168.1.0/24")
     p_disc.add_argument("--quick", action="store_true",
                         help="SSDP only: skip the TCP :1400 subnet sweep that normally runs when SSDP finds nothing")
@@ -1300,17 +1340,31 @@ def main():
         return
 
     if cmd == "discover":
+        cfg_disc = load_config()
+        configured = str(cfg_disc.get("beam_rincon") or "").strip()
         speakers = discover_sonos_speakers(subnet_override=args.subnet, quick=args.quick)
-        if speakers:
-            update_config({"beam_ip": speakers[0]["ip"], "beam_rincon": speakers[0]["rincon"],
-                           "beam_room": speakers[0]["room"], "beam_model": speakers[0]["model"]})
+        chosen = None if args.list else select_speaker(
+            speakers, configured, str(cfg_disc.get("beam_ip") or ""), pin=args.pin)
+        pinned = None
+        if chosen and update_config({"beam_ip": chosen["ip"], "beam_rincon": chosen["rincon"],
+                                     "beam_room": chosen["room"], "beam_model": chosen["model"]}):
+            pinned = chosen
+        configured_found = any(str(s.get("rincon") or "").strip().lower() == configured.lower()
+                               for s in speakers) if configured else None
         lines = [f"Found {len(speakers)} Sonos speaker(s):"] + [
-            f"  • {s['room']} ({s['model']}) — {s['ip']} [{s['rincon']}]" for s in speakers
+            f"  {'✓' if s is pinned else '•'} {s['room']} ({s['model']}) — {s['ip']} [{s['rincon']}]" for s in speakers
         ]
         if not speakers:
             lines.append("  No Sonos speakers responded on port 1400/SSDP on this LAN.")
             lines.append("  Check that the Beam is powered on and joined to the same Wi-Fi/Ethernet subnet.")
-        emit({"speakers": speakers}, lines)
+        elif pinned:
+            lines.append(f"Using {pinned['room']} at {pinned['ip']}.")
+        elif chosen:
+            lines.append("✗ config.json could not be written; nothing was changed.")
+        elif configured and not configured_found and not args.list:
+            lines.append("The configured speaker did not answer, so the config was left unchanged.")
+            lines.append("To switch to another speaker run `sonos-beam discover --pin` or `sonos-beam set-ip <ip>`.")
+        emit({"speakers": speakers, "pinned": pinned, "configured_speaker_found": configured_found}, lines)
         return
 
     if cmd == "set-ip":

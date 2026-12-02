@@ -501,10 +501,19 @@ final class BeamAgentServer: @unchecked Sendable {
             return (true, ["ok": true, "pinned": ["ip": setIp, "room": room, "rincon": rincon]])
         }
 
-        // Run CLI discovery synchronously so agent receives real discovered speaker info
+        // Run CLI discovery synchronously so agent receives real discovered speaker info.
+        // pin omitted: the CLI only follows the configured speaker (beam_rincon) to a new IP, or
+        // pins the best match on first run. pin=true replaces the configured speaker with the
+        // best-ranked one; pin=false lists without touching config.json.
+        var discoverArgs = ["--json", "discover"]
+        switch Self.boolArg(args, "pin") {
+        case .some(true): discoverArgs.append("--pin")
+        case .some(false): discoverArgs.append("--list")
+        case .none: break
+        }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: MacAudioHelper.cliBin)
-        p.arguments = ["--json", "discover"]
+        p.arguments = discoverArgs
         let outPipe = Pipe()
         p.standardOutput = outPipe
         p.standardError = Pipe()
@@ -1254,7 +1263,7 @@ final class BeamAgentServer: @unchecked Sendable {
         makeTool("beam_discover", title: "Discover or Pin Sonos Beam",
                  description: "Scan the local LAN via SSDP and TCP :1400 for Sonos speakers, or pin a speaker manually via set_ip.",
                  properties: [
-                     "pin": prop("boolean", "Automatically pin the first discovered Sonos soundbar into config.json (default true)."),
+                     "pin": prop("boolean", "true: pin the best-ranked speaker found, replacing the configured one. false: list only. Omitted: only the configured speaker is followed to a new IP (the best match is pinned on first run)."),
                      "set_ip": prop("string", "Optional IPv4 address to verify and pin directly."),
                  ]),
         makeTool("beam_volume", title: "Control Volume & Mute",

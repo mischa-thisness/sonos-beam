@@ -68,7 +68,7 @@ Windows native (zero Python required):
 | Tool | Read-Only | What It Controls |
 |---|---|---|
 | `beam_status` | Yes | Complete live snapshot: Sonos + OS audio outputs + BeamLink + Android + safety caps |
-| `beam_discover` | No | SSDP + LAN scan for Sonos speakers, or pin a speaker via `set_ip` |
+| `beam_discover` | No | SSDP + LAN scan for Sonos speakers, or pin a speaker via `set_ip`. Without `pin` only the configured speaker (`beam_rincon`) is followed to a new IP; `pin: true` pins the best match, `pin: false` only lists |
 | `beam_volume` | No | Context-aware (`active` / `beam` / `local`) get/set/step/ramp/mute (enforces `agent_max_volume`) |
 | `beam_eq_and_dsp` | No | Presets (`flat`, `music`, `cinema`, `night`, `voice`) or batch Bass/Treble/Height/Dialog/Loudness/Night/Speech |
 | `beam_audio_route` | No | Switch desktop output (`beam`/`headphones`/`speakers`/device), Optical TV, keep-alive, ungroup |

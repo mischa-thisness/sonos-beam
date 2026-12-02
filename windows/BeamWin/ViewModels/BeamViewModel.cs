@@ -1698,9 +1698,14 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
         try
         {
             var found = await SonosDiscovery.DiscoverAsync(Ip).ConfigureAwait(false);
-            if (found.Count > 0)
+            // Follow the configured speaker (by RINCON) to a new IP; never adopt another room
+            // just because it answered while the Beam is unplugged. Only first run (no RINCON yet)
+            // pins the best match. Switching speakers is an explicit action (IP field, agent pin).
+            var cfg = BeamConfig.Load();
+            var configuredRincon = string.IsNullOrWhiteSpace(cfg.BeamRincon) ? Client.Rincon : cfg.BeamRincon;
+            var beam = SonosDiscovery.SelectSpeaker(found, configuredRincon, cfg.BeamIp);
+            if (beam != null)
             {
-                var beam = found[0];
                 BeamConfig.Update(c =>
                 {
                     c.BeamIp = beam.Ip;

@@ -419,10 +419,14 @@ public sealed class BeamAgentServer
                 }
 
                 var found = await SonosDiscovery.DiscoverAsync(_vm.Ip).ConfigureAwait(false);
-                bool pin = GetBool(args, "pin", true);
-                if (pin && found.Count > 0)
+                // pin true: best-ranked speaker replaces the configured one. pin false: list only.
+                // pin omitted: only the configured speaker (RINCON) is followed to a new IP.
+                bool? pinArg = GetNullableBool(args, "pin");
+                var cfgNow = BeamConfig.Load();
+                var first = SonosDiscovery.SelectSpeaker(found,
+                    string.IsNullOrWhiteSpace(cfgNow.BeamRincon) ? _vm.Client.Rincon : cfgNow.BeamRincon, cfgNow.BeamIp, pinArg);
+                if (first != null)
                 {
-                    var first = found[0];
                     BeamConfig.Update(c =>
                     {
                         c.BeamIp = first.Ip;
@@ -438,9 +442,13 @@ public sealed class BeamAgentServer
                 {
                     ok = true,
                     count = found.Count,
-                    pinned = pin && found.Count > 0 ? found[0] : null,
+                    pinned = first,
                     speakers = found,
-                    hint = found.Count == 0 ? "No Sonos speakers answered SSDP/LAN scan. Pass set_ip manually if speaker is on another VLAN." : null
+                    hint = found.Count == 0
+                        ? "No Sonos speakers answered SSDP/LAN scan. Pass set_ip manually if speaker is on another VLAN."
+                        : first == null && pinArg == null
+                            ? "The configured speaker did not answer; other Sonos speakers did. Nothing was changed. Pass pin=true or set_ip to switch to another speaker."
+                            : null
                 });
             }
 
@@ -1294,7 +1302,7 @@ public sealed class BeamAgentServer
                 "Scan the local LAN via SSDP and TCP :1400 for Sonos speakers, or pin a speaker manually via set_ip.",
                 new JsonObject
                 {
-                    ["pin"] = Prop("boolean", "Automatically pin the first discovered Sonos soundbar into config.json (default true)."),
+                    ["pin"] = Prop("boolean", "true: pin the best-ranked speaker found, replacing the configured one. false: list only. Omitted: only the configured speaker is followed to a new IP (the best match is pinned on first run)."),
                     ["set_ip"] = Prop("string", "Optional IPv4 address to verify and pin directly.")
                 },
                 null, readOnly: false, idempotent: true),
@@ -1637,11 +1645,12 @@ public sealed class BeamAgentServer
         if (name == "beam_discover")
         {
             var found = await SonosDiscovery.DiscoverAsync(cfg.BeamIp).ConfigureAwait(false);
-            if (GetBool(args, "pin", true) && found.Count > 0)
+            var chosen = SonosDiscovery.SelectSpeaker(found, cfg.BeamRincon, cfg.BeamIp, GetNullableBool(args, "pin"));
+            if (chosen != null)
             {
-                BeamConfig.Update(c => { c.BeamIp = found[0].Ip; c.BeamRincon = found[0].Rincon; c.BeamRoom = found[0].Room; c.BeamModel = found[0].Model; });
+                BeamConfig.Update(c => { c.BeamIp = chosen.Ip; c.BeamRincon = chosen.Rincon; c.BeamRoom = chosen.Room; c.BeamModel = chosen.Model; });
             }
-            return (true, new { ok = true, standalone = true, speakers = found });
+            return (true, new { ok = true, standalone = true, speakers = found, pinned = chosen });
         }
         if (name == "beam_status")
         {

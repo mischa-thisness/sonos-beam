@@ -70,6 +70,26 @@ public static class SonosDiscovery
         }
     }
 
+    /// <summary>
+    /// Which discovered speaker may be written into config.json, or null to leave config alone.
+    /// <paramref name="pin"/> true (explicit agent request): the best-ranked speaker. false: none
+    /// (list only). null (automatic rediscovery, Rescan, agent without pin): only the configured
+    /// speaker, matched on its RINCON, so it is followed to a new IP but never replaced by another
+    /// room while it is offline. With no RINCON configured yet (first run): the speaker at the
+    /// configured IP if it answered, otherwise the best-ranked one.
+    /// </summary>
+    public static DiscoveredSonos? SelectSpeaker(IReadOnlyList<DiscoveredSonos> found, string? configuredRincon,
+        string? configuredIp, bool? pin = null)
+    {
+        if (found.Count == 0 || pin == false) return null;
+        if (pin == true) return found[0];
+        var want = (configuredRincon ?? "").Trim();
+        if (want.Length > 0)
+            return found.FirstOrDefault(d => string.Equals(d.Rincon.Trim(), want, StringComparison.OrdinalIgnoreCase));
+        var ip = (configuredIp ?? "").Trim();
+        return (ip.Length > 0 ? found.FirstOrDefault(d => d.Ip == ip) : null) ?? found[0];
+    }
+
     public static async Task<List<DiscoveredSonos>> DiscoverAsync(string? cachedIp = null, CancellationToken ct = default)
     {
         var candidateIps = new ConcurrentDictionary<string, byte>();

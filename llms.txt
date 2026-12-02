@@ -13,7 +13,7 @@
 
 ## MCP Tools (10)
 - `beam_status` (read-only): Unified Sonos + OS audio + BeamLink + Android + safety snapshot
-- `beam_discover`: SSDP + LAN Sonos discovery or manual `set_ip`
+- `beam_discover`: SSDP + LAN Sonos discovery or manual `set_ip` (without `pin`, only the configured speaker is re-located; `pin: true` switches to the best match, `pin: false` lists only)
 - `beam_volume`: Context-aware (`active`/`beam`/`local`) get/set/step/ramp/mute (enforces `agent_max_volume`, default 50%)
 - `beam_eq_and_dsp`: Presets (`flat`/`music`/`cinema`/`night`/`voice`) or batch Bass/Treble/Height/Dialog/Loudness/Night/Speech
 - `beam_audio_route`: Switch desktop output (`beam`/`headphones`/`speakers`/name), Optical TV, keep-alive, ungroup

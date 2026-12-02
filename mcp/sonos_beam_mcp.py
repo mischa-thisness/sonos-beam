@@ -452,6 +452,27 @@ def discover_sonos_ssdp(timeout: float = 1.8) -> List[Dict[str, Any]]:
     return results
 
 
+def select_discovered_speaker(found: List[Dict[str, Any]], configured_rincon: str = "",
+                              configured_ip: str = "", pin: Optional[bool] = None) -> Optional[Dict[str, Any]]:
+    """
+    Which discovered speaker beam_discover may write into config.json (None: leave config alone).
+
+    pin=True: the best-ranked speaker. pin=False: none (list only). pin omitted: only the speaker
+    that is already configured (matched on beam_rincon, so it is followed to a new IP but never
+    replaced by another room while it is offline); on first run, with no beam_rincon yet, the
+    speaker at beam_ip if it answered, otherwise the best-ranked one.
+    """
+    if not found or pin is False:
+        return None
+    if pin:
+        return found[0]
+    want = (configured_rincon or "").strip().lower()
+    if want:
+        return next((s for s in found if str(s.get("rincon") or "").strip().lower() == want), None)
+    ip = (configured_ip or "").strip()
+    return next((s for s in found if ip and s.get("ip") == ip), found[0])
+
+
 def standalone_status() -> Dict[str, Any]:
     cfg = load_config()
     ip = str(cfg.get("beam_ip", "")).strip()
@@ -501,7 +522,7 @@ def _tool(name: str, title: str, desc: str, props: Dict[str, Any], required: Opt
 
 TOOLS_SPEC = [
     _tool("beam_status", "Get Unified Audio & Sonos Status", "Fetch live Sonos Beam, desktop audio, BeamLink, Android audio, and safety state.", {"refresh": {"type": "boolean"}}, read_only=True),
-    _tool("beam_discover", "Discover or Pin Sonos Beam", "Scan LAN via SSDP for Sonos speakers or pin set_ip.", {"pin": {"type": "boolean"}, "set_ip": {"type": "string"}}),
+    _tool("beam_discover", "Discover or Pin Sonos Beam", "Scan LAN via SSDP for Sonos speakers or pin set_ip. Without pin, only the already configured speaker is followed to a new IP (or the best match is pinned on first run).", {"pin": {"type": "boolean", "description": "true: pin the best-ranked speaker found, replacing the configured one. false: list only."}, "set_ip": {"type": "string"}}),
     _tool("beam_volume", "Control Volume & Mute", "Get, set, step, ramp, or mute/unmute volume (enforces agent_max_volume unless force=true).", {
         "action": {"type": "string", "enum": ["get", "set", "step", "ramp", "mute", "unmute", "toggle_mute"]},
         "target": {"type": "string", "enum": ["active", "beam", "local"]},
@@ -600,14 +621,23 @@ def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict
             if not update_config({"beam_ip": set_ip, "beam_rincon": r_id, "beam_room": room, "beam_model": model}):
                 return False, {"ok": False, "error": "config_not_saved", "hint": config_problem() or "config.json could not be written."}
             return True, {"ok": True, "pinned": {"ip": set_ip, "room": room, "model": model, "rincon": r_id}}
+        pin_arg = args.get("pin")
+        if isinstance(pin_arg, str):
+            pin_arg = {"true": True, "1": True, "on": True, "false": False, "0": False, "off": False}.get(pin_arg.strip().lower())
+        elif pin_arg is not None:
+            pin_arg = bool(pin_arg)
         found = discover_sonos_ssdp()
-        if args.get("pin", True) and found:
-            first = found[0]
+        first = select_discovered_speaker(found, rincon, ip, pin_arg)
+        if first:
             pinned = update_config({"beam_ip": first["ip"], "beam_rincon": first["rincon"], "beam_room": first["room"], "beam_model": first["model"]})
             if not pinned:
                 return True, {"ok": True, "standalone": True, "count": len(found), "speakers": found,
                               "pinned": False, "config_problem": config_problem() or "config.json could not be written."}
-        return True, {"ok": True, "standalone": True, "count": len(found), "speakers": found}
+        res: Dict[str, Any] = {"ok": True, "standalone": True, "count": len(found), "speakers": found, "pinned": first}
+        if found and not first and rincon and pin_arg is None:
+            res["hint"] = ("The configured speaker did not answer; other Sonos speakers did. Nothing was changed. "
+                           "Pass pin=true or set_ip to switch to another speaker.")
+        return True, res
 
     if not ip:
         return False, {"ok": False, "error": "sonos_not_configured", "hint": "Call beam_discover first or start Beam.app / BeamWin."}
