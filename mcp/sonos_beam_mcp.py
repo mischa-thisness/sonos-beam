@@ -2,7 +2,7 @@
 """
 sonos_beam_mcp.py — Universal Zero-Dependency Stdio MCP Server for Sonos Beam, BeamLink & Android Audio (v1.5.0).
 
-Pure Python 3.9+ stdlib (zero pip packages required). Works on macOS, Windows, and Linux:
+Pure Python 3 stdlib (supported releases, 3.11+) (zero pip packages required). Works on macOS, Windows, and Linux:
   1. Fast Path (Live Desktop App): Proxies MCP JSON-RPC 2.0 to the embedded Streamable HTTP MCP
      endpoint inside Beam.app (macOS) or BeamWin.exe (Windows) at http://127.0.0.1:18420/mcp
      (override via SONOS_BEAM_URL and optional SONOS_BEAM_TOKEN for remote LAN/Tailscale hosts).

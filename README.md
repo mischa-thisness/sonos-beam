@@ -160,7 +160,7 @@ sonos-beam/
 │   ├── raycast/                  # macOS Raycast Script Commands (beam-*.sh)
 │   └── launchagents/             # us.thisness.beam.plist LaunchAgent template
 ├── windows/
-│   ├── BeamWin/                  # .NET 8 WPF + WASAPI tray app, CLI & embedded MCP
+│   ├── BeamWin/                  # .NET 10 WPF + WASAPI tray app, CLI & embedded MCP
 │   ├── raycast/                  # Windows Raycast Script Commands (beam-*.ps1)
 │   └── build.ps1                 # Single-command publish & optional tray restart
 ├── android/
@@ -178,7 +178,7 @@ sonos-beam/
 ├── tests/                        # Config safety & cross-writer round-trip tests (temp paths only)
 ├── docs/
 │   └── ARCHITECTURE.md           # Wire protocol v1, MCP/REST/SSE spec & benchmarks
-├── .github/workflows/ci.yml      # CI: Python MCP self-test, Zero-PII audit & Windows .NET 8 build
+├── .github/workflows/ci.yml      # CI: Python MCP self-test, Zero-PII audit & Windows .NET 10 build
 ├── llms.txt                      # Machine-readable AI discovery index
 ├── AGENTS.md                     # Developer / coding-agent quick context
 ├── SECURITY.md                   # Security architecture & vulnerability disclosure policy
@@ -195,7 +195,7 @@ sonos-beam/
 | Platform | Required | Optional (for extra features) |
 |---|---|---|
 | **macOS** | macOS 14+ (Apple Silicon), Xcode Command Line Tools (`swiftc`), Python 3 | `BlackHole 2ch` (silent BeamLink Client send), `SwitchAudioSource` (`brew install switchaudio-osx`), `Hammerspoon` (global volume-key hook), `adb` + `scrcpy` (Android Host Bridge), Raycast |
-| **Windows 11** | Windows 11 (x64), [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0) (or .NET 8 SDK to build from source) | [VB-Cable](https://vb-audio.com/Cable/) (silent BeamLink Client send), Android Platform-Tools (`adb`) + `scrcpy` (Android Host Bridge), Raycast |
+| **Windows 11** | Windows 11 (x64), [.NET 10 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/10.0) (or the .NET 10 SDK to build from source; `windows\build.ps1 -SelfContained` bundles the runtime instead) | [VB-Cable](https://vb-audio.com/Cable/) (silent BeamLink Client send), Android Platform-Tools (`adb`) + `scrcpy` (Android Host Bridge), Raycast |
 | **Android** | Android 10+ (API 29+), Gradle 8.7+ + JDK 17 + Android SDK (API 35) + `adb` | Wireless Debugging enabled for zero-cable Host Bridge |
 
 *(For ultra-low-latency desktop optical audio into Sonos Beam Gen 2, connect a `48 kHz / 24-bit` USB-to-TOSLINK optical adapter — e.g. USB SPDIF Adapter — into Sonos Beam's included Optical-to-HDMI adapter.)*

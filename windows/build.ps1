@@ -1,8 +1,13 @@
 #!/usr/bin/env pwsh
 <#
 .SYNOPSIS
-    Build and publish BeamWin (.NET 8 WPF + WASAPI) in-place into windows/BeamWin/publish.
+    Build and publish BeamWin (.NET 10 WPF + WASAPI) in-place into windows/BeamWin/publish.
     Supports live hot-redeploy via publish_stage when -RestartTray is passed.
+    Needs the .NET 10 SDK (pinned by global.json at the repo root).
+.PARAMETER SelfContained
+    Bundle the .NET runtime into the publish folder (about 150 MB larger) so the machine needs no
+    separately installed .NET Desktop Runtime; the bundled runtime is only patched when you
+    republish. Default: framework-dependent, which needs the .NET 10 Desktop Runtime (x64).
 .NOTES
     -RestartTray stops the running tray app and starts the new build as a normal process at
     the caller's integrity level; run it from a regular (non-administrator) shell.
@@ -12,7 +17,8 @@
 #>
 param(
     [switch]$RestartTray,
-    [switch]$SingleFile
+    [switch]$SingleFile,
+    [switch]$SelfContained
 )
 
 $ErrorActionPreference = 'Stop'
@@ -20,7 +26,7 @@ $projectDir = Join-Path $PSScriptRoot 'BeamWin'
 $publishDir = Join-Path $projectDir 'publish'
 $stageDir   = Join-Path $projectDir 'publish_stage'
 
-$pubArgs = @('publish', (Join-Path $projectDir 'BeamWin.csproj'), '-c', 'Release', '-r', 'win-x64', '--self-contained', 'false')
+$pubArgs = @('publish', (Join-Path $projectDir 'BeamWin.csproj'), '-c', 'Release', '-r', 'win-x64', '--self-contained', $(if ($SelfContained) { 'true' } else { 'false' }))
 if ($SingleFile) {
     $pubArgs += @('-p:PublishSingleFile=true', '-p:IncludeNativeLibrariesForSelfExtract=true')
 }

@@ -5,7 +5,7 @@ Thank you for your interest in contributing to **Sonos Beam Control Suite, BeamL
 ## Development Setup
 
 ### Windows 11 (`windows/BeamWin`)
-Requires the [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0) on Windows 11 (x64):
+Requires the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) on Windows 11 (x64). `global.json` pins SDK 10.0.100 or any later 10.0.x SDK, so older SDKs refuse to build:
 ```powershell
 dotnet build windows\BeamWin\BeamWin.csproj -c Release
 # Optional full single-file publish:
@@ -14,7 +14,7 @@ cd windows
 ```
 
 ### macOS (`macos/BeamApp` & `macos/cli`)
-Requires macOS 14+ (Apple Silicon), Xcode Command Line Tools (`swiftc`), and Python 3.9+:
+Requires macOS 14+ (Apple Silicon), Xcode Command Line Tools (`swiftc`), and a supported Python 3 (3.11+; CI uses 3.12):
 ```bash
 cd macos/BeamApp
 ./build.sh
@@ -28,7 +28,7 @@ Requires Android SDK (API 35), JDK 17+, Gradle 8.7+ (AGP 8.5), and `adb`:
 ```
 
 ### Universal Python MCP Server (`mcp/sonos_beam_mcp.py`)
-Requires Python 3.9+ (zero third-party `pip` packages):
+Requires a supported Python 3 (3.11+; CI uses 3.12), with zero third-party `pip` packages:
 ```bash
 python3 -m py_compile mcp/sonos_beam_mcp.py macos/cli/sonos-beam
 python3 mcp/sonos_beam_mcp.py --self-test
