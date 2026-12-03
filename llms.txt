@@ -12,9 +12,10 @@
 - **Agent Discovery Manifest:** `http://127.0.0.1:18420/.well-known/agent.json`
 
 ## MCP Tools (10)
+Every tool except `beam_status` changes state and is annotated `destructiveHint: true`; `beam_discover`, `beam_link` and `beam_android_audio` also carry `openWorldHint: true`. Agent mix gain (`remote_gain`, `gain`) is capped at 100%.
 - `beam_status` (read-only): Unified Sonos + OS audio + BeamLink + Android + safety snapshot
 - `beam_discover`: SSDP + LAN Sonos discovery or manual `set_ip` (without `pin`, only the configured speaker is re-located; `pin: true` switches to the best match, `pin: false` lists only)
-- `beam_volume`: Context-aware (`active`/`beam`/`local`) get/set/step/ramp/mute (enforces `agent_max_volume`, default 50%)
+- `beam_volume`: Context-aware (`active`/`beam`/`local`) get/set/step/ramp/mute (raising is capped at `agent_max_volume`, default 50%, and `agent_max_local_volume`, default 35%, for `local`; agents cannot override the cap)
 - `beam_eq_and_dsp`: Presets (`flat`/`music`/`cinema`/`night`/`voice`) or batch Bass/Treble/Height/Dialog/Loudness/Night/Speech
 - `beam_audio_route`: Switch desktop output (`beam`/`headphones`/`speakers`/name), Optical TV, keep-alive, ungroup
 - `beam_link`: Dual-PC UDP PCM roles (`auto`/`host`/`client`/`off`), `swap`, `follow`/`spdif`, `pull_to_headphones`, peer gain/buffer

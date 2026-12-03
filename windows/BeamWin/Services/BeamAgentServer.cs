@@ -309,7 +309,7 @@ public sealed class BeamAgentServer
                         ["instructions"] =
                             "Controls local Sonos Beam (UPnP :1400), desktop audio routing, symmetrical dual-PC BeamLink (UDP :18422/:18423), " +
                             "Android raw-PCM streaming, and non-destructive Chime/TTS announcements. " +
-                            "Always call beam_status first if state is unknown, and respect agent_max_volume unless the user explicitly asks to exceed it."
+                            "Always call beam_status first if state is unknown. Volume increases are capped at agent_max_volume; agents cannot override the cap, so if the user wants it louder, ask them to raise Max Agent Vol themselves."
                     };
                     return JsonRpcResult(idNode, result);
                 }
@@ -491,28 +491,43 @@ public sealed class BeamAgentServer
         }
     }
 
-    private (bool Allowed, object? Error) CheckVolumeCeiling(int targetVolume, bool force)
+    /// <summary>
+    /// Agent volume ceiling: agent_max_volume for the speaker, and the lower of that and
+    /// agent_max_local_volume for headphones / PC speakers (target local). Agents have no
+    /// override: a caller-set flag is self-certification, so only the user raises the ceiling
+    /// (Hardware tab or config.json). Turning the volume down is always allowed.
+    /// </summary>
+    /// <summary>Agents may set BeamLink / Android mix gain up to unity; above that only the user (UI, CLI).</summary>
+    private const int AgentMaxGainPercent = 100;
+
+    internal static int AgentVolumeCeiling(BeamConfigData cfg, bool local)
     {
-        int maxVol = Math.Clamp(BeamConfig.Load().AgentMaxVolume, 10, 100);
-        if (!force && targetVolume > maxVol)
+        int beamCap = Math.Clamp(cfg.AgentMaxVolume, 10, 100);
+        return local ? Math.Min(beamCap, Math.Clamp(cfg.AgentMaxLocalVolume, 10, 100)) : beamCap;
+    }
+
+    private static (bool Allowed, object? Error) CheckVolumeCeiling(int targetVolume, bool local = false, int? currentVolume = null)
+    {
+        int maxVol = AgentVolumeCeiling(BeamConfig.Load(), local);
+        if (targetVolume <= maxVol || (currentVolume is int cur && targetVolume <= cur))
+            return (true, null);
+        return (false, new
         {
-            return (false, new
-            {
-                ok = false,
-                error = "volume_exceeds_agent_max",
-                requested = targetVolume,
-                agent_max_volume = maxVol,
-                hint = $"Safety ceiling is {maxVol}%. Use a value <= {maxVol}, ask the user to raise Max Agent Vol in the Hardware tab, or pass force=true only if explicitly instructed."
-            });
-        }
-        return (true, null);
+            ok = false,
+            error = "volume_exceeds_agent_max",
+            requested = targetVolume,
+            target = local ? "local" : "beam",
+            agent_max_volume = maxVol,
+            hint = local
+                ? $"Safety ceiling for headphones / PC speakers is {maxVol}%. Use a value <= {maxVol}. Agents cannot override it; only the user can raise agent_max_local_volume in config.json."
+                : $"Safety ceiling is {maxVol}%. Use a value <= {maxVol}. Agents cannot override it; only the user can raise Max Agent Vol in the Hardware tab."
+        });
     }
 
     private async Task<(bool, object)> ExecuteVolumeAsync(JsonObject args)
     {
         var action = (GetString(args, "action") ?? "get").ToLowerInvariant();
         var target = (GetString(args, "target") ?? "active").ToLowerInvariant();
-        bool force = GetBool(args, "force", false);
 
         bool useLocal = target switch
         {
@@ -551,7 +566,7 @@ public sealed class BeamAgentServer
                 int desired = action == "step"
                     ? Math.Clamp(audio.DefaultVolumePercent + rawVal.Value, 0, 100)
                     : Math.Clamp(rawVal.Value, 0, 100);
-                var (allowed, err) = CheckVolumeCeiling(desired, force);
+                var (allowed, err) = CheckVolumeCeiling(desired, local: true, currentVolume: audio.DefaultVolumePercent);
                 if (!allowed) return (false, err!);
 
                 WindowsAudioHelper.SetDefaultOutputVolume(desired);
@@ -606,17 +621,25 @@ public sealed class BeamAgentServer
                 return (false, new { ok = false, error = "missing_value", hint = "Provide integer 'value' (0-100 for set/ramp, or signed delta for step)." });
 
             int desired;
+            int? current = null;
             if (action == "step")
             {
                 var curSnap = await _vm.Client.PollSnapshotAsync(full: false).ConfigureAwait(false);
                 desired = Math.Clamp(curSnap.Volume + rawVal.Value, 0, 100);
+                if (curSnap.Online) current = curSnap.Volume;
             }
             else
             {
                 desired = Math.Clamp(rawVal.Value, 0, 100);
+                if (desired > AgentVolumeCeiling(BeamConfig.Load(), local: false))
+                {
+                    // Above the ceiling is still fine when it lowers the current volume.
+                    var curSnap = await _vm.Client.PollSnapshotAsync(full: false).ConfigureAwait(false);
+                    if (curSnap.Online) current = curSnap.Volume;
+                }
             }
 
-            var (allowed, err) = CheckVolumeCeiling(desired, force);
+            var (allowed, err) = CheckVolumeCeiling(desired, local: false, currentVolume: current);
             if (!allowed) return (false, err!);
 
             if (desired > 0)
@@ -814,7 +837,7 @@ public sealed class BeamAgentServer
                 var ho = GetString(args, "host_output")?.ToLowerInvariant();
                 if (ho is "follow" or "spdif") _vm.SetHostOutputMode(ho);
                 var gainPct = GetInt(args, "remote_gain");
-                if (gainPct != null) _vm.LinkEngine.SetRemoteGain(Math.Clamp(gainPct.Value, 0, 150) / 100.0);
+                if (gainPct != null) _vm.LinkEngine.SetRemoteGain(Math.Clamp(gainPct.Value, 0, AgentMaxGainPercent) / 100.0);
                 var muted = GetNullableBool(args, "remote_mute");
                 if (muted != null) _vm.LinkEngine.SetRemoteMuted(muted.Value);
                 var buf = GetInt(args, "buffer_ms");
@@ -855,7 +878,7 @@ public sealed class BeamAgentServer
             case "configure":
             {
                 var gainPct = GetInt(args, "gain");
-                if (gainPct != null) _vm.LinkEngine.SetPixelGain(Math.Clamp(gainPct.Value, 0, 150) / 100.0);
+                if (gainPct != null) _vm.LinkEngine.SetPixelGain(Math.Clamp(gainPct.Value, 0, AgentMaxGainPercent) / 100.0);
                 var muted = GetNullableBool(args, "mute");
                 if (muted != null) _vm.LinkEngine.SetPixelMuted(muted.Value);
                 var buf = GetInt(args, "buffer_ms");
@@ -879,12 +902,11 @@ public sealed class BeamAgentServer
         if (string.IsNullOrWhiteSpace(_vm.Client.Ip))
             return (false, new { ok = false, error = "sonos_not_configured", hint = "Run beam_discover first." });
 
-        bool force = GetBool(args, "force", false);
         var vol = GetInt(args, "volume");
         if (vol != null)
         {
             var clamped = Math.Clamp(vol.Value, 0, 100);
-            var (allowed, err) = CheckVolumeCeiling(clamped, force);
+            var (allowed, err) = CheckVolumeCeiling(clamped);
             if (!allowed) return (false, err!);
             await _vm.Client.SoapAsync("/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetVolume",
                 $"<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>{clamped}</DesiredVolume>").ConfigureAwait(false);
@@ -1014,11 +1036,10 @@ public sealed class BeamAgentServer
     {
         var scene = (GetString(args, "scene") ?? "").ToLowerInvariant();
         var vol = GetInt(args, "volume");
-        bool force = GetBool(args, "force", false);
 
         if (vol != null)
         {
-            var (allowed, err) = CheckVolumeCeiling(Math.Clamp(vol.Value, 0, 100), force);
+            var (allowed, err) = CheckVolumeCeiling(Math.Clamp(vol.Value, 0, 100));
             if (!allowed) return (false, err!);
         }
 
@@ -1027,14 +1048,14 @@ public sealed class BeamAgentServer
             case "cinema":
                 await ExecuteAudioRouteAsync(new JsonObject { ["optical_tv"] = true, ["ungroup"] = true }).ConfigureAwait(false);
                 await ExecuteEqAndDspAsync(new JsonObject { ["preset"] = "cinema", ["dialog_sync"] = 0 }).ConfigureAwait(false);
-                if (vol != null) await ExecuteVolumeAsync(new JsonObject { ["target"] = "beam", ["action"] = "set", ["value"] = vol.Value, ["force"] = force }).ConfigureAwait(false);
+                if (vol != null) await ExecuteVolumeAsync(new JsonObject { ["target"] = "beam", ["action"] = "set", ["value"] = vol.Value }).ConfigureAwait(false);
                 else await ExecuteVolumeAsync(new JsonObject { ["target"] = "beam", ["action"] = "unmute" }).ConfigureAwait(false);
                 return (true, new { ok = true, scene = "cinema", summary = "Optical TV + Cinema EQ + Dialog Sync 0ms" });
 
             case "music":
                 await ExecuteAudioRouteAsync(new JsonObject { ["optical_tv"] = true }).ConfigureAwait(false);
                 await ExecuteEqAndDspAsync(new JsonObject { ["preset"] = "music" }).ConfigureAwait(false);
-                if (vol != null) await ExecuteVolumeAsync(new JsonObject { ["target"] = "beam", ["action"] = "set", ["value"] = vol.Value, ["force"] = force }).ConfigureAwait(false);
+                if (vol != null) await ExecuteVolumeAsync(new JsonObject { ["target"] = "beam", ["action"] = "set", ["value"] = vol.Value }).ConfigureAwait(false);
                 return (true, new { ok = true, scene = "music", summary = "Optical TV + Music EQ" });
 
             case "late_night":
@@ -1044,7 +1065,7 @@ public sealed class BeamAgentServer
                 var snap = await _vm.Client.PollSnapshotAsync(full: false).ConfigureAwait(false);
                 if (snap.Online && (vol != null || snap.Volume > cap))
                 {
-                    await ExecuteVolumeAsync(new JsonObject { ["target"] = "beam", ["action"] = "ramp", ["value"] = cap, ["force"] = force }).ConfigureAwait(false);
+                    await ExecuteVolumeAsync(new JsonObject { ["target"] = "beam", ["action"] = "ramp", ["value"] = cap }).ConfigureAwait(false);
                 }
                 return (true, new { ok = true, scene = "late_night", volume_cap = cap, summary = "Night preset + Night Mode + Speech Enhancement + gentle volume cap" });
             }
@@ -1158,6 +1179,7 @@ public sealed class BeamAgentServer
             {
                 mcp_enabled = cfg.AgentMcpEnabled,
                 agent_max_volume = Math.Clamp(cfg.AgentMaxVolume, 10, 100),
+                agent_max_local_volume = AgentVolumeCeiling(cfg, local: true),
                 remote_token_configured = !string.IsNullOrWhiteSpace(cfg.AgentRemoteToken),
                 mcp_endpoint = $"http://127.0.0.1:{_vm.StreamServer.Port}/mcp",
                 events_sse = $"http://127.0.0.1:{_vm.StreamServer.Port}/api/v1/events",
@@ -1210,6 +1232,7 @@ public sealed class BeamAgentServer
             pixel_control_token = string.IsNullOrWhiteSpace(cfg.PixelControlToken) ? "" : "***REDACTED***",
             agent_mcp_enabled = cfg.AgentMcpEnabled,
             agent_max_volume = Math.Clamp(cfg.AgentMaxVolume, 10, 100),
+            agent_max_local_volume = Math.Clamp(cfg.AgentMaxLocalVolume, 10, 100),
             agent_remote_token = string.IsNullOrWhiteSpace(cfg.AgentRemoteToken) ? "" : "***REDACTED***",
             allow_lan_tokens = cfg.AllowLanTokens
         };
@@ -1257,7 +1280,10 @@ public sealed class BeamAgentServer
 
     private static JsonArray BuildToolsList()
     {
-        JsonObject Tool(string name, string title, string desc, JsonObject props, string[]? required, bool readOnly, bool idempotent, bool destructive = false)
+        // Every tool that changes state is destructiveHint=true, so MCP clients ask the user before
+        // running it instead of treating it as safe to auto-approve. openWorldHint marks tools
+        // that reach other devices on the network (LAN scan, peer PC, phone).
+        JsonObject Tool(string name, string title, string desc, JsonObject props, string[]? required, bool readOnly, bool idempotent, bool openWorld = false)
         {
             var schema = new JsonObject
             {
@@ -1280,9 +1306,9 @@ public sealed class BeamAgentServer
                 {
                     ["title"] = title,
                     ["readOnlyHint"] = readOnly,
-                    ["destructiveHint"] = destructive,
+                    ["destructiveHint"] = !readOnly,
                     ["idempotentHint"] = idempotent,
-                    ["openWorldHint"] = false
+                    ["openWorldHint"] = openWorld
                 }
             };
         }
@@ -1313,16 +1339,15 @@ public sealed class BeamAgentServer
                     ["pin"] = Prop("boolean", "true: pin the best-ranked speaker found, replacing the configured one. false: list only. Omitted: only the configured speaker is followed to a new IP (the best match is pinned on first run)."),
                     ["set_ip"] = Prop("string", "Optional IPv4 address to verify and pin directly.")
                 },
-                null, readOnly: false, idempotent: true),
+                null, readOnly: false, idempotent: true, openWorld: true),
 
             Tool("beam_volume", "Control Volume & Mute",
-                "Get, set, step (+/- delta), smoothly ramp volume, or mute/unmute/toggle. Supports 'active' (context-aware), 'beam' (Sonos), or 'local' (Headphones/PC Speakers). Enforces agent_max_volume unless force=true.",
+                "Get, set, step (+/- delta), smoothly ramp volume, or mute/unmute/toggle. Supports 'active' (context-aware), 'beam' (Sonos), or 'local' (Headphones/PC Speakers). Raising the volume is capped at agent_max_volume (and agent_max_local_volume for 'local'); agents cannot override the cap.",
                 new JsonObject
                 {
                     ["action"] = Prop("string", "Volume operation to perform.", new[] { "get", "set", "step", "ramp", "mute", "unmute", "toggle_mute" }),
                     ["target"] = Prop("string", "Target endpoint (default: active).", new[] { "active", "beam", "local" }),
-                    ["value"] = Prop("integer", "Target volume 0-100 (for set/ramp) or signed delta like 5 / -5 (for step)."),
-                    ["force"] = Prop("boolean", "Override agent_max_volume safety ceiling ONLY when explicitly requested by the user.")
+                    ["value"] = Prop("integer", "Target volume 0-100 (for set/ramp) or signed delta like 5 / -5 (for step).")
                 },
                 new[] { "action" }, readOnly: false, idempotent: false),
 
@@ -1359,35 +1384,34 @@ public sealed class BeamAgentServer
                     ["action"] = Prop("string", "BeamLink action.", new[] { "status", "set_mode", "swap", "set_output", "pull_to_headphones", "configure" }),
                     ["mode"] = Prop("string", "Role mode.", new[] { "auto", "host", "client", "off" }),
                     ["host_output"] = Prop("string", "Primary output routing.", new[] { "follow", "spdif" }),
-                    ["remote_gain"] = Prop("integer", "Peer audio mix gain percentage (0-150)."),
+                    ["remote_gain"] = Prop("integer", "Peer audio mix gain percentage (0-100 for agents)."),
                     ["remote_mute"] = Prop("boolean", "Mute/unmute incoming peer audio mix."),
                     ["buffer_ms"] = Prop("integer", "Jitter buffer target in ms (6, 10, or 16)."),
                     ["auto_pull_headphones"] = Prop("boolean", "Auto-claim Primary (Follow Selected) when Headphones are plugged in/selected and return to Auto on unplug.")
                 },
-                new[] { "action" }, readOnly: false, idempotent: true),
+                new[] { "action" }, readOnly: false, idempotent: true, openWorld: true),
 
             Tool("beam_android_audio", "Control Android / Pixel Audio Mixer",
                 "Start, stop, toggle, or configure raw 48 kHz stereo PCM audio streaming from a connected Android/Pixel device.",
                 new JsonObject
                 {
                     ["action"] = Prop("string", "Android audio action.", new[] { "status", "start", "beam", "stop", "toggle", "configure" }),
-                    ["gain"] = Prop("integer", "Android audio mix gain percentage (0-150)."),
+                    ["gain"] = Prop("integer", "Android audio mix gain percentage (0-100 for agents)."),
                     ["mute"] = Prop("boolean", "Mute/unmute Android audio mix."),
                     ["buffer_ms"] = Prop("integer", "Adaptive jitter buffer target in ms (35, 50, or 80)."),
                     ["dup"] = Prop("boolean", "Also play audio on the phone speaker while streaming."),
                     ["auto_on_headphones"] = Prop("boolean", "Auto-stream Pixel audio into Headphones when Headphones are plugged in/selected (stops on unplug).")
                 },
-                new[] { "action" }, readOnly: false, idempotent: true),
+                new[] { "action" }, readOnly: false, idempotent: true, openWorld: true),
 
             Tool("beam_announce", "Play Chime or TTS Announcement",
-                "Play a non-destructive harmonic chime or speak a TTS notification through Sonos Beam (with automatic return to Optical TV), or pause/resume/stop that playback.",
+                "Play a harmonic chime or speak a TTS notification through Sonos Beam (with automatic return to Optical TV), or pause/resume/stop that playback.",
                 new JsonObject
                 {
                     ["action"] = Prop("string", "Playback/announcement action.", new[] { "chime", "tts", "pause", "resume", "stop" }),
                     ["text"] = Prop("string", "Text to speak aloud via TTS (for action='tts')."),
-                    ["volume"] = Prop("integer", "Optional announcement volume 0-100 (enforces agent_max_volume unless force=true)."),
-                    ["auto_return_optical"] = Prop("boolean", "Automatically return Sonos Beam to Optical TV when finished (default true)."),
-                    ["force"] = Prop("boolean", "Override agent_max_volume if explicitly requested.")
+                    ["volume"] = Prop("integer", "Optional announcement volume 0-100 (capped at agent_max_volume)."),
+                    ["auto_return_optical"] = Prop("boolean", "Automatically return Sonos Beam to Optical TV when finished (default true).")
                 },
                 new[] { "action" }, readOnly: false, idempotent: false),
 
@@ -1412,8 +1436,7 @@ public sealed class BeamAgentServer
                 new JsonObject
                 {
                     ["scene"] = Prop("string", "Scene macro name.", new[] { "cinema", "music", "late_night", "focus_headphones", "meeting_mute", "stealth_hardware", "tv_reset" }),
-                    ["volume"] = Prop("integer", "Optional target volume 0-100 (enforces agent_max_volume unless force=true)."),
-                    ["force"] = Prop("boolean", "Override agent_max_volume if explicitly requested.")
+                    ["volume"] = Prop("integer", "Optional target volume 0-100 (capped at agent_max_volume).")
                 },
                 new[] { "scene" }, readOnly: false, idempotent: true)
         };
@@ -1710,9 +1733,9 @@ public sealed class BeamAgentServer
             if (action == "set" && GetInt(args, "value") is int v)
             {
                 int clamped = Math.Clamp(v, 0, 100);
-                int maxVol = Math.Clamp(cfg.AgentMaxVolume, 10, 100);
-                if (!GetBool(args, "force", false) && clamped > maxVol)
-                    return (false, new { ok = false, error = "volume_exceeds_agent_max", requested = clamped, agent_max_volume = maxVol });
+                int maxVol = AgentVolumeCeiling(cfg, local: false);
+                if (clamped > maxVol)
+                    return (false, new { ok = false, error = "volume_exceeds_agent_max", requested = clamped, agent_max_volume = maxVol, hint = "Agents cannot override the ceiling; only the user can raise agent_max_volume." });
                 await client.SoapAsync("/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetVolume", $"<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>{clamped}</DesiredVolume>").ConfigureAwait(false);
                 return (true, new { ok = true, standalone = true, volume = clamped });
             }

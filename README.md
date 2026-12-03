@@ -117,7 +117,7 @@ The app creates `local-token` next to `config.json` on first start, and every co
 - **Switch scenes in one call (Write):** *"Switch to late-night listening: turn on Night Sound and Speech Enhancement, lower bass, dim the status LED, and ramp volume to 18%."* → calls `beam_scene(scene="late_night")` and `beam_volume(action="ramp", ...)` while enforcing `agent_max_volume`.
 - **Re-route dual-PC + phone audio (Write):** *"Swap BeamLink so the Mac is Primary, route both computers + my Android phone through my headphones, and mute the speaker."* → calls `beam_link(action="swap")`, `beam_audio_route(target="headphones")`, and `beam_android_audio(action="start")`.
 - **Non-destructive spoken alert (Write):** *"Play a gentle chime on Sonos Beam and announce that the build finished, then return to Optical TV automatically."* → calls `beam_announce(action="chime")` + `beam_announce(action="tts", ...)`.
-- **Safety-bounded volume check (Guardrail):** *"Turn Sonos Beam up to 80%."* → automatically clamped/blocked by `agent_max_volume` (default `50%`) unless explicitly overridden with `force: true`.
+- **Safety-bounded volume check (Guardrail):** *"Turn Sonos Beam up to 80%."* → refused by `agent_max_volume` (default `50%`); agents cannot override it, only you can raise **Max Agent Vol**.
 
 ### Local REST API v1, OpenAPI 3.1 & Real-Time SSE
 
@@ -280,7 +280,8 @@ Both `Beam.app` and `BeamWin` share the exact same config schema at `~/.config/s
    - **Wireless ADB / Direct UDP / BeamPixel App Control:** Add your phone's LAN and/or Tailscale IPs to `"pixel_allowed_ips"` (and optionally set `"pixel_lan_ip"` / `"pixel_tailscale_ip"` for Wireless ADB auto-reconnect). For extra authentication on `:18420`, set `"pixel_control_token"` to a shared secret and paste the same token in the Android app's Settings dialog. The token is honoured only over Tailscale by default, because `:18420` is plain HTTP; for token auth on the plain LAN set `"allow_lan_tokens": true` and tick **Also send the token to LAN hosts** in the app (or leave the token blank and rely on the IP allowlist there).
 4. **AI Agent & MCP Guardrails:**
    - `"agent_mcp_enabled"` (default `true`): Master kill switch for `/mcp` and `/api/v1/*` (also togglable in the **Hardware** tab).
-   - `"agent_max_volume"` (default `50`): Hard volume ceiling enforced on AI agent volume mutations unless `"force": true` is passed (adjustable via the **Max Agent Vol** slider in the **Hardware** tab).
+   - `"agent_max_volume"` (default `50`): Hard volume ceiling on AI agent volume increases (adjustable via the **Max Agent Vol** slider in the **Hardware** tab). Agents have no override; `"force": true` from older clients is ignored.
+   - `"agent_max_local_volume"` (default `35`): Lower ceiling for agent volume changes on the computer's own output (`target: "local"`: headphones, PC/Mac speakers). The lower of the two applies.
    - `"agent_remote_token"` (default `""`): Leave blank for loopback-only (`127.0.0.1`), or set a strong secret to allow remote Tailscale agents via `Authorization: Bearer <token>` (header only).
    - `"allow_lan_tokens"` (default `false`): Also accept `pixel_control_token` / `agent_remote_token` from plain-LAN addresses. Leave it off unless you accept that anyone on the LAN path can read them.
 

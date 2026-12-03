@@ -610,7 +610,9 @@ def standalone_status() -> Dict[str, Any]:
     }
 
 
-def _tool(name: str, title: str, desc: str, props: Dict[str, Any], required: Optional[List[str]] = None, read_only: bool = False, idempotent: bool = True) -> Dict[str, Any]:
+def _tool(name: str, title: str, desc: str, props: Dict[str, Any], required: Optional[List[str]] = None, read_only: bool = False, idempotent: bool = True, open_world: bool = False) -> Dict[str, Any]:
+    # Every tool that changes state is destructiveHint=true, so MCP clients ask the user before running
+    # it instead of auto-approving it. openWorldHint marks tools that reach other devices (LAN scan, peer PC, phone).
     schema: Dict[str, Any] = {"type": "object", "properties": props}
     if required:
         schema["required"] = required
@@ -622,21 +624,20 @@ def _tool(name: str, title: str, desc: str, props: Dict[str, Any], required: Opt
         "annotations": {
             "title": title,
             "readOnlyHint": read_only,
-            "destructiveHint": False,
+            "destructiveHint": not read_only,
             "idempotentHint": idempotent,
-            "openWorldHint": False,
+            "openWorldHint": open_world,
         },
     }
 
 
 TOOLS_SPEC = [
     _tool("beam_status", "Get Unified Audio & Sonos Status", "Fetch live Sonos Beam, desktop audio, BeamLink, Android audio, and safety state.", {"refresh": {"type": "boolean"}}, read_only=True),
-    _tool("beam_discover", "Discover or Pin Sonos Beam", "Scan LAN via SSDP for Sonos speakers or pin set_ip. Without pin, only the already configured speaker is followed to a new IP (or the best match is pinned on first run).", {"pin": {"type": "boolean", "description": "true: pin the best-ranked speaker found, replacing the configured one. false: list only."}, "set_ip": {"type": "string"}}),
-    _tool("beam_volume", "Control Volume & Mute", "Get, set, step, ramp, or mute/unmute volume (enforces agent_max_volume unless force=true).", {
+    _tool("beam_discover", "Discover or Pin Sonos Beam", "Scan LAN via SSDP for Sonos speakers or pin set_ip. Without pin, only the already configured speaker is followed to a new IP (or the best match is pinned on first run).", {"pin": {"type": "boolean", "description": "true: pin the best-ranked speaker found, replacing the configured one. false: list only."}, "set_ip": {"type": "string"}}, open_world=True),
+    _tool("beam_volume", "Control Volume & Mute", "Get, set, step, ramp, or mute/unmute volume. Raising the volume is capped at agent_max_volume; agents cannot override the cap.", {
         "action": {"type": "string", "enum": ["get", "set", "step", "ramp", "mute", "unmute", "toggle_mute"]},
         "target": {"type": "string", "enum": ["active", "beam", "local"]},
         "value": {"type": "integer"},
-        "force": {"type": "boolean"},
     }, required=["action"], idempotent=False),
     _tool("beam_eq_and_dsp", "Configure EQ Presets & DSP", "Apply preset or batch-set bass, treble, height, dialog_sync, loudness, night_mode, speech_enhancement.", {
         "preset": {"type": "string", "enum": ["flat", "music", "cinema", "night", "voice"]},
@@ -658,23 +659,22 @@ TOOLS_SPEC = [
         "action": {"type": "string", "enum": ["status", "set_mode", "swap", "set_output", "pull_to_headphones", "configure"]},
         "mode": {"type": "string", "enum": ["auto", "host", "client", "off"]},
         "host_output": {"type": "string", "enum": ["follow", "spdif"]},
-        "remote_gain": {"type": "integer"},
+        "remote_gain": {"type": "integer", "description": "Peer mix gain percentage (0-100 for agents)."},
         "remote_mute": {"type": "boolean"},
         "buffer_ms": {"type": "integer"},
-    }, required=["action"]),
+    }, required=["action"], open_world=True),
     _tool("beam_android_audio", "Control Android / Pixel Audio Mixer", "Control 48 kHz raw-PCM Android audio streaming.", {
         "action": {"type": "string", "enum": ["status", "start", "beam", "stop", "toggle", "configure"]},
-        "gain": {"type": "integer"},
+        "gain": {"type": "integer", "description": "Android mix gain percentage (0-100 for agents)."},
         "mute": {"type": "boolean"},
         "buffer_ms": {"type": "integer"},
         "dup": {"type": "boolean"},
-    }, required=["action"]),
+    }, required=["action"], open_world=True),
     _tool("beam_announce", "Play Chime or TTS Announcement", "Play harmonic chime or speak TTS notification, or pause/resume/stop that playback.", {
         "action": {"type": "string", "enum": ["chime", "tts", "pause", "resume", "stop"]},
         "text": {"type": "string"},
         "volume": {"type": "integer"},
         "auto_return_optical": {"type": "boolean"},
-        "force": {"type": "boolean"},
     }, required=["action"], idempotent=False),
     _tool("beam_hardware", "Configure Speaker Hardware & Automation", "Control LED, touch buttons, IR, TV autoplay, sleep timer, rename, sleep auto-mute, and volume-key capture.", {
         "led": {"type": "boolean"},
@@ -690,7 +690,6 @@ TOOLS_SPEC = [
     _tool("beam_scene", "Apply High-Level Audio Scene", "Run a 1-call audio macro: cinema, music, late_night, focus_headphones, meeting_mute, stealth_hardware, tv_reset.", {
         "scene": {"type": "string", "enum": ["cinema", "music", "late_night", "focus_headphones", "meeting_mute", "stealth_hardware", "tv_reset"]},
         "volume": {"type": "integer"},
-        "force": {"type": "boolean"},
     }, required=["scene"]),
 ]
 
@@ -707,6 +706,25 @@ PROMPTS_SPEC = [
     {"name": "diagnose-audio", "description": "Diagnose Sonos UPnP, USB SPDIF, BeamLink RTT, and Android bridge."},
     {"name": "announce", "description": "Speak a TTS notification through Sonos Beam.", "arguments": [{"name": "message", "required": True}]},
 ]
+
+
+_BOOL_WORDS = {"true": True, "1": True, "on": True, "yes": True, "false": False, "0": False, "off": False, "no": False}
+
+
+def arg_bool(args: Dict[str, Any], key: str) -> Optional[bool]:
+    """
+    Strict boolean argument: JSON true/false, 0/1, or the words true/false/on/off/yes/no.
+    Anything else (absent, null, "maybe", 2) is None, so the setting is left alone. Plain bool()
+    would read the string "false" as True.
+    """
+    v = args.get(key)
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, int) and v in (0, 1):
+        return bool(v)
+    if isinstance(v, str):
+        return _BOOL_WORDS.get(v.strip().lower())
+    return None
 
 
 def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
@@ -730,11 +748,7 @@ def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict
             if not update_config({"beam_ip": set_ip, "beam_rincon": r_id, "beam_room": room, "beam_model": model}):
                 return False, {"ok": False, "error": "config_not_saved", "hint": config_problem() or "config.json could not be written."}
             return True, {"ok": True, "pinned": {"ip": set_ip, "room": room, "model": model, "rincon": r_id}}
-        pin_arg = args.get("pin")
-        if isinstance(pin_arg, str):
-            pin_arg = {"true": True, "1": True, "on": True, "false": False, "0": False, "off": False}.get(pin_arg.strip().lower())
-        elif pin_arg is not None:
-            pin_arg = bool(pin_arg)
+        pin_arg = arg_bool(args, "pin")
         found = discover_sonos_ssdp()
         first = select_discovered_speaker(found, rincon, ip, pin_arg)
         if first:
@@ -753,7 +767,6 @@ def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict
 
     if name == "beam_volume":
         act = str(args.get("action", "get")).lower()
-        force = bool(args.get("force", False))
         if act == "get":
             return True, standalone_status()["sonos"]
         if act in ("mute", "unmute", "toggle_mute"):
@@ -765,12 +778,20 @@ def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict
             if "value" not in args:
                 return False, {"ok": False, "error": "missing_value"}
             val = int(args["value"])
+            cur: Optional[int] = None
             if act == "step":
-                val = standalone_status()["sonos"]["volume"] + val
+                snap = standalone_status()["sonos"]
+                val = snap["volume"] + val
+                cur = snap["volume"] if snap["online"] else None
             val = max(0, min(100, val))
             max_v = agent_max_volume(cfg)
-            if not force and val > max_v:
-                return False, {"ok": False, "error": "volume_exceeds_agent_max", "requested": val, "agent_max_volume": max_v}
+            if val > max_v and act != "step":
+                snap = standalone_status()["sonos"]
+                cur = snap["volume"] if snap["online"] else None
+            # No agent override (a caller-set flag would be self-certification); lowering is always allowed.
+            if val > max_v and not (cur is not None and val <= cur):
+                return False, {"ok": False, "error": "volume_exceeds_agent_max", "requested": val, "agent_max_volume": max_v,
+                               "hint": f"Safety ceiling is {max_v}%. Agents cannot override it; only the user can raise agent_max_volume."}
             if val > 0:
                 sonos_soap(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetMute", "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>0</DesiredMute>")
             if act == "ramp":
@@ -806,34 +827,40 @@ def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict
             v = max(0, min(5, int(args["dialog_sync"])))
             sonos_soap(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetEQ", f"<InstanceID>0</InstanceID><EQType>AudioDelay</EQType><DesiredValue>{v}</DesiredValue>")
             applied["dialog_sync"] = v
-        if "loudness" in args and args["loudness"] is not None:
-            sonos_soap(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetLoudness", f"<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredLoudness>{1 if args['loudness'] else 0}</DesiredLoudness>")
-            applied["loudness"] = bool(args["loudness"])
-        if "night_mode" in args and args["night_mode"] is not None:
-            sonos_soap(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetEQ", f"<InstanceID>0</InstanceID><EQType>NightMode</EQType><DesiredValue>{1 if args['night_mode'] else 0}</DesiredValue>")
-            applied["night_mode"] = bool(args["night_mode"])
-        if "speech_enhancement" in args and args["speech_enhancement"] is not None:
-            sonos_soap(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetEQ", f"<InstanceID>0</InstanceID><EQType>DialogLevel</EQType><DesiredValue>{1 if args['speech_enhancement'] else 0}</DesiredValue>")
-            applied["speech_enhancement"] = bool(args["speech_enhancement"])
+        loudness = arg_bool(args, "loudness")
+        if loudness is not None:
+            sonos_soap(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetLoudness", f"<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredLoudness>{1 if loudness else 0}</DesiredLoudness>")
+            applied["loudness"] = loudness
+        night_mode = arg_bool(args, "night_mode")
+        if night_mode is not None:
+            sonos_soap(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetEQ", f"<InstanceID>0</InstanceID><EQType>NightMode</EQType><DesiredValue>{1 if night_mode else 0}</DesiredValue>")
+            applied["night_mode"] = night_mode
+        speech = arg_bool(args, "speech_enhancement")
+        if speech is not None:
+            sonos_soap(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetEQ", f"<InstanceID>0</InstanceID><EQType>DialogLevel</EQType><DesiredValue>{1 if speech else 0}</DesiredValue>")
+            applied["speech_enhancement"] = speech
         return True, {"ok": True, "standalone": True, "applied": applied}
 
-    if name == "beam_audio_route" and (args.get("optical_tv") or args.get("ungroup")):
-        if args.get("ungroup") or args.get("optical_tv"):
-            sonos_soap(ip, "/MediaRenderer/AVTransport/Control", "AVTransport", "BecomeCoordinatorOfStandaloneGroup", "<InstanceID>0</InstanceID>")
-        if args.get("optical_tv") and rincon:
+    optical_tv = arg_bool(args, "optical_tv") is True
+    ungroup = arg_bool(args, "ungroup") is True
+    if name == "beam_audio_route" and (optical_tv or ungroup):
+        sonos_soap(ip, "/MediaRenderer/AVTransport/Control", "AVTransport", "BecomeCoordinatorOfStandaloneGroup", "<InstanceID>0</InstanceID>")
+        if optical_tv and rincon:
             uri = f"x-sonos-htastream:{rincon}:spdif"
             sonos_soap(ip, "/MediaRenderer/AVTransport/Control", "AVTransport", "SetAVTransportURI", f"<InstanceID>0</InstanceID><CurrentURI>{uri}</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>")
             sonos_soap(ip, "/MediaRenderer/AVTransport/Control", "AVTransport", "Play", "<InstanceID>0</InstanceID><Speed>1</Speed>")
-        return True, {"ok": True, "standalone": True, "optical_tv": bool(args.get("optical_tv"))}
+        return True, {"ok": True, "standalone": True, "optical_tv": optical_tv}
 
     if name == "beam_hardware":
         applied = {}
-        if "led" in args:
-            sonos_soap(ip, "/DeviceProperties/Control", "DeviceProperties", "SetLEDState", f"<DesiredLEDState>{'On' if args['led'] else 'Off'}</DesiredLEDState>")
-            applied["led"] = bool(args["led"])
-        if "buttons_locked" in args:
-            sonos_soap(ip, "/DeviceProperties/Control", "DeviceProperties", "SetButtonLockState", f"<DesiredButtonLockState>{'On' if args['buttons_locked'] else 'Off'}</DesiredButtonLockState>")
-            applied["buttons_locked"] = bool(args["buttons_locked"])
+        led = arg_bool(args, "led")
+        if led is not None:
+            sonos_soap(ip, "/DeviceProperties/Control", "DeviceProperties", "SetLEDState", f"<DesiredLEDState>{'On' if led else 'Off'}</DesiredLEDState>")
+            applied["led"] = led
+        buttons_locked = arg_bool(args, "buttons_locked")
+        if buttons_locked is not None:
+            sonos_soap(ip, "/DeviceProperties/Control", "DeviceProperties", "SetButtonLockState", f"<DesiredButtonLockState>{'On' if buttons_locked else 'Off'}</DesiredButtonLockState>")
+            applied["buttons_locked"] = buttons_locked
         if "sleep_timer" in args:
             raw = str(args["sleep_timer"]).strip().lower()
             norm = {"": "", "off": "", "0": "", "15m": "00:15:00", "30m": "00:30:00", "60m": "01:00:00"}.get(raw, str(args["sleep_timer"]).strip())

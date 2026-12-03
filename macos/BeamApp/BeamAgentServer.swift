@@ -263,6 +263,16 @@ final class BeamAgentServer: @unchecked Sendable {
         return max(10, min(100, raw))
     }
 
+    /// Ceiling for target local (headphones / Mac speakers): the lower of agent_max_local_volume and agent_max_volume.
+    static func agentMaxLocalVolume(cfg: [String: Any]? = nil) -> Int {
+        let c = cfg ?? MacAudioHelper.loadConfig()
+        let raw = (c["agent_max_local_volume"] as? Int) ?? (c["agent_max_local_volume"] as? Double).map { Int($0.rounded()) } ?? 35
+        return min(agentMaxVolume(cfg: c), max(10, min(100, raw)))
+    }
+
+    /// Agents may set BeamLink / Android mix gain up to unity; above that only the user (UI, CLI).
+    static let agentMaxGainPercent = 100
+
     static func formatMcpClientConfig(client: String = "http") -> String {
         let c = client.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         // HTTP clients must send the per-install local secret; the stdio configs need none.
@@ -584,7 +594,7 @@ final class BeamAgentServer: @unchecked Sendable {
                 "instructions":
                     "Controls local Sonos Beam (UPnP :1400), macOS CoreAudio routing, symmetrical dual-PC BeamLink (UDP :18422/:18423), " +
                     "Android raw-PCM streaming, and non-destructive Chime/TTS announcements. " +
-                    "Call beam_status first if state is unknown, and respect agent_max_volume unless the user explicitly asks to exceed it.",
+                    "Call beam_status first if state is unknown. Volume increases are capped at agent_max_volume; agents cannot override the cap, so if the user wants it louder, ask them to raise Max Agent Vol themselves.",
             ]
             return (200, "application/json", rpcResultData(id: id, result: result), extraHeaders)
 
@@ -667,18 +677,22 @@ final class BeamAgentServer: @unchecked Sendable {
         }
     }
 
-    private func checkVolumeCeiling(_ targetVolume: Int, force: Bool) -> [String: Any]? {
-        let maxVol = Self.agentMaxVolume()
-        if !force && targetVolume > maxVol {
-            return [
-                "ok": false,
-                "error": "volume_exceeds_agent_max",
-                "requested": targetVolume,
-                "agent_max_volume": maxVol,
-                "hint": "Safety ceiling is \(maxVol)%. Use a value <= \(maxVol), raise Max Agent Vol in the Hardware tab, or pass force=true only if explicitly instructed.",
-            ]
-        }
-        return nil
+    /// Agents have no override: a caller-set flag is self-certification, so only the user raises
+    /// the ceiling (Hardware tab or config.json). Turning the volume down is always allowed.
+    private func checkVolumeCeiling(_ targetVolume: Int, local: Bool = false, current: Int? = nil) -> [String: Any]? {
+        let maxVol = local ? Self.agentMaxLocalVolume() : Self.agentMaxVolume()
+        if targetVolume <= maxVol { return nil }
+        if let cur = current, targetVolume <= cur { return nil }
+        return [
+            "ok": false,
+            "error": "volume_exceeds_agent_max",
+            "requested": targetVolume,
+            "target": local ? "local" : "beam",
+            "agent_max_volume": maxVol,
+            "hint": local
+                ? "Safety ceiling for headphones / Mac speakers is \(maxVol)%. Use a value <= \(maxVol). Agents cannot override it; only the user can raise agent_max_local_volume in config.json."
+                : "Safety ceiling is \(maxVol)%. Use a value <= \(maxVol). Agents cannot override it; only the user can raise Max Agent Vol in the Hardware tab.",
+        ]
     }
 
     private func triggerRefresh() {
@@ -753,7 +767,6 @@ final class BeamAgentServer: @unchecked Sendable {
         guard let vm = vm else { return (false, ["ok": false, "error": "unavailable"]) }
         let action = ((args["action"] as? String) ?? "get").lowercased()
         let target = ((args["target"] as? String) ?? "active").lowercased()
-        let force = Self.boolArg(args, "force") ?? false
         let ui = readUiSnap()
 
         let useLocal: Bool
@@ -785,7 +798,7 @@ final class BeamAgentServer: @unchecked Sendable {
                     return (false, ["ok": false, "error": "missing_value", "hint": "Provide integer 'value' (0-100 or signed delta for step)."])
                 }
                 let desired = action == "step" ? max(0, min(100, mac.defaultVolumePercent + rawVal)) : max(0, min(100, rawVal))
-                if let err = checkVolumeCeiling(desired, force: force) { return (false, err) }
+                if let err = checkVolumeCeiling(desired, local: true, current: mac.defaultVolumePercent) { return (false, err) }
                 MacAudioHelper.setDefaultOutputVolume(desired)
                 if desired > 0 && mac.defaultMuted { MacAudioHelper.setDefaultOutputMute(false) }
                 triggerRefresh()
@@ -826,14 +839,21 @@ final class BeamAgentServer: @unchecked Sendable {
                 return (false, ["ok": false, "error": "missing_value", "hint": "Provide integer 'value' (0-100 or signed delta for step)."])
             }
             let desired: Int
+            var current: Int? = nil
             if action == "step" {
                 let volXml = (try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "GetVolume", body: "<InstanceID>0</InstanceID><Channel>Master</Channel>")) ?? ""
                 let cur = Int(SonosUPnPClient.xmlTag("CurrentVolume", in: volXml) ?? "") ?? ui.volume
                 desired = max(0, min(100, cur + rawVal))
+                current = cur
             } else {
                 desired = max(0, min(100, rawVal))
+                if desired > Self.agentMaxVolume() {
+                    // Above the ceiling is still fine when it lowers the current volume.
+                    let volXml = (try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "GetVolume", body: "<InstanceID>0</InstanceID><Channel>Master</Channel>")) ?? ""
+                    current = Int(SonosUPnPClient.xmlTag("CurrentVolume", in: volXml) ?? "")
+                }
             }
-            if let err = checkVolumeCeiling(desired, force: force) { return (false, err) }
+            if let err = checkVolumeCeiling(desired, current: current) { return (false, err) }
 
             if desired > 0 {
                 _ = try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetMute",
@@ -998,7 +1018,7 @@ final class BeamAgentServer: @unchecked Sendable {
                 vm.linkEngine.setHostOutputMode(ho)
             }
             if let g = Self.intArg(args, "remote_gain") {
-                vm.linkEngine.setRemoteGain(Double(max(0, min(150, g))) / 100.0)
+                vm.linkEngine.setRemoteGain(Double(max(0, min(Self.agentMaxGainPercent, g))) / 100.0)
             }
             if let m = Self.boolArg(args, "remote_mute") {
                 vm.linkEngine.setRemoteMuted(m)
@@ -1037,7 +1057,7 @@ final class BeamAgentServer: @unchecked Sendable {
             vm.pixelAudioBridge.toggle()
         case "configure":
             if let g = Self.intArg(args, "gain") {
-                vm.linkEngine.setPixelGain(Double(max(0, min(150, g))) / 100.0)
+                vm.linkEngine.setPixelGain(Double(max(0, min(Self.agentMaxGainPercent, g))) / 100.0)
             }
             if let m = Self.boolArg(args, "mute") {
                 vm.linkEngine.setPixelMuted(m)
@@ -1064,11 +1084,10 @@ final class BeamAgentServer: @unchecked Sendable {
             return (false, ["ok": false, "error": "sonos_not_configured", "hint": "Run beam_discover first."])
         }
         let action = ((args["action"] as? String) ?? "chime").lowercased()
-        let force = Self.boolArg(args, "force") ?? false
 
         if let vol = Self.intArg(args, "volume") {
             let clamped = max(0, min(100, vol))
-            if let err = checkVolumeCeiling(clamped, force: force) { return (false, err) }
+            if let err = checkVolumeCeiling(clamped) { return (false, err) }
             _ = try? vm.client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetVolume",
                                     body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>\(clamped)</DesiredVolume>")
         }
@@ -1170,8 +1189,7 @@ final class BeamAgentServer: @unchecked Sendable {
         guard let vm = vm else { return (false, ["ok": false, "error": "unavailable"]) }
         let scene = ((args["scene"] as? String) ?? "").lowercased()
         let vol = Self.intArg(args, "volume")
-        let force = Self.boolArg(args, "force") ?? false
-        if let v = vol, let err = checkVolumeCeiling(max(0, min(100, v)), force: force) {
+        if let v = vol, let err = checkVolumeCeiling(max(0, min(100, v))) {
             return (false, err)
         }
 
@@ -1179,14 +1197,14 @@ final class BeamAgentServer: @unchecked Sendable {
         case "cinema":
             _ = executeAudioRoute(["optical_tv": true, "ungroup": true])
             _ = executeEqAndDsp(["preset": "cinema", "dialog_sync": 0])
-            if let v = vol { _ = executeVolume(["target": "beam", "action": "set", "value": v, "force": force]) }
+            if let v = vol { _ = executeVolume(["target": "beam", "action": "set", "value": v]) }
             else { _ = executeVolume(["target": "beam", "action": "unmute"]) }
             return (true, ["ok": true, "scene": "cinema", "summary": "Optical TV + Cinema EQ + Dialog Sync 0ms"])
 
         case "music":
             _ = executeAudioRoute(["optical_tv": true])
             _ = executeEqAndDsp(["preset": "music"])
-            if let v = vol { _ = executeVolume(["target": "beam", "action": "set", "value": v, "force": force]) }
+            if let v = vol { _ = executeVolume(["target": "beam", "action": "set", "value": v]) }
             return (true, ["ok": true, "scene": "music", "summary": "Optical TV + Music EQ"])
 
         case "late_night":
@@ -1194,7 +1212,7 @@ final class BeamAgentServer: @unchecked Sendable {
             _ = executeEqAndDsp(["preset": "night"])
             let ui = readUiSnap()
             if ui.online && (vol != nil || ui.volume > cap) {
-                _ = executeVolume(["target": "beam", "action": "ramp", "value": cap, "force": force])
+                _ = executeVolume(["target": "beam", "action": "ramp", "value": cap])
             }
             return (true, ["ok": true, "scene": "late_night", "volume_cap": cap, "summary": "Night preset + Night Mode + Speech Enhancement + gentle volume cap"])
 
@@ -1306,6 +1324,7 @@ final class BeamAgentServer: @unchecked Sendable {
             "agent_safety": [
                 "mcp_enabled": Self.isAgentMcpEnabled(cfg: cfg),
                 "agent_max_volume": Self.agentMaxVolume(cfg: cfg),
+                "agent_max_local_volume": Self.agentMaxLocalVolume(cfg: cfg),
                 "remote_token_configured": !((cfg["agent_remote_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
                 "mcp_endpoint": "http://127.0.0.1:\(ui.port)/mcp",
                 "events_sse": "http://127.0.0.1:\(ui.port)/api/v1/events",
@@ -1447,8 +1466,12 @@ final class BeamAgentServer: @unchecked Sendable {
         properties: [String: Any],
         required: [String]? = nil,
         readOnly: Bool = false,
-        idempotent: Bool = true
+        idempotent: Bool = true,
+        openWorld: Bool = false
     ) -> [String: Any] {
+        // Every tool that changes state is destructiveHint=true, so MCP clients ask the user before
+        // running it instead of treating it as safe to auto-approve. openWorldHint marks tools
+        // that reach other devices on the network (LAN scan, peer PC, phone).
         var schema: [String: Any] = ["type": "object", "properties": properties]
         if let req = required, !req.isEmpty { schema["required"] = req }
         return [
@@ -1459,9 +1482,9 @@ final class BeamAgentServer: @unchecked Sendable {
             "annotations": [
                 "title": title,
                 "readOnlyHint": readOnly,
-                "destructiveHint": false,
+                "destructiveHint": !readOnly,
                 "idempotentHint": idempotent,
-                "openWorldHint": false,
+                "openWorldHint": openWorld,
             ],
         ]
     }
@@ -1482,14 +1505,13 @@ final class BeamAgentServer: @unchecked Sendable {
                  properties: [
                      "pin": prop("boolean", "true: pin the best-ranked speaker found, replacing the configured one. false: list only. Omitted: only the configured speaker is followed to a new IP (the best match is pinned on first run)."),
                      "set_ip": prop("string", "Optional IPv4 address to verify and pin directly."),
-                 ]),
+                 ], openWorld: true),
         makeTool("beam_volume", title: "Control Volume & Mute",
-                 description: "Get, set, step (+/- delta), smoothly ramp volume, or mute/unmute/toggle. Supports 'active' (context-aware), 'beam' (Sonos), or 'local' (Headphones/Mac Speakers). Enforces agent_max_volume unless force=true.",
+                 description: "Get, set, step (+/- delta), smoothly ramp volume, or mute/unmute/toggle. Supports 'active' (context-aware), 'beam' (Sonos), or 'local' (Headphones/Mac Speakers). Raising the volume is capped at agent_max_volume (and agent_max_local_volume for 'local'); agents cannot override the cap.",
                  properties: [
                      "action": prop("string", "Volume operation to perform.", enumVals: ["get", "set", "step", "ramp", "mute", "unmute", "toggle_mute"]),
                      "target": prop("string", "Target endpoint (default: active).", enumVals: ["active", "beam", "local"]),
                      "value": prop("integer", "Target volume 0-100 (for set/ramp) or signed delta like 5 / -5 (for step)."),
-                     "force": prop("boolean", "Override agent_max_volume safety ceiling ONLY when explicitly requested by the user."),
                  ], required: ["action"], idempotent: false),
         makeTool("beam_eq_and_dsp", title: "Configure EQ Presets & DSP",
                  description: "Apply a named EQ preset and/or batch-update Bass, Treble, Height, Dialog Sync, Loudness, Night Mode, and Speech Enhancement in one call.",
@@ -1517,29 +1539,28 @@ final class BeamAgentServer: @unchecked Sendable {
                      "action": prop("string", "BeamLink action.", enumVals: ["status", "set_mode", "swap", "set_output", "pull_to_headphones", "configure"]),
                      "mode": prop("string", "Role mode.", enumVals: ["auto", "host", "client", "off"]),
                      "host_output": prop("string", "Primary output routing.", enumVals: ["follow", "spdif"]),
-                     "remote_gain": prop("integer", "Peer audio mix gain percentage (0-150)."),
+                     "remote_gain": prop("integer", "Peer audio mix gain percentage (0-100 for agents)."),
                      "remote_mute": prop("boolean", "Mute/unmute incoming peer audio mix."),
                      "buffer_ms": prop("integer", "Jitter buffer target in ms (6, 10, or 16)."),
                      "auto_pull_headphones": prop("boolean", "Auto-claim Primary (Follow Selected) when Headphones are plugged in/selected and return to Auto on unplug."),
-                 ], required: ["action"]),
+                 ], required: ["action"], openWorld: true),
         makeTool("beam_android_audio", title: "Control Android / Pixel Audio Mixer",
                  description: "Start, stop, toggle, or configure raw 48 kHz stereo PCM audio streaming from a connected Android/Pixel device.",
                  properties: [
                      "action": prop("string", "Android audio action.", enumVals: ["status", "start", "beam", "stop", "toggle", "configure"]),
-                     "gain": prop("integer", "Android audio mix gain percentage (0-150)."),
+                     "gain": prop("integer", "Android audio mix gain percentage (0-100 for agents)."),
                      "mute": prop("boolean", "Mute/unmute Android audio mix."),
                      "buffer_ms": prop("integer", "Adaptive jitter buffer target in ms (35, 50, or 80)."),
                      "dup": prop("boolean", "Also play audio on the phone speaker while streaming."),
                      "auto_on_headphones": prop("boolean", "Auto-stream Pixel audio into Headphones when Headphones are plugged in/selected (stops on unplug)."),
-                 ], required: ["action"]),
+                 ], required: ["action"], openWorld: true),
         makeTool("beam_announce", title: "Play Chime or TTS Announcement",
-                 description: "Play a non-destructive harmonic chime or speak a TTS notification through Sonos Beam (with automatic return to Optical TV), or pause/resume/stop that playback.",
+                 description: "Play a harmonic chime or speak a TTS notification through Sonos Beam (with automatic return to Optical TV), or pause/resume/stop that playback.",
                  properties: [
                      "action": prop("string", "Playback/announcement action.", enumVals: ["chime", "tts", "pause", "resume", "stop"]),
                      "text": prop("string", "Text to speak aloud via TTS (for action='tts')."),
-                     "volume": prop("integer", "Optional announcement volume 0-100 (enforces agent_max_volume unless force=true)."),
+                     "volume": prop("integer", "Optional announcement volume 0-100 (capped at agent_max_volume)."),
                      "auto_return_optical": prop("boolean", "Automatically return Sonos Beam to Optical TV when finished (default true)."),
-                     "force": prop("boolean", "Override agent_max_volume if explicitly requested."),
                  ], required: ["action"], idempotent: false),
         makeTool("beam_hardware", title: "Configure Speaker Hardware & Automation",
                  description: "Control Sonos Beam Status LED, Touch Button Lock, IR Repeater, IR LED Feedback, TV Autoplay, Sleep Timer, room rename, Auto-Mute on Sleep, and Capture Volume Keys.",
@@ -1558,8 +1579,7 @@ final class BeamAgentServer: @unchecked Sendable {
                  description: "Execute a multi-step audio macro in one call: cinema, music, late_night, focus_headphones, meeting_mute, stealth_hardware, or tv_reset.",
                  properties: [
                      "scene": prop("string", "Scene macro name.", enumVals: ["cinema", "music", "late_night", "focus_headphones", "meeting_mute", "stealth_hardware", "tv_reset"]),
-                     "volume": prop("integer", "Optional target volume 0-100 (enforces agent_max_volume unless force=true)."),
-                     "force": prop("boolean", "Override agent_max_volume if explicitly requested."),
+                     "volume": prop("integer", "Optional target volume 0-100 (capped at agent_max_volume)."),
                  ], required: ["scene"]),
     ]
 

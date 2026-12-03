@@ -98,6 +98,9 @@ public sealed class BeamConfigData
     [JsonPropertyName("agent_max_volume")]
     public int AgentMaxVolume { get; set; } = 50;
 
+    [JsonPropertyName("agent_max_local_volume")]
+    public int AgentMaxLocalVolume { get; set; } = 35;
+
     [JsonPropertyName("agent_remote_token")]
     public string AgentRemoteToken { get; set; } = "";
 

@@ -166,7 +166,14 @@
       "minimum": 10,
       "maximum": 100,
       "default": 50,
-      "description": "Volume ceiling for agent-initiated volume changes (clamped to 10..100)."
+      "description": "Volume ceiling for agent-initiated volume changes (clamped to 10..100). Agents cannot override it; only the user raises it."
+    },
+    "agent_max_local_volume": {
+      "type": "integer",
+      "minimum": 10,
+      "maximum": 100,
+      "default": 35,
+      "description": "Lower ceiling for agent volume changes on this computer's own output (headphones, PC/Mac speakers; target local). The lower of this and agent_max_volume applies."
     },
     "agent_remote_token": {
       "type": "string",
