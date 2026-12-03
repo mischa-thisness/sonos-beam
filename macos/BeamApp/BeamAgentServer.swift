@@ -51,6 +51,82 @@ enum LanText {
     }
 }
 
+// MARK: - Request checks for the :18420 listener
+
+/// Route-independent checks: the Host header (DNS-rebinding defence) and the browser Fetch Metadata
+/// header (cross-site requests). Mirrors windows/BeamWin/Services/LocalControlGuard.cs.
+enum BeamHTTPGuard {
+    private static let ownHostNames: [String] = {
+        var names: [String] = []
+        var buf = [CChar](repeating: 0, count: 256)
+        if gethostname(&buf, buf.count) == 0 { names.append(String(cString: buf)) }
+        names.append(ProcessInfo.processInfo.hostName)
+        var out: [String] = []
+        for raw in names {
+            var n = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            while n.hasSuffix(".") { n.removeLast() }
+            if n.hasSuffix(".local") { n.removeLast(".local".count) }
+            if !n.isEmpty && !out.contains(n) { out.append(n) }
+        }
+        return out
+    }()
+
+    /// True when the Host header names this machine: an IPv4 or IPv6 literal, "localhost", the
+    /// machine's own host name (optionally with ".local") or its Tailscale MagicDNS name
+    /// ("name.tailnet.ts.net"). A missing header (HTTP/1.0 tools) is allowed; browsers always send one.
+    static func isAllowedHost(_ hostHeader: String?) -> Bool {
+        guard let raw = hostHeader else { return true }
+        let h = raw.trimmingCharacters(in: .whitespaces)
+        if h.isEmpty { return false }
+
+        if h.hasPrefix("[") {
+            guard let close = h.firstIndex(of: "]") else { return false }
+            let inner = String(h[h.index(after: h.startIndex)..<close])
+            guard isPortSuffix(String(h[h.index(after: close)...])) else { return false }
+            var v6 = in6_addr()
+            return inet_pton(AF_INET6, inner, &v6) == 1
+        }
+
+        var name = h
+        if let colon = h.lastIndex(of: ":") {
+            guard isPortSuffix(String(h[colon...])) else { return false }
+            name = String(h[..<colon])
+        }
+        name = name.lowercased()
+        while name.hasSuffix(".") { name.removeLast() }
+        if name.isEmpty { return false }
+        if name == "localhost" || isDottedQuad(name) { return true }
+
+        for own in ownHostNames {
+            if name == own || name == own + ".local" { return true }
+            if name.hasPrefix(own + ".") && name.hasSuffix(".ts.net") { return true }
+        }
+        return false
+    }
+
+    /// True when a browser marked the request as coming from another site (Sec-Fetch-Site other than
+    /// "none", a typed URL, or "same-origin"). Non-browser clients do not send the header.
+    static func isCrossSiteBrowserRequest(_ secFetchSite: String?) -> Bool {
+        guard let v = secFetchSite?.trimmingCharacters(in: .whitespaces).lowercased() else { return false }
+        return v != "none" && v != "same-origin"
+    }
+
+    private static func isPortSuffix(_ s: String) -> Bool {
+        if s.isEmpty { return true }
+        guard s.hasPrefix(":"), s.count > 1, s.count <= 6 else { return false }
+        return s.dropFirst().allSatisfy { $0.isASCII && $0.isNumber }
+    }
+
+    private static func isDottedQuad(_ s: String) -> Bool {
+        let parts = s.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return false }
+        for p in parts {
+            guard (1...3).contains(p.count), p.allSatisfy({ $0.isASCII && $0.isNumber }), let v = Int(p), v <= 255 else { return false }
+        }
+        return true
+    }
+}
+
 final class BeamAgentServer: @unchecked Sendable {
     static let serverVersion = "1.5.0"
     static let supportedProtocols: Set<String> = [

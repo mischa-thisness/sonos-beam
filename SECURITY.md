@@ -13,6 +13,9 @@
    - The listener itself binds all interfaces because the Sonos speaker (media), BeamLink peers and the phone must reach it; every route on it is gated by source and/or token as described here.
 2. **Browser CSRF / DNS-Rebinding Protection:**
    - All control endpoints on `TCP :18420` reject requests carrying a browser `Origin:` header with `403 Forbidden` (`browser_origin_forbidden`) and return `Cache-Control: no-store`.
+   - Every route that changes state (`/beamlink/*`, `/pixel-audio/*` other than the bare status, `/mcp`, `POST /api/v1/*`) accepts `POST` only; `GET` returns `405`. A cross-site `<img>` or link (which carries no `Origin:`) can no longer start phone capture or change the BeamLink role.
+   - Every request on `:18420`, media included, must carry a `Host:` that names this machine (an IP literal, `localhost`, the machine's own host name or `<name>.local` / `<name>.<tailnet>.ts.net`); anything else gets `403 host_not_allowed`, which stops DNS-rebinding pages from reading status or media.
+   - Requests a browser marks as `Sec-Fetch-Site: cross-site` or `same-site` get `403 cross_site_forbidden`.
 3. **Constant-Time Token Authentication & Automatic Secret Redaction:**
    - Optional remote MCP/REST access requires a constant-time `Authorization: Bearer <agent_remote_token>` match.
    - Android remote control on `:18420` requires either an allowlisted IP (`pixel_allowed_ips`) or a constant-time `X-Beam-Token` (`pixel_control_token`) match.

@@ -419,6 +419,22 @@ public sealed class LocalLosslessStreamServer : IDisposable
                 var remoteIp = (client.Client.RemoteEndPoint as IPEndPoint)?.Address;
                 bool isLoopback = remoteIp != null && IPAddress.IsLoopback(remoteIp);
 
+                // DNS-rebinding and cross-site defence for every route, media included: the Host must
+                // name this machine and a browser must not mark the request as coming from another site.
+                reqHeaders.TryGetValue("Host", out var hostHeader);
+                reqHeaders.TryGetValue("Sec-Fetch-Site", out var fetchSite);
+                if (!LocalControlGuard.IsAllowedHost(hostHeader) || LocalControlGuard.IsCrossSiteBrowserRequest(fetchSite))
+                {
+                    var rejected = Encoding.UTF8.GetBytes(LocalControlGuard.IsAllowedHost(hostHeader)
+                        ? "{\"ok\":false,\"error\":\"cross_site_forbidden\"}"
+                        : "{\"ok\":false,\"error\":\"host_not_allowed\"}");
+                    var rhdr = Encoding.ASCII.GetBytes($"HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {rejected.Length}\r\nConnection: close\r\n\r\n");
+                    await stream.WriteAsync(rhdr, ct).ConfigureAwait(false);
+                    if (method != "HEAD") await stream.WriteAsync(rejected, ct).ConfigureAwait(false);
+                    await stream.FlushAsync(ct).ConfigureAwait(false);
+                    return;
+                }
+
                 // Embedded AI Agent & MCP routes: /mcp, /api/v1/*, /openapi.json, /.well-known/agent.json
                 bool isAgentRoute =
                     string.Equals(key, "mcp", StringComparison.OrdinalIgnoreCase) ||

@@ -1320,8 +1320,8 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
 
     private (int StatusCode, byte[] Body) HandleBeamLinkHttp(string method, string key)
     {
-        bool allowMutate = method is "POST" or "GET";
-        if (!allowMutate) return (405, "{\"ok\":false,\"error\":\"method_not_allowed\"}"u8.ToArray());
+        // Every /beamlink/* route changes state: POST only, so a cross-site <img> or link cannot trigger it.
+        if (method != "POST") return (405, "{\"ok\":false,\"error\":\"method_not_allowed\"}"u8.ToArray());
 
         if (key == "beamlink/swap")
         {
@@ -1397,9 +1397,13 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
 
     private (int StatusCode, byte[] Body) HandlePixelAudioHttp(string method, string key)
     {
-        bool allowMutate = method is "POST" or "GET";
+        // Status is a read (GET/HEAD); every other /pixel-audio/* route changes state and is POST only.
+        bool allowMutate = method == "POST";
         if (key == "pixel-audio")
+        {
+            if (method is not ("GET" or "HEAD")) return (405, "{\"ok\":false,\"error\":\"method_not_allowed\"}"u8.ToArray());
             return (200, PixelAudioEngine.GetStatusJsonBytes());
+        }
 
         if (key == "pixel-audio/start" || key == "pixel-audio/beam")
         {

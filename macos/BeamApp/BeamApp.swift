@@ -546,6 +546,8 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
 
         // Parse security headers (CSRF Origin check + optional X-Beam-Token / Authorization Bearer)
         var hasOrigin = false
+        var hostHeader: String? = nil
+        var fetchSite: String? = nil
         var authToken: String? = Self.extractQueryToken(from: rawPath)
         var bearerToken: String? = nil
         for line in lines.dropFirst() {
@@ -553,6 +555,10 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
             let low = line.lowercased()
             if low.hasPrefix("origin:") {
                 hasOrigin = true
+            } else if low.hasPrefix("host:") {
+                hostHeader = line.dropFirst("host:".count).trimmingCharacters(in: .whitespaces)
+            } else if low.hasPrefix("sec-fetch-site:") {
+                fetchSite = line.dropFirst("sec-fetch-site:".count).trimmingCharacters(in: .whitespaces)
             } else if low.hasPrefix("x-beam-token:") {
                 let val = line.dropFirst("x-beam-token:".count).trimmingCharacters(in: .whitespaces)
                 if !val.isEmpty { authToken = val }
@@ -563,6 +569,17 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
                     if !b.isEmpty { bearerToken = b }
                 }
             }
+        }
+
+        // DNS-rebinding and cross-site defence for every route, media included: the Host must name
+        // this machine and a browser must not mark the request as coming from another site.
+        if !BeamHTTPGuard.isAllowedHost(hostHeader) {
+            sendJSON(fd, status: "403 Forbidden", body: Data("{\"ok\":false,\"error\":\"host_not_allowed\"}".utf8), method: method)
+            return
+        }
+        if BeamHTTPGuard.isCrossSiteBrowserRequest(fetchSite) {
+            sendJSON(fd, status: "403 Forbidden", body: Data("{\"ok\":false,\"error\":\"cross_site_forbidden\"}".utf8), method: method)
+            return
         }
 
         // Embedded AI Agent & MCP routes: /mcp, /api/v1/*, /openapi.json, /.well-known/agent.json
@@ -1325,7 +1342,8 @@ final class BeamViewModel: ObservableObject {
         }
         streamServer.beamLinkHandler = { [weak self] method, key in
             guard let self = self else { return (500, Data("{\"ok\":false}".utf8)) }
-            guard method == "POST" || method == "GET" else {
+            // Every /beamlink/* route changes state: POST only, so a cross-site <img> or link cannot trigger it.
+            guard method == "POST" else {
                 return (405, Data("{\"ok\":false,\"error\":\"method_not_allowed\"}".utf8))
             }
             if key == "beamlink/swap" {
@@ -1353,18 +1371,26 @@ final class BeamViewModel: ObservableObject {
         streamServer.pixelAudioHandler = { [weak self] method, key in
             guard let self = self else { return (500, Data("{\"ok\":false}".utf8)) }
             let bridge = self.pixelAudioBridge
+            // Status is a read (GET/HEAD); every other /pixel-audio/* route changes state and is POST only.
+            if key == "pixel-audio" {
+                guard method == "GET" || method == "HEAD" else {
+                    return (405, Data("{\"ok\":false,\"error\":\"method_not_allowed\"}".utf8))
+                }
+            } else if method != "POST" {
+                return (405, Data("{\"ok\":false,\"error\":\"method_not_allowed\"}".utf8))
+            }
             switch key {
             case "pixel-audio":
                 return (200, bridge.statusJSON())
             case "pixel-audio/start":
-                if method == "POST" || method == "GET" {
+                if method == "POST" {
                     Task { @MainActor [weak self] in self?.suppressAutoPixelUntilHeadphoneChange = false }
                     bridge.start()
                     return (200, bridge.statusJSON())
                 }
                 return (405, Data("{\"ok\":false,\"error\":\"method_not_allowed\"}".utf8))
             case "pixel-audio/beam":
-                if method == "POST" || method == "GET" {
+                if method == "POST" {
                     let liveMac = MacAudioHelper.inspect()
                     let linkSnap = self.linkEngine.snapshot()
                     // Guard: never yank audio off active Headphones onto Sonos Beam when HostOutputMode is Follow Selected
@@ -1384,7 +1410,7 @@ final class BeamViewModel: ObservableObject {
                 }
                 return (405, Data("{\"ok\":false,\"error\":\"method_not_allowed\"}".utf8))
             case "pixel-audio/stop":
-                if method == "POST" || method == "GET" {
+                if method == "POST" {
                     Task { @MainActor [weak self] in
                         guard let self = self else { return }
                         self.autoStartedPixelForHeadphones = false
@@ -1395,7 +1421,7 @@ final class BeamViewModel: ObservableObject {
                 }
                 return (405, Data("{\"ok\":false,\"error\":\"method_not_allowed\"}".utf8))
             case "pixel-audio/toggle":
-                if method == "POST" || method == "GET" {
+                if method == "POST" {
                     let stopping = bridge.snapshot().isStreaming || bridge.snapshot().isConnecting
                     Task { @MainActor [weak self] in
                         guard let self = self else { return }

@@ -296,7 +296,7 @@ Both `Beam.app` and `BeamWin` share the exact same config schema at `~/.config/s
 
 - **Zero Cloud:** All Sonos UPnP, BeamLink UDP, Android bridge, and MCP/REST/SSE traffic stays strictly on your local network (or private Tailscale mesh).
 - **Strict IP Allowlists:** `UDP :18422` (audio) and `UDP :18423` (control) drop packets from any IP not in your configured `link_peer_ips` / `pixel_allowed_ips`.
-- **Browser CSRF / DNS-Rebinding Defense:** All control endpoints on `TCP :18420` reject any request carrying a browser `Origin:` header (`403`) and return `Cache-Control: no-store`. BeamLink role-control routes are loopback-only (`127.0.0.1`), MCP/REST routes require loopback or a constant-time `Authorization: Bearer <agent_remote_token>`, and Android remote control requires either an allowlisted IP or a constant-time `X-Beam-Token` match.
+- **Browser CSRF / DNS-Rebinding Defense:** All control endpoints on `TCP :18420` reject any request carrying a browser `Origin:` header (`403`) and return `Cache-Control: no-store`. State-changing routes accept `POST` only, every request must carry a `Host:` naming this machine (no DNS rebinding), and browser `Sec-Fetch-Site: cross-site` requests are refused. BeamLink role-control routes are loopback-only (`127.0.0.1`), MCP/REST routes require loopback or a constant-time `Authorization: Bearer <agent_remote_token>`, and Android remote control requires either an allowlisted IP or a constant-time `X-Beam-Token` match.
 - **Secret Redaction & Agent Volume Cap:** `beam://config` and `GET /api/v1/config` automatically redact `agent_remote_token` and `pixel_control_token`, and `agent_max_volume` protects against runaway volume commands.
 
 ---
