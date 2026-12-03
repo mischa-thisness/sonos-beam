@@ -48,9 +48,12 @@ public sealed class BeamAgentServer
         _vm = vm;
     }
 
+    /// <summary>
+    /// True when <paramref name="token"/> is the configured agent_remote_token. Loopback callers are not
+    /// authorized here by address alone; they use the local secret (see LocalControlGuard).
+    /// </summary>
     public static bool AuthorizeAgentRequest(IPAddress remoteIp, string? token)
     {
-        if (IPAddress.IsLoopback(remoteIp)) return true;
         var expected = BeamConfig.Load().AgentRemoteToken?.Trim() ?? "";
         if (string.IsNullOrEmpty(expected) || string.IsNullOrEmpty(token)) return false;
         return ConstantTimeEquals(token.Trim(), expected);
@@ -1245,6 +1248,7 @@ public sealed class BeamAgentServer
         safety = new
         {
             loopback_only_default = true,
+            local_auth = "Authorization: Bearer <contents of local-token next to config.json>",
             browser_origin_blocked = true,
             agent_max_volume = Math.Clamp(cfg.AgentMaxVolume, 10, 100)
         }
@@ -1524,18 +1528,28 @@ public sealed class BeamAgentServer
             {
                 servers = new Dictionary<string, object>
                 {
-                    ["sonos-beam"] = new { type = "http", url = "http://127.0.0.1:18420/mcp" }
+                    ["sonos-beam"] = new { type = "http", url = "http://127.0.0.1:18420/mcp", headers = LocalAuthHeaders() }
                 }
             }, PrettyJson),
             _ => JsonSerializer.Serialize(new
             {
                 mcpServers = new Dictionary<string, object>
                 {
-                    ["sonos-beam"] = new { url = "http://127.0.0.1:18420/mcp" }
+                    ["sonos-beam"] = new { url = "http://127.0.0.1:18420/mcp", headers = LocalAuthHeaders() }
                 }
             }, PrettyJson)
         };
     }
+
+    /// <summary>
+    /// Authorization header for HTTP MCP client configs: the local secret when BeamWin has created it,
+    /// otherwise a placeholder that says where it will be. The stdio configs need no secret.
+    /// </summary>
+    private static Dictionary<string, string> LocalAuthHeaders() => new()
+    {
+        ["Authorization"] = LocalControlGuard.LocalAuthorizationHeader()
+            ?? $"Bearer <start BeamWin once, then paste the contents of {LocalControlGuard.LocalTokenPath}>"
+    };
 
     public static async Task<int> RunStdioMcpAsync()
     {
@@ -1543,6 +1557,13 @@ public sealed class BeamAgentServer
         using var stdout = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(encoderShouldEmitUTF8Identifier: false)) { AutoFlush = true };
         using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
         string baseUrl = Environment.GetEnvironmentVariable("SONOS_BEAM_URL")?.TrimEnd('/') ?? "http://127.0.0.1:18420";
+        // SONOS_BEAM_TOKEN is the agent_remote_token for a remote desktop; local calls use the local
+        // secret, which is never sent anywhere but loopback.
+        string? remoteToken = Environment.GetEnvironmentVariable("SONOS_BEAM_TOKEN")?.Trim();
+        bool baseIsLoopback = Uri.TryCreate(baseUrl, UriKind.Absolute, out var baseUri) && baseUri.IsLoopback;
+        string? authHeader = !string.IsNullOrEmpty(remoteToken) ? "Bearer " + remoteToken
+            : baseIsLoopback ? LocalControlGuard.LocalAuthorizationHeader() : null;
+        if (authHeader != null) http.DefaultRequestHeaders.TryAddWithoutValidation("Authorization", authHeader);
         string? line;
         while ((line = await stdin.ReadLineAsync().ConfigureAwait(false)) != null)
         {

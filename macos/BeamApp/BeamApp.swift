@@ -264,6 +264,9 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
         running = true
         lock.unlock()
 
+        // Control routes require the per-install local secret even from loopback (see BeamHTTPGuard).
+        BeamHTTPGuard.ensureLocalToken()
+
         DispatchQueue.global(qos: .utility).async { [weak self] in
             self?.serveLoop()
         }
@@ -417,6 +420,9 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
         _ = sendAll(fd, Data(hdr.utf8))
         if method != "HEAD" { _ = sendAll(fd, body) }
     }
+
+    private static let localTokenRequiredJSON =
+        "{\"ok\":false,\"error\":\"local_token_required\",\"hint\":\"Send Authorization: Bearer <contents of local-token next to config.json, e.g. ~/.config/sonos-beam/local-token>. The sonos-beam CLI and mcp/sonos_beam_mcp.py read it automatically.\"}"
 
     private static func extractQueryToken(from rawPath: String) -> String? {
         guard let qIdx = rawPath.firstIndex(of: "?") else { return nil }
@@ -582,6 +588,12 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
             return
         }
 
+        // Loopback is not trusted on its own: other local users, tools and container port proxies arrive
+        // from 127.0.0.1 too. Local callers prove themselves with the per-install secret from
+        // ~/.config/sonos-beam/local-token (Authorization: Bearer <secret>).
+        let localAuthorized = isLoopback && BeamHTTPGuard.matchesLocalToken(bearerToken)
+        let localTokenRequired = Data(Self.localTokenRequiredJSON.utf8)
+
         // Embedded AI Agent & MCP routes: /mcp, /api/v1/*, /openapi.json, /.well-known/agent.json
         let isAgentRoute = (routeKey == "mcp" || routeKey == "openapi.json" || routeKey == ".well-known/agent.json" || routeKey.hasPrefix("api/v1/"))
         if isAgentRoute, let handler = agentHttpHandler {
@@ -590,9 +602,16 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
                 return
             }
             let effectiveToken = bearerToken ?? authToken
-            let authorized = isLoopback || (agentControlAuthorizer?(remoteIP, effectiveToken) ?? false)
+            // The static discovery documents stay readable from loopback without the secret.
+            let isDiscoveryDoc = (routeKey == "openapi.json" || routeKey == ".well-known/agent.json")
+            let authorized = localAuthorized || (isLoopback && isDiscoveryDoc)
+                || (agentControlAuthorizer?(remoteIP, effectiveToken) ?? false)
             guard authorized else {
-                sendJSON(fd, status: "403 Forbidden", body: Data("{\"ok\":false,\"error\":\"loopback_or_token_required\"}".utf8), method: method)
+                if isLoopback {
+                    sendJSON(fd, status: "401 Unauthorized", body: localTokenRequired, method: method)
+                } else {
+                    sendJSON(fd, status: "403 Forbidden", body: Data("{\"ok\":false,\"error\":\"loopback_or_token_required\"}".utf8), method: method)
+                }
                 return
             }
             if routeKey == "api/v1/events" && method == "GET" {
@@ -633,11 +652,16 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
                 sendJSON(fd, status: "403 Forbidden", body: Data("{\"ok\":false,\"error\":\"browser_origin_forbidden\"}".utf8), method: method)
                 return
             }
-            let authorized = isLoopback
+            // Agent tokens lose this route too while the agent kill switch is off.
+            let authorized = localAuthorized
                 || (pixelControlAuthorizer?(remoteIP, authToken) ?? false)
-                || (agentControlAuthorizer?(remoteIP, bearerToken ?? authToken) ?? false)
+                || (BeamAgentServer.isAgentMcpEnabled() && (agentControlAuthorizer?(remoteIP, bearerToken ?? authToken) ?? false))
             guard authorized else {
-                sendJSON(fd, status: "403 Forbidden", body: Data("{\"ok\":false,\"error\":\"unauthorized\"}".utf8), method: method)
+                if isLoopback {
+                    sendJSON(fd, status: "401 Unauthorized", body: localTokenRequired, method: method)
+                } else {
+                    sendJSON(fd, status: "403 Forbidden", body: Data("{\"ok\":false,\"error\":\"unauthorized\"}".utf8), method: method)
+                }
                 return
             }
             let body = provider()
@@ -650,8 +674,14 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
                 sendJSON(fd, status: "403 Forbidden", body: Data("{\"ok\":false,\"error\":\"browser_origin_forbidden\"}".utf8), method: method)
                 return
             }
-            guard isLoopback else {
-                sendJSON(fd, status: "403 Forbidden", body: Data("{\"ok\":false,\"error\":\"loopback_only\"}".utf8), method: method)
+            // Role control: loopback callers holding the local secret only. Agent and phone tokens never
+            // reach these routes.
+            guard localAuthorized else {
+                if isLoopback {
+                    sendJSON(fd, status: "401 Unauthorized", body: localTokenRequired, method: method)
+                } else {
+                    sendJSON(fd, status: "403 Forbidden", body: Data("{\"ok\":false,\"error\":\"loopback_only\"}".utf8), method: method)
+                }
                 return
             }
             if let handler = beamLinkHandler {
@@ -667,9 +697,13 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
                 sendJSON(fd, status: "403 Forbidden", body: Data("{\"ok\":false,\"error\":\"browser_origin_forbidden\"}".utf8), method: method)
                 return
             }
-            let authorized = isLoopback || (pixelControlAuthorizer?(remoteIP, authToken) ?? false)
+            let authorized = localAuthorized || (pixelControlAuthorizer?(remoteIP, authToken) ?? false)
             guard authorized else {
-                sendJSON(fd, status: "403 Forbidden", body: Data("{\"ok\":false,\"error\":\"unauthorized\"}".utf8), method: method)
+                if isLoopback {
+                    sendJSON(fd, status: "401 Unauthorized", body: localTokenRequired, method: method)
+                } else {
+                    sendJSON(fd, status: "403 Forbidden", body: Data("{\"ok\":false,\"error\":\"unauthorized\"}".utf8), method: method)
+                }
                 return
             }
             if let handler = pixelAudioHandler {
@@ -1338,7 +1372,9 @@ final class BeamViewModel: ObservableObject {
                 guard let provided = token, Self.constantTimeEquals(provided, expectedToken) else { return false }
                 return true
             }
-            return self.linkEngine.isAllowedPixelIP(remoteIP)
+            // The pixel IP allowlist always contains 127.0.0.1 (for the local adb bridge). Loopback callers
+            // must use the per-install local secret instead, so the allowlist never authorizes them.
+            return remoteIP != "127.0.0.1" && self.linkEngine.isAllowedPixelIP(remoteIP)
         }
         streamServer.beamLinkHandler = { [weak self] method, key in
             guard let self = self else { return (500, Data("{\"ok\":false}".utf8)) }
@@ -4230,7 +4266,20 @@ private func renderMacPreview(to outDir: String) {
 
     // Pull live BeamLink snapshot from already-running Beam.app (:18420) if active
     if let url = URL(string: "http://127.0.0.1:18420/beamlink"),
-       let data = try? Data(contentsOf: url),
+       let auth = BeamHTTPGuard.localAuthorizationHeader(),
+       let data = { () -> Data? in
+           var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2)
+           req.setValue(auth, forHTTPHeaderField: "Authorization")
+           final class Box: @unchecked Sendable { var data: Data? }
+           let box = Box()
+           let done = DispatchSemaphore(value: 0)
+           URLSession.shared.dataTask(with: req) { d, r, _ in
+               if (r as? HTTPURLResponse)?.statusCode == 200 { box.data = d }
+               done.signal()
+           }.resume()
+           _ = done.wait(timeout: .now() + 3)
+           return box.data
+       }(),
        let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
         var snap = vm.link
         if let m = obj["mode"] as? String, let parsed = BeamLinkMode(rawValue: m) { snap.mode = parsed }

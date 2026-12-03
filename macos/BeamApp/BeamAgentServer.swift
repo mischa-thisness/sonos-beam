@@ -111,6 +111,82 @@ enum BeamHTTPGuard {
         return v != "none" && v != "same-origin"
     }
 
+    // MARK: Per-install local secret
+
+    /// File next to config.json that holds the local secret (64 hex characters).
+    static let localTokenFileName = "local-token"
+
+    static var localTokenPath: String {
+        let dir = (BeamConfigStore.path as NSString).deletingLastPathComponent
+        return (dir as NSString).appendingPathComponent(localTokenFileName)
+    }
+
+    private static let tokenLock = NSLock()
+    private static var cachedToken: String?
+
+    /// Reads the local secret, or nil when the file is missing, unreadable or malformed.
+    /// Clients and the MCP config generator use this and never create the file.
+    static func tryReadLocalToken() -> String? {
+        guard let data = FileManager.default.contents(atPath: localTokenPath),
+              let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              text.count == 64, text.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
+        return text.lowercased()
+    }
+
+    /// Server side, at start: makes sure the local secret exists. A new one is 256 random bits in a
+    /// file created with mode 0600 (O_EXCL, no symlink following). Returns nil when it could not be
+    /// created (every control request is then refused).
+    @discardableResult
+    static func ensureLocalToken() -> String? {
+        tokenLock.lock(); defer { tokenLock.unlock() }
+        let path = localTokenPath
+        if let existing = tryReadLocalToken() {
+            chmod(path, 0o600)
+            cachedToken = existing
+            return existing
+        }
+        let dir = (path as NSString).deletingLastPathComponent
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true,
+                                                 attributes: [.posixPermissions: 0o700])
+        unlink(path)  // malformed or empty: replace it
+        var rng = SystemRandomNumberGenerator()
+        var token = ""
+        for _ in 0..<32 {
+            token += String(format: "%02x", Int(UInt8.random(in: UInt8.min...UInt8.max, using: &rng)))
+        }
+        let fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else {
+            cachedToken = tryReadLocalToken()  // another instance created it first
+            return cachedToken
+        }
+        let bytes = Array((token + "\n").utf8)
+        let written = bytes.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
+        close(fd)
+        guard written == bytes.count else {
+            unlink(path)
+            cachedToken = nil
+            return nil
+        }
+        cachedToken = token
+        return token
+    }
+
+    /// Constant-time check of a presented bearer value against the local secret.
+    static func matchesLocalToken(_ presented: String?) -> Bool {
+        guard let p = presented?.trimmingCharacters(in: .whitespaces).lowercased(), !p.isEmpty else { return false }
+        tokenLock.lock()
+        if cachedToken == nil { cachedToken = tryReadLocalToken() }
+        let expected = cachedToken
+        tokenLock.unlock()
+        guard let e = expected else { return false }
+        return BeamAgentServer.constantTimeEquals(p, e)
+    }
+
+    /// Value for an Authorization header carrying the local secret, or nil when there is none.
+    static func localAuthorizationHeader() -> String? {
+        tryReadLocalToken().map { "Bearer \($0)" }
+    }
+
     private static func isPortSuffix(_ s: String) -> Bool {
         if s.isEmpty { return true }
         guard s.hasPrefix(":"), s.count > 1, s.count <= 6 else { return false }
@@ -157,8 +233,9 @@ final class BeamAgentServer: @unchecked Sendable {
         return diff == 0
     }
 
+    /// True when `token` is the configured agent_remote_token. Loopback callers are not authorized here
+    /// by address alone; they use the per-install local secret (see BeamHTTPGuard).
     static func authorizeAgentRequest(remoteIP: String, token: String?) -> Bool {
-        if remoteIP == "127.0.0.1" { return true }
         let cfg = MacAudioHelper.loadConfig()
         let expected = (cfg["agent_remote_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !expected.isEmpty, let provided = token?.trimmingCharacters(in: .whitespacesAndNewlines), !provided.isEmpty else {
@@ -180,6 +257,11 @@ final class BeamAgentServer: @unchecked Sendable {
 
     static func formatMcpClientConfig(client: String = "http") -> String {
         let c = client.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        // HTTP clients must send the per-install local secret; the stdio configs need none.
+        let headers: [String: String] = [
+            "Authorization": BeamHTTPGuard.localAuthorizationHeader()
+                ?? "Bearer <start Beam.app once, then paste the contents of \(BeamHTTPGuard.localTokenPath)>"
+        ]
         let obj: [String: Any]
         switch c {
         case "vscode":
@@ -188,6 +270,7 @@ final class BeamAgentServer: @unchecked Sendable {
                     "sonos-beam": [
                         "type": "http",
                         "url": "http://127.0.0.1:18420/mcp",
+                        "headers": headers,
                     ]
                 ]
             ]
@@ -205,6 +288,7 @@ final class BeamAgentServer: @unchecked Sendable {
                 "mcpServers": [
                     "sonos-beam": [
                         "url": "http://127.0.0.1:18420/mcp",
+                        "headers": headers,
                     ]
                 ]
             ]
@@ -1288,6 +1372,7 @@ final class BeamAgentServer: @unchecked Sendable {
             ],
             "safety": [
                 "loopback_only_default": true,
+                "local_auth": "Authorization: Bearer <contents of local-token next to config.json>",
                 "browser_origin_blocked": true,
                 "agent_max_volume": Self.agentMaxVolume(cfg: cfg),
             ],

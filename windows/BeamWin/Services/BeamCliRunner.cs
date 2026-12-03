@@ -854,6 +854,8 @@ public static class BeamCliRunner
         }
 
         using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(4) };
+        if (LocalControlGuard.LocalAuthorizationHeader() is { } localAuth)
+            http.DefaultRequestHeaders.TryAddWithoutValidation("Authorization", localAuth);
         string baseUrl = "http://127.0.0.1:18420/";
         string jsonText;
         try
@@ -979,6 +981,8 @@ public static class BeamCliRunner
         }
 
         using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(4) };
+        if (LocalControlGuard.LocalAuthorizationHeader() is { } localAuth)
+            http.DefaultRequestHeaders.TryAddWithoutValidation("Authorization", localAuth);
         string baseUrl = "http://127.0.0.1:18420/";
         try
         {

@@ -38,6 +38,8 @@ public sealed class LocalLosslessStreamServer : IDisposable
     private static readonly TimeSpan DataTtl = TimeSpan.FromMinutes(10);
     private readonly ConcurrentDictionary<string, MediaEntry> _media = new(StringComparer.Ordinal);
     private long _mediaSeq;
+    private const string LocalTokenRequiredJson =
+        "{\"ok\":false,\"error\":\"local_token_required\",\"hint\":\"Send Authorization: Bearer <contents of local-token next to config.json, e.g. ~/.config/sonos-beam/local-token>. The BeamWin CLI, BeamWin.exe --mcp and mcp/sonos_beam_mcp.py read it automatically; BeamWin.exe --mcp-config prints a client config that includes it.\"}";
     private readonly ConcurrentDictionary<long, (NetworkStream Stream, SemaphoreSlim WriteLock)> _sseClients = new();
     private long _sseIdSeq;
 
@@ -49,6 +51,8 @@ public sealed class LocalLosslessStreamServer : IDisposable
     public void Start()
     {
         if (_listener != null) return;
+        // Control routes require the per-install local secret even from loopback (see LocalControlGuard).
+        LocalControlGuard.EnsureLocalToken();
         _cts = new CancellationTokenSource();
         try
         {
@@ -442,16 +446,26 @@ public sealed class LocalLosslessStreamServer : IDisposable
                     string.Equals(key, ".well-known/agent.json", StringComparison.OrdinalIgnoreCase) ||
                     key.StartsWith("api/v1/", StringComparison.OrdinalIgnoreCase);
 
+                // Loopback is not trusted on its own: other local users, tools and container port
+                // proxies arrive from 127.0.0.1 too. Local callers prove themselves with the per-install
+                // secret from ~/.config/sonos-beam/local-token (Authorization: Bearer <secret>).
+                bool localAuthorized = isLoopback && LocalControlGuard.MatchesLocalToken(bearerToken);
+
                 if (isAgentRoute && AgentHttpHandler != null)
                 {
                     string? effectiveAgentToken = bearerToken ?? authToken;
-                    bool agentAllowed = !hasOriginHeader && (isLoopback || (remoteIp != null && (AgentControlAuthorizer?.Invoke(remoteIp, effectiveAgentToken) ?? false)));
+                    // The static discovery documents stay readable from loopback without the secret.
+                    bool isDiscoveryDoc = key.Equals("openapi.json", StringComparison.OrdinalIgnoreCase) ||
+                                          key.Equals(".well-known/agent.json", StringComparison.OrdinalIgnoreCase);
+                    bool agentAllowed = !hasOriginHeader && (localAuthorized || (isLoopback && isDiscoveryDoc) ||
+                        (remoteIp != null && (AgentControlAuthorizer?.Invoke(remoteIp, effectiveAgentToken) ?? false)));
                     if (!agentAllowed)
                     {
+                        bool needLocal = !hasOriginHeader && isLoopback;
                         var errJson = Encoding.UTF8.GetBytes(hasOriginHeader
                             ? "{\"ok\":false,\"error\":\"browser_origin_forbidden\"}"
-                            : "{\"ok\":false,\"error\":\"loopback_or_token_required\"}");
-                        var ehdr = Encoding.ASCII.GetBytes($"HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {errJson.Length}\r\nConnection: close\r\n\r\n");
+                            : needLocal ? LocalTokenRequiredJson : "{\"ok\":false,\"error\":\"loopback_or_token_required\"}");
+                        var ehdr = Encoding.ASCII.GetBytes($"HTTP/1.1 {(needLocal ? "401 Unauthorized" : "403 Forbidden")}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {errJson.Length}\r\nConnection: close\r\n\r\n");
                         await stream.WriteAsync(ehdr, ct).ConfigureAwait(false);
                         if (method != "HEAD") await stream.WriteAsync(errJson, ct).ConfigureAwait(false);
                         await stream.FlushAsync(ct).ConfigureAwait(false);
@@ -510,15 +524,17 @@ public sealed class LocalLosslessStreamServer : IDisposable
                 {
                     // Telemetry (peer names, peer and phone IPs, playback activity): only for loopback,
                     // the allowlisted phone (same check as /pixel-audio) or an agent token holder.
-                    bool statusAllowed = !hasOriginHeader && (isLoopback || (remoteIp != null &&
+                    // Agent tokens lose this route too while the agent kill switch is off.
+                    bool statusAllowed = !hasOriginHeader && (localAuthorized || (remoteIp != null &&
                         ((PixelControlAuthorizer?.Invoke(remoteIp, authToken) ?? false) ||
-                         (AgentControlAuthorizer?.Invoke(remoteIp, bearerToken ?? authToken) ?? false))));
+                         (BeamConfig.Load().AgentMcpEnabled && (AgentControlAuthorizer?.Invoke(remoteIp, bearerToken ?? authToken) ?? false)))));
                     if (!statusAllowed)
                     {
+                        bool needLocal = !hasOriginHeader && isLoopback;
                         var forbidden = Encoding.UTF8.GetBytes(hasOriginHeader
                             ? "{\"ok\":false,\"error\":\"browser_origin_forbidden\"}"
-                            : "{\"ok\":false,\"error\":\"unauthorized\"}");
-                        var fhdr = Encoding.ASCII.GetBytes($"HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {forbidden.Length}\r\nConnection: close\r\n\r\n");
+                            : needLocal ? LocalTokenRequiredJson : "{\"ok\":false,\"error\":\"unauthorized\"}");
+                        var fhdr = Encoding.ASCII.GetBytes($"HTTP/1.1 {(needLocal ? "401 Unauthorized" : "403 Forbidden")}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {forbidden.Length}\r\nConnection: close\r\n\r\n");
                         await stream.WriteAsync(fhdr, ct).ConfigureAwait(false);
                         if (method != "HEAD")
                             await stream.WriteAsync(forbidden, ct).ConfigureAwait(false);
@@ -536,10 +552,13 @@ public sealed class LocalLosslessStreamServer : IDisposable
 
                 if (key.StartsWith("beamlink/", StringComparison.OrdinalIgnoreCase))
                 {
-                    if (!isLoopback || hasOriginHeader)
+                    // Role control: loopback callers holding the local secret only. Agent and phone tokens
+                    // never reach these routes.
+                    if (!localAuthorized || hasOriginHeader)
                     {
-                        var forbidden = Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"loopback_only\"}");
-                        var fhdr = Encoding.ASCII.GetBytes($"HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {forbidden.Length}\r\nConnection: close\r\n\r\n");
+                        bool needLocal = !hasOriginHeader && isLoopback;
+                        var forbidden = Encoding.UTF8.GetBytes(needLocal ? LocalTokenRequiredJson : "{\"ok\":false,\"error\":\"loopback_only\"}");
+                        var fhdr = Encoding.ASCII.GetBytes($"HTTP/1.1 {(needLocal ? "401 Unauthorized" : "403 Forbidden")}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {forbidden.Length}\r\nConnection: close\r\n\r\n");
                         await stream.WriteAsync(fhdr, ct).ConfigureAwait(false);
                         if (method != "HEAD")
                             await stream.WriteAsync(forbidden, ct).ConfigureAwait(false);
@@ -569,11 +588,12 @@ public sealed class LocalLosslessStreamServer : IDisposable
                 if (string.Equals(key, "pixel-audio", StringComparison.OrdinalIgnoreCase) ||
                     key.StartsWith("pixel-audio/", StringComparison.OrdinalIgnoreCase))
                 {
-                    bool authorized = !hasOriginHeader && (isLoopback || (remoteIp != null && (PixelControlAuthorizer?.Invoke(remoteIp, authToken) ?? false)));
+                    bool authorized = !hasOriginHeader && (localAuthorized || (remoteIp != null && (PixelControlAuthorizer?.Invoke(remoteIp, authToken) ?? false)));
                     if (!authorized)
                     {
-                        var forbidden = Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"unauthorized\"}");
-                        var fhdr = Encoding.ASCII.GetBytes($"HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {forbidden.Length}\r\nConnection: close\r\n\r\n");
+                        bool needLocal = !hasOriginHeader && isLoopback;
+                        var forbidden = Encoding.UTF8.GetBytes(needLocal ? LocalTokenRequiredJson : "{\"ok\":false,\"error\":\"unauthorized\"}");
+                        var fhdr = Encoding.ASCII.GetBytes($"HTTP/1.1 {(needLocal ? "401 Unauthorized" : "403 Forbidden")}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {forbidden.Length}\r\nConnection: close\r\n\r\n");
                         await stream.WriteAsync(fhdr, ct).ConfigureAwait(false);
                         if (method != "HEAD")
                             await stream.WriteAsync(forbidden, ct).ConfigureAwait(false);

@@ -6,10 +6,13 @@
 
 ### Built-In Guardrails
 
-1. **Loopback-Only MCP & REST Plane by Default (`127.0.0.1:18420`):**
-   - `/mcp`, `/api/v1/*`, `/openapi.json`, `/.well-known/agent.json`, and `/api/v1/events` accept loopback (`127.0.0.1`) requests only unless you explicitly configure a non-empty `agent_remote_token` in `~/.config/sonos-beam/config.json`.
-   - BeamLink role-control routes remain strictly loopback-only (`127.0.0.1`).
-   - `GET /beamlink` telemetry (peer names, peer and phone IPs, playback activity) is answered only for loopback, the Android companion (same `pixel_allowed_ips` / `pixel_control_token` check as `/pixel-audio`) or an `agent_remote_token` holder; anyone else gets `403 unauthorized`.
+1. **Per-Install Local Secret, Loopback-Only MCP & REST Plane by Default (`127.0.0.1:18420`):**
+   - Loopback alone is not trusted: other OS users on the same machine, local tools and container port proxies also arrive from `127.0.0.1`. On first start Beam.app / BeamWin create a random 256-bit secret in `local-token` next to `config.json` (`~/.config/sonos-beam/local-token`; mode `0600` on macOS, a DACL that grants only the current user on Windows). Every control route requires it as `Authorization: Bearer <secret>`, loopback included; without it loopback callers get `401 local_token_required`. Only `/openapi.json` and `/.well-known/agent.json` stay readable from loopback without it.
+   - The bundled clients read the file themselves: the macOS `sonos-beam` CLI (and therefore the Raycast scripts), the BeamWin CLI and `BeamWin.exe --mcp`, and `mcp/sonos_beam_mcp.py`. They never send it anywhere but loopback. `--mcp-config http|vscode` prints a client config with the header filled in; other HTTP clients must add the header by hand. To rotate the secret, quit the app, delete `local-token` and start the app again.
+   - `/mcp`, `/api/v1/*` and `/api/v1/events` accept loopback holders of the local secret, or remote callers only when you explicitly configure a non-empty `agent_remote_token` in `~/.config/sonos-beam/config.json`.
+   - BeamLink role-control routes (`/beamlink/*`) accept loopback holders of the local secret only; agent and phone tokens never reach them.
+   - `/pixel-audio/*` accepts loopback holders of the local secret or the Android companion (`pixel_allowed_ips` / `pixel_control_token`). The `127.0.0.1` entry in the phone allowlist (used by the local adb bridge) no longer authorizes HTTP requests.
+   - `GET /beamlink` telemetry (peer names, peer and phone IPs, playback activity) is answered only for loopback holders of the local secret, the Android companion (same `pixel_allowed_ips` / `pixel_control_token` check as `/pixel-audio`) or an `agent_remote_token` holder while the agent kill switch is on; anyone else gets `401` / `403`.
    - The listener itself binds all interfaces because the Sonos speaker (media), BeamLink peers and the phone must reach it; every route on it is gated by source and/or token as described here.
 2. **Browser CSRF / DNS-Rebinding Protection:**
    - All control endpoints on `TCP :18420` reject requests carrying a browser `Origin:` header with `403 Forbidden` (`browser_origin_forbidden`) and return `Cache-Control: no-store`.
@@ -21,7 +24,7 @@
    - Android remote control on `:18420` requires either an allowlisted IP (`pixel_allowed_ips`) or a constant-time `X-Beam-Token` (`pixel_control_token`) match.
    - `beam://config` and `GET /api/v1/config` automatically redact `agent_remote_token` and `pixel_control_token`.
 4. **Master Kill Switch & Agent Volume Ceiling:**
-   - `"agent_mcp_enabled": false` (also togglable 1-click in the **Hardware** tab) immediately disables `/mcp` and `/api/v1/*` with `503 Service Unavailable`.
+   - `"agent_mcp_enabled": false` (also togglable 1-click in the **Hardware** tab) immediately disables `/mcp` and `/api/v1/*` with `503 Service Unavailable` and withdraws `agent_remote_token` access to `GET /beamlink`, so no agent credential reaches any route while it is off. `/beamlink/*` and `/pixel-audio/*` are not agent routes: they serve your own CLI, Raycast scripts and phone, need the local secret or the phone's credentials, and keep working with the kill switch off. An agent running as your own OS user can read `local-token` just as it can read `config.json`; the kill switch does not contain such an agent.
    - `"agent_max_volume"` (default `50%`, adjustable via the **Max Agent Vol** slider in the **Hardware** tab) enforces a hard upper bound on AI-agent volume mutations unless `"force": true` is explicitly passed.
 5. **Local File Push Is User-Only, Media URLs Are Unguessable:**
    - Pushing a local audio file is possible only from the app window (drag and drop / **Choose File**) and the CLI. The MCP/REST `beam_announce` tool offers `chime` and `tts` only; `push_file` is rejected with `push_file_not_available`.

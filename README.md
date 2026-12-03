@@ -38,7 +38,7 @@ Licensed under the [MIT License](LICENSE).
   - **Universal Stdio MCP:** Zero-dependency Python 3 stdlib server (`mcp/sonos_beam_mcp.py`, macOS/Windows/Linux, with standalone Sonos UPnP fallback when the GUI app is closed) + native zero-Python `BeamWin.exe --mcp` on Windows.
   - **10 Intent-Shaped Tools + 4 Live Resources + 4 Prompts:** Full control over Sonos Beam, OS audio routing, BeamLink dual-PC mixing, Android audio, non-destructive Chime/TTS announcements, and 1-call macros (`cinema`, `music`, `late_night`, `focus_headphones`, `meeting_mute`, `stealth_hardware`, `tv_reset`).
   - **Local REST API v1 + OpenAPI 3.1 + Live SSE Events:** `/api/v1/*`, `/openapi.json`, `/.well-known/agent.json`, and `/api/v1/events` real-time SSE stream, plus repo-root [llms.txt](llms.txt) and portable [skills/sonos-beam/SKILL.md](skills/sonos-beam/SKILL.md).
-  - **Built-In Safety Guardrails:** Configurable **Max Agent Volume** ceiling (`agent_max_volume`, default `50%`), loopback-only default with browser `Origin:` CSRF blocking, optional remote Bearer token, and 1-click **AI Agent / MCP** toggle + **Copy MCP Config** right in the **Hardware** tab.
+  - **Built-In Safety Guardrails:** Configurable **Max Agent Volume** ceiling (`agent_max_volume`, default `50%`), loopback-only default that also requires a per-install local secret (`local-token`), browser `Origin:` CSRF blocking, optional remote Bearer token, and 1-click **AI Agent / MCP** toggle + **Copy MCP Config** right in the **Hardware** tab.
 
 - **Zero-Cloud Local UPnP Control (macOS `Beam.app` + Windows `BeamWin`):**
   - Direct local LAN UPnP/SOAP on port `1400` with automatic SSDP + subnet auto-discovery on first launch — no Sonos cloud account or official app required.
@@ -72,12 +72,15 @@ Works with Antigravity, Cursor, Claude Code, Codex, Windsurf, and OpenAI Agents 
 {
   "mcpServers": {
     "sonos-beam": {
-      "url": "http://127.0.0.1:18420/mcp"
+      "url": "http://127.0.0.1:18420/mcp",
+      "headers": { "Authorization": "Bearer <contents of ~/.config/sonos-beam/local-token>" }
     }
   }
 }
 ```
-For **VS Code** (`.vscode/mcp.json`), use `"servers": { "sonos-beam": { "type": "http", "url": "http://127.0.0.1:18420/mcp" } }`.
+For **VS Code** (`.vscode/mcp.json`), use `"servers": { "sonos-beam": { "type": "http", "url": "http://127.0.0.1:18420/mcp", "headers": { "Authorization": "Bearer <local-token>" } } }`.
+
+The app creates `local-token` next to `config.json` on first start, and every control route on `:18420` requires it, loopback included (see [SECURITY.md](SECURITY.md)). **Copy MCP Config**, `sonos-beam mcp-config` and `BeamWin.exe --mcp-config` fill it in for you; the stdio options below read it by themselves.
 
 **Option B — Stdio MCP (Claude Desktop / Offline Fallback / Zero-Python Windows):**
 - **Cross-platform Python 3 stdlib** (proxies live `:18420/mcp`, falls back to direct Sonos UPnP if the desktop app is closed):

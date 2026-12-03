@@ -32,6 +32,7 @@ import threading
 import time
 import unicodedata
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -74,6 +75,33 @@ def _resolve_config_path() -> Path:
 
 
 CONFIG_PATH = _resolve_config_path()
+
+# Per-install local secret that Beam.app / BeamWin create next to config.json on first start. Every
+# control route on :18420 requires it as "Authorization: Bearer <secret>", loopback callers included.
+LOCAL_TOKEN_FILE = "local-token"
+
+
+def local_token_path() -> Path:
+    return CONFIG_PATH.parent / LOCAL_TOKEN_FILE
+
+
+def read_local_token() -> Optional[str]:
+    """The local secret (64 hex characters), or None when the desktop app has not created it yet."""
+    try:
+        text = local_token_path().read_text(encoding="ascii").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if len(text) != 64 or any(ch not in "0123456789abcdefABCDEF" for ch in text):
+        return None
+    return text.lower()
+
+
+def local_auth_header_value() -> str:
+    """Authorization value for HTTP MCP client configs: the real secret, or a placeholder naming the file."""
+    token = read_local_token()
+    if token:
+        return f"Bearer {token}"
+    return f"Bearer <start Beam.app or BeamWin once, then paste the contents of {local_token_path()}>"
 
 # State of the last read: "ok" | "missing" | "corrupt" | "unreadable".
 # A corrupt or unreadable file is never overwritten: the last good in-memory config keeps being
@@ -336,9 +364,18 @@ def agent_max_volume(cfg: Optional[Dict[str, Any]] = None) -> int:
         return 50
 
 
+def _is_loopback_url(url: str) -> bool:
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    return host == "localhost" or host == "::1" or host.startswith("127.")
+
+
 def proxy_to_desktop_mcp(raw_line: str) -> Optional[Tuple[int, str]]:
     base_url = os.environ.get("SONOS_BEAM_URL", "http://127.0.0.1:18420").rstrip("/")
+    # SONOS_BEAM_TOKEN is the agent_remote_token for a remote desktop; local calls use the local secret,
+    # which is never sent anywhere but loopback.
     token = os.environ.get("SONOS_BEAM_TOKEN", "").strip()
+    if not token and _is_loopback_url(base_url):
+        token = read_local_token() or ""
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -353,8 +390,9 @@ def proxy_to_desktop_mcp(raw_line: str) -> Optional[Tuple[int, str]]:
             return resp.status, resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", errors="replace")
-        # If desktop app explicitly disabled MCP (503) or returned an RPC error, surface it cleanly
-        if e.code in (400, 403, 503):
+        # If desktop app explicitly disabled MCP (503), refused the credentials (401/403) or returned an
+        # RPC error, surface it cleanly
+        if e.code in (400, 401, 403, 503):
             return e.code, body
         return None
     except Exception:
@@ -837,12 +875,14 @@ def handle_standalone_rpc(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 def print_client_config(client: str) -> None:
     script_path = str(Path(__file__).resolve())
     c = client.lower()
+    # HTTP clients must send the per-install local secret; the stdio config reads it by itself.
+    headers = {"Authorization": local_auth_header_value()}
     if c == "vscode":
-        out = {"servers": {"sonos-beam": {"type": "http", "url": "http://127.0.0.1:18420/mcp"}}}
+        out = {"servers": {"sonos-beam": {"type": "http", "url": "http://127.0.0.1:18420/mcp", "headers": headers}}}
     elif c in ("claude", "stdio"):
         out = {"mcpServers": {"sonos-beam": {"command": "python3", "args": [script_path]}}}
     else:
-        out = {"mcpServers": {"sonos-beam": {"url": "http://127.0.0.1:18420/mcp"}}}
+        out = {"mcpServers": {"sonos-beam": {"url": "http://127.0.0.1:18420/mcp", "headers": headers}}}
     print(json.dumps(out, indent=2))
 
 

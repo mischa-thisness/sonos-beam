@@ -18,7 +18,8 @@ Works with **Antigravity, Cursor, Claude Code, Codex, Windsurf, OpenAI Agents SD
 {
   "mcpServers": {
     "sonos-beam": {
-      "url": "http://127.0.0.1:18420/mcp"
+      "url": "http://127.0.0.1:18420/mcp",
+      "headers": { "Authorization": "Bearer <contents of ~/.config/sonos-beam/local-token>" }
     }
   }
 }
@@ -29,12 +30,15 @@ Works with **Antigravity, Cursor, Claude Code, Codex, Windsurf, OpenAI Agents SD
   "servers": {
     "sonos-beam": {
       "type": "http",
-      "url": "http://127.0.0.1:18420/mcp"
+      "url": "http://127.0.0.1:18420/mcp",
+      "headers": { "Authorization": "Bearer <contents of ~/.config/sonos-beam/local-token>" }
     }
   }
 }
 ```
-*(You can also click **Copy MCP Config** inside the **Hardware** tab of `Beam.app` or `BeamWin`, or run `sonos-beam mcp-config` / `BeamWin.exe --mcp-config`.)*
+*(You can also click **Copy MCP Config** inside the **Hardware** tab of `Beam.app` or `BeamWin`, or run `sonos-beam mcp-config` / `BeamWin.exe --mcp-config` / `python3 mcp/sonos_beam_mcp.py --print-config http`; these fill in the local secret.)*
+
+The desktop app creates the per-install secret `local-token` next to `config.json` on first start. Every control route requires it, loopback included; without it you get `401 local_token_required`. The stdio servers below read it by themselves and send it only to loopback.
 
 ### Option B — Stdio MCP (Claude Desktop / Headless / Offline Fallback)
 Cross-platform Python 3 stdlib (zero pip installs):
@@ -95,6 +99,6 @@ Windows native (zero Python required):
 ## Safety & Security Guardrails
 
 - **Max Agent Volume (`agent_max_volume`, default `50%`):** Configurable in `~/.config/sonos-beam/config.json` or via the **Max Agent Vol** slider in the **Hardware** tab. Prevents runaway volume commands unless explicitly overridden (`"force": true`).
-- **Loopback-Only by Default:** `/mcp`, `/api/v1/*`, `/openapi.json`, and `/api/v1/events` accept `127.0.0.1` only and reject any browser `Origin:` header (`403 browser_origin_forbidden`) against CSRF/DNS-rebinding.
+- **Loopback + Local Secret by Default:** `/mcp`, `/api/v1/*` and `/api/v1/events` accept `127.0.0.1` callers that send `Authorization: Bearer <local-token>` (`/openapi.json` and `/.well-known/agent.json` need only loopback) and reject any browser `Origin:` header (`403 browser_origin_forbidden`) against CSRF/DNS-rebinding.
 - **Optional Remote Agent Auth:** Set `"agent_remote_token"` in `~/.config/sonos-beam/config.json` to authorize remote LAN/Tailscale agents via `Authorization: Bearer <token>`.
-- **1-Click Kill Switch:** Toggle **AI Agent / MCP** off in the **Hardware** tab (`"agent_mcp_enabled": false`) to immediately disable all MCP/REST agent mutations (`503`).
+- **1-Click Kill Switch:** Toggle **AI Agent / MCP** off in the **Hardware** tab (`"agent_mcp_enabled": false`) to immediately disable all MCP/REST agent mutations (`503`) and every route an `agent_remote_token` can reach. `/beamlink/*` and `/pixel-audio/*` serve your own CLI, Raycast scripts and phone, not agents, and stay on.

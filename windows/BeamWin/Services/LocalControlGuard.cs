@@ -1,3 +1,4 @@
+using System.IO;
 using System.Net;
 
 namespace BeamWin.Services;
@@ -75,6 +76,118 @@ public static class LocalControlGuard
         string v = secFetchSite.Trim().ToLowerInvariant();
         return v is not ("none" or "same-origin");
     }
+
+    // -----------------------------------------------------------------------
+    // Per-install local secret
+    // -----------------------------------------------------------------------
+
+    /// <summary>File next to config.json that holds the local secret (64 hex characters).</summary>
+    public const string LocalTokenFileName = "local-token";
+
+    public static string LocalTokenPath => Path.Combine(BeamConfig.ConfigDir, LocalTokenFileName);
+
+    private static readonly object TokenLock = new();
+    private static string? _cachedToken;
+
+    /// <summary>
+    /// Reads the local secret, or null when the file is missing, unreadable or malformed.
+    /// Clients (CLI, <c>--mcp</c>, MCP config generator) use this and never create the file.
+    /// </summary>
+    public static string? TryReadLocalToken()
+    {
+        try
+        {
+            var path = LocalTokenPath;
+            if (!File.Exists(path)) return null;
+            var text = File.ReadAllText(path).Trim();
+            return IsWellFormedToken(text) ? text.ToLowerInvariant() : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Server side, at start: makes sure the local secret exists. A new one is 256 random bits,
+    /// written to a file whose DACL grants access to the current user only (no inherited entries).
+    /// Returns the secret, or null when it could not be created (every control request is then refused).
+    /// </summary>
+    public static string? EnsureLocalToken()
+    {
+        lock (TokenLock)
+        {
+            var existing = TryReadLocalToken();
+            if (existing != null)
+            {
+                _cachedToken = existing;
+                return existing;
+            }
+            try
+            {
+                Directory.CreateDirectory(BeamConfig.ConfigDir);
+                var path = LocalTokenPath;
+                if (File.Exists(path)) File.Delete(path); // malformed: replace it
+                var token = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+
+                var security = new System.Security.AccessControl.FileSecurity();
+                security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+                var user = System.Security.Principal.WindowsIdentity.GetCurrent().User
+                    ?? throw new InvalidOperationException("no user SID");
+                security.SetOwner(user);
+                security.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
+                    user, System.Security.AccessControl.FileSystemRights.FullControl,
+                    System.Security.AccessControl.AccessControlType.Allow));
+
+                using (var fs = new FileInfo(path).Create(FileMode.CreateNew,
+                           System.Security.AccessControl.FileSystemRights.Write | System.Security.AccessControl.FileSystemRights.ReadData,
+                           FileShare.None, 4096, FileOptions.None, security))
+                {
+                    var bytes = System.Text.Encoding.ASCII.GetBytes(token + "\n");
+                    fs.Write(bytes, 0, bytes.Length);
+                }
+                _cachedToken = token;
+                return token;
+            }
+            catch (IOException)
+            {
+                // Another instance created it first.
+                _cachedToken = TryReadLocalToken();
+                return _cachedToken;
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"LocalControlGuard: could not create {LocalTokenPath}: {ex.Message}");
+                _cachedToken = null;
+                return null;
+            }
+        }
+    }
+
+    /// <summary>Constant-time check of a presented bearer value against the local secret.</summary>
+    public static bool MatchesLocalToken(string? presented)
+    {
+        if (string.IsNullOrWhiteSpace(presented)) return false;
+        string? expected;
+        lock (TokenLock)
+        {
+            expected = _cachedToken ??= TryReadLocalToken();
+        }
+        if (expected == null) return false;
+        var a = System.Text.Encoding.UTF8.GetBytes(expected);
+        var b = System.Text.Encoding.UTF8.GetBytes(presented.Trim().ToLowerInvariant());
+        return a.Length == b.Length && System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(a, b);
+    }
+
+    /// <summary>Value for an Authorization header carrying the local secret, or null when there is none.</summary>
+    public static string? LocalAuthorizationHeader()
+    {
+        var token = TryReadLocalToken();
+        return token == null ? null : "Bearer " + token;
+    }
+
+    private static bool IsWellFormedToken(string s) =>
+        s.Length == 64 && s.All(char.IsAsciiHexDigit);
 
     private static bool IsPortSuffix(string s)
     {

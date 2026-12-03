@@ -11,6 +11,7 @@ Use this skill whenever the user wants to inspect or control a local Sonos Beam 
 
 1. **MCP First (Fastest & Richest):**
    - Connect via Streamable HTTP at `http://127.0.0.1:18420/mcp` (embedded in both macOS `Beam.app` and Windows `BeamWin.exe`), OR stdio via `python3 mcp/sonos_beam_mcp.py` / `BeamWin.exe --mcp`.
+   - HTTP and REST calls need `Authorization: Bearer <local-token>` (the per-install secret next to `config.json`); a `401 local_token_required` means it is missing. The stdio servers add it for you.
    - Call `beam_status` (or read `beam://status`) first whenever current state is unknown.
 2. **Local REST API / SSE (Non-MCP Agents):**
    - Inspect live schema at `GET http://127.0.0.1:18420/openapi.json`.

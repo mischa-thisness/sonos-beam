@@ -85,6 +85,7 @@ def _resolve_config_path() -> Path:
 CONFIG_FILE = _resolve_config_path()
 CONFIG_DIR = CONFIG_FILE.parent
 KEEPALIVE_PID_FILE = CONFIG_DIR / "keepalive.pid"
+LOCAL_TOKEN_FILE = CONFIG_DIR / "local-token"  # created by Beam.app / BeamWin, never by the CLI
 
 # State of the last read: "ok" | "missing" | "corrupt" | "unreadable".
 # A corrupt or unreadable file is never overwritten: the last good in-memory config keeps being
@@ -1028,10 +1029,26 @@ def keepalive_stop() -> dict:
 # Beam.app Local Control IPC (:18420) & Ephemeral Local Stream Push (Chime/TTS/File)
 # ---------------------------------------------------------------------------
 
+def read_local_token():
+    """The per-install local secret Beam.app keeps next to config.json, or None when it has not created it.
+    Every control route on :18420 requires it as "Authorization: Bearer <secret>", loopback included."""
+    try:
+        text = LOCAL_TOKEN_FILE.read_text(encoding="ascii").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if len(text) != 64 or any(ch not in "0123456789abcdefABCDEF" for ch in text):
+        return None
+    return text.lower()
+
+
 def _beam_app_api(method: str, path: str, timeout: float = 3.0) -> tuple[int, dict]:
     try:
         conn = http.client.HTTPConnection("127.0.0.1", 18420, timeout=timeout)
-        conn.request(method, path)
+        headers = {}
+        tok = read_local_token()
+        if tok:
+            headers["Authorization"] = f"Bearer {tok}"
+        conn.request(method, path, headers=headers)
         resp = conn.getresponse()
         raw = resp.read().decode("utf-8", errors="replace")
         conn.close()
@@ -1367,12 +1384,16 @@ def main():
 
     if cmd == "mcp-config":
         c = args.client
+        # HTTP clients must send the per-install local secret; the stdio config reads it by itself.
+        tok = read_local_token()
+        headers = {"Authorization": f"Bearer {tok}" if tok else
+                   f"Bearer <start Beam.app once, then paste the contents of {LOCAL_TOKEN_FILE}>"}
         if c == "vscode":
-            cfg_out = {"servers": {"sonos-beam": {"type": "http", "url": "http://127.0.0.1:18420/mcp"}}}
+            cfg_out = {"servers": {"sonos-beam": {"type": "http", "url": "http://127.0.0.1:18420/mcp", "headers": headers}}}
         elif c in ("claude", "stdio"):
             cfg_out = {"mcpServers": {"sonos-beam": {"command": "python3", "args": [str(Path.home() / "Projects/sonos-beam/mcp/sonos_beam_mcp.py")]}}}
         else:
-            cfg_out = {"mcpServers": {"sonos-beam": {"url": "http://127.0.0.1:18420/mcp"}}}
+            cfg_out = {"mcpServers": {"sonos-beam": {"url": "http://127.0.0.1:18420/mcp", "headers": headers}}}
         print(json.dumps(cfg_out, indent=2))
         return
 
