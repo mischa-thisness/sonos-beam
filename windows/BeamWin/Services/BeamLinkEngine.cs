@@ -516,6 +516,12 @@ public sealed class BeamLinkEngine : IDisposable
     private WasapiOut? _clientSilentKeepAlive;
     private MMDevice? _clientSilentDevice;
     private string _activeCaptureDeviceId = "";
+    // Set from PlaybackStopped / RecordingStopped when WASAPI stops the engine with an error
+    // (AUDCLNT_E_DEVICE_INVALIDATED after a format change, audio service restart or sleep/resume).
+    // EvaluateRoleSerial treats the engine as dead when the reference still matches the active one.
+    private volatile WasapiOut? _faultedOut;
+    private volatile LowLatencyLoopbackCapture? _faultedCapture;
+    private DateTime _lastEngineRetry = DateTime.MinValue; // heartbeat loop, under _stateLock
     private bool _timerPeriodActive;
     [DllImport("winmm.dll")] private static extern uint timeBeginPeriod(uint uPeriod);
     [DllImport("winmm.dll")] private static extern uint timeEndPeriod(uint uPeriod);
@@ -744,6 +750,9 @@ public sealed class BeamLinkEngine : IDisposable
     }
 
     public void NotifyDefaultOutputChanged() => EvaluateRoleAsync();
+
+    /// <summary>Called on resume from sleep: endpoints may have been invalidated while suspended.</summary>
+    public void NotifyPowerResumed() => EvaluateRoleAsync();
 
     public void SetHostOutputMode(string newOutputMode)
     {
@@ -1132,6 +1141,11 @@ public sealed class BeamLinkEngine : IDisposable
             }
             if (!isRunning) return;
 
+            // An engine WASAPI stopped with an error is dead even though the reference is still set:
+            // recreate it on the same endpoint instead of keeping the role "active" and silent.
+            bool outFaulted = _wasapiOut != null && ReferenceEquals(_faultedOut, _wasapiOut);
+            bool captureFaulted = _loopback != null && ReferenceEquals(_faultedCapture, _loopback);
+
             bool peerWantsAudio = PeerWantsAudio(pAlive, pSpdif, pRole, pMode);
             string desired = DecideRole(m, spdif, pAlive, pSpdif, pRole, pMode, _allowRemoteCapture);
 
@@ -1159,7 +1173,7 @@ public sealed class BeamLinkEngine : IDisposable
                             var target = FindPreferredHostDevice();
                             if (target != null)
                             {
-                                if (!string.Equals(target.ID, _activeOutDeviceId, StringComparison.OrdinalIgnoreCase))
+                                if (outFaulted || !string.Equals(target.ID, _activeOutDeviceId, StringComparison.OrdinalIgnoreCase))
                                 {
                                     StartHostReceiver(target);
                                     deviceChanged = true;
@@ -1169,6 +1183,12 @@ public sealed class BeamLinkEngine : IDisposable
                                     target.Dispose();
                                     UpdateHostStatusDetailLocked();
                                 }
+                            }
+                            else if (outFaulted)
+                            {
+                                StopAudioEngines(restoreOutput: false);
+                                lock (_stateLock) _statusDetail = "No WASAPI output device";
+                                deviceChanged = true;
                             }
                             else
                             {
@@ -1193,7 +1213,7 @@ public sealed class BeamLinkEngine : IDisposable
                         var target = FindPreferredHostDevice();
                         if (target != null)
                         {
-                            if (_wasapiOut == null || !string.Equals(target.ID, _activeOutDeviceId, StringComparison.OrdinalIgnoreCase))
+                            if (_wasapiOut == null || outFaulted || !string.Equals(target.ID, _activeOutDeviceId, StringComparison.OrdinalIgnoreCase))
                             {
                                 StartHostReceiver(target);
                                 deviceChanged = true;
@@ -1203,6 +1223,12 @@ public sealed class BeamLinkEngine : IDisposable
                                 target.Dispose();
                                 UpdateHostStatusDetailLocked();
                             }
+                        }
+                        else if (outFaulted)
+                        {
+                            StopAudioEngines(restoreOutput: false);
+                            lock (_stateLock) _statusDetail = "No WASAPI output device";
+                            deviceChanged = true;
                         }
                         else if (_wasapiOut != null)
                         {
@@ -1234,8 +1260,14 @@ public sealed class BeamLinkEngine : IDisposable
                 }
                 else if (desired == "client")
                 {
+                    // A capture that died with an error (or a restart that failed) is started again.
+                    if (_loopback == null || captureFaulted)
+                    {
+                        StartClientSender();
+                        deviceChanged = true;
+                    }
                     // If capturing default Windows output (no VB-Cable) and user changed Windows default, re-bind loopback
-                    if (!_virtualCableReady)
+                    else if (!_virtualCableReady)
                     {
                         var curAudio = WindowsAudioHelper.Inspect(false);
                         if (!string.IsNullOrEmpty(curAudio.DefaultOutputId) &&
@@ -1488,6 +1520,7 @@ public sealed class BeamLinkEngine : IDisposable
             {
                 if (args.Exception != null && _running)
                 {
+                    _faultedOut = wout;
                     EvaluateRoleAsync();
                 }
             };
@@ -1545,7 +1578,15 @@ public sealed class BeamLinkEngine : IDisposable
             _prevResampleR = 0f;
 
             cap.DataAvailable += (_, e) => OnLoopbackAudio(e.Buffer, e.BytesRecorded, cap.WaveFormat);
-            cap.RecordingStopped += (_, _) => { _txRms = 0f; };
+            cap.RecordingStopped += (_, args) =>
+            {
+                _txRms = 0f;
+                if (args.Exception != null && _running)
+                {
+                    _faultedCapture = cap;
+                    EvaluateRoleAsync();
+                }
+            };
             cap.StartRecording();
             _loopback = cap;
 
@@ -2270,6 +2311,15 @@ public sealed class BeamLinkEngine : IDisposable
                     bool hostIdleNeedTeardown = _wasapiOut != null && !pxAny &&
                         (_activeRole != "host" || (now - _lastAudioRxTime).TotalSeconds > 8.0);
                     shouldEvaluate = (peerAliveNow != _lastHbPeerAlive) || directUdpExpired || hostIdleNeedTeardown;
+                    // Retry a faulted WASAPI engine, or a Secondary capture whose restart failed, every 3 s.
+                    bool engineNeedsRestart = (_wasapiOut != null && ReferenceEquals(_faultedOut, _wasapiOut)) ||
+                        (_loopback != null && ReferenceEquals(_faultedCapture, _loopback)) ||
+                        (_activeRole == "client" && _loopback == null);
+                    if (engineNeedsRestart && (now - _lastEngineRetry).TotalSeconds >= 3.0)
+                    {
+                        _lastEngineRetry = now;
+                        shouldEvaluate = true;
+                    }
                     _lastHbPeerAlive = peerAliveNow;
                     sleepMs = (_uiActive || peerAliveNow || _wasapiOut != null || _loopback != null || pxAny) ? 1000 : 3000;
                 }

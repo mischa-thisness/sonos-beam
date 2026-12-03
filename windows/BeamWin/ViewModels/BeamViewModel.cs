@@ -1659,6 +1659,7 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
         }
         else if (e.Mode == PowerModes.Resume)
         {
+            try { LinkEngine.NotifyPowerResumed(); } catch { }
             if (_mutedBySleep)
             {
                 _mutedBySleep = false;
