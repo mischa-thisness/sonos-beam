@@ -15,7 +15,7 @@ cd windows
 NuGet packages are pinned by `windows/BeamWin/packages.lock.json` (exact versions and content hashes). A local restore updates it when you change a `PackageReference`; commit it in the same change, because CI restores in locked mode and fails on a stale lock file. Release builds are deterministic, embed the PDB in `BeamWin.dll` and map the project directory to `/_/`, so published binaries carry no local paths; CI uploads the win-x64 publish output as the `BeamWin-win-x64` artifact.
 
 ### macOS (`macos/BeamApp` & `macos/cli`)
-Requires macOS 14+ (Apple Silicon), Xcode Command Line Tools (`swiftc`), and a supported Python 3 (3.11+; CI uses 3.12):
+Requires macOS 14+ (Apple Silicon), Xcode Command Line Tools (`swiftc`), and a supported Python 3 (3.11+; CI tests 3.11 and the latest 3.x):
 ```bash
 cd macos/BeamApp
 ./build.sh
@@ -29,7 +29,7 @@ Requires Android SDK (API 35), JDK 17+ and `adb`. Gradle comes from the committe
 ```
 
 ### Universal Python MCP Server (`mcp/sonos_beam_mcp.py`)
-Requires a supported Python 3 (3.11+; CI uses 3.12), with zero third-party `pip` packages:
+Requires a supported Python 3 (3.11+; CI tests 3.11 and the latest 3.x), with zero third-party `pip` packages:
 ```bash
 python3 -m py_compile mcp/sonos_beam_mcp.py macos/cli/sonos-beam
 python3 mcp/sonos_beam_mcp.py --self-test
