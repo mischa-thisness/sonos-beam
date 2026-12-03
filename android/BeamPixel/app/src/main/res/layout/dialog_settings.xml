@@ -126,7 +126,7 @@
             android:layout_height="wrap_content"
             android:fontFamily="monospace"
             android:hint="Leave blank to use Pixel IP allowlist"
-            android:inputType="textNoSuggestions"
+            android:inputType="textNoSuggestions|textPassword"
             android:textColor="@color/beam_text_primary" />
 
         <CheckBox

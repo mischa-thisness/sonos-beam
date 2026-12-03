@@ -30,7 +30,6 @@ import re
 import secrets
 import shutil
 import socket
-import stat
 import sys
 import tempfile
 import threading
@@ -216,6 +215,8 @@ def _backup_corrupt_config() -> Optional[Path]:
         if len(list(CONFIG_PATH.parent.glob(CONFIG_PATH.name + ".corrupt-*"))) >= _CONFIG_MAX_CORRUPT_BACKUPS:
             return None
         shutil.copy2(str(CONFIG_PATH), str(backup))
+        if os.name == "posix":
+            os.chmod(str(backup), 0o600)  # a copy of a file that may hold tokens
         return backup
     except OSError:
         return None
@@ -293,7 +294,7 @@ def _config_file_lock():
     fd = None
     locked = False
     try:
-        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        CONFIG_PATH.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         fd = os.open(str(CONFIG_PATH) + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
         deadline = time.monotonic() + 2.0
         while True:
@@ -339,17 +340,15 @@ def _write_config(cfg: Dict[str, Any]) -> bool:
     data = (json.dumps(cfg, indent=2) + "\n").encode("utf-8")
     tmp = None
     try:
-        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        CONFIG_PATH.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=str(CONFIG_PATH.parent), prefix=CONFIG_PATH.name + ".tmp-")
         with os.fdopen(fd, "wb") as f:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
         if os.name == "posix":
-            try:
-                os.chmod(tmp, stat.S_IMODE(os.stat(str(CONFIG_PATH)).st_mode))  # keep the file's mode
-            except OSError:
-                pass  # new file: stays 0600 from mkstemp
+            # The config holds tokens and keys: owner-only, whatever mode an older file had.
+            os.chmod(tmp, 0o600)
         attempts = 12
         for attempt in range(1, attempts + 1):
             try:
@@ -538,6 +537,42 @@ def sanitize_lan_text(value: Any, fallback: str = "", max_len: int = LAN_TEXT_MA
         out.append(ch)
         length += need
     return "".join(out) or fallback
+
+
+# Keys beam://config shows agents: the same list as BuildSanitizedConfig in BeamWin's BeamAgentServer.cs
+# and buildSanitizedConfig in Beam.app. An allowlist, so a key added to config.json later stays out of
+# agent view until it is added here on purpose.
+SANITIZED_CONFIG_KEYS = (
+    "beam_ip", "beam_rincon", "beam_room", "beam_model",
+    "auto_mute_on_sleep", "auto_return_optical", "capture_volume_keys",
+    "link_mode", "link_host_output", "link_auto_pull_headphones", "link_buffer_ms", "link_remote_gain",
+    "link_local_name", "link_peer_name", "link_peer_ip", "link_peer_ips", "link_allow_remote_capture",
+    "link_key", "link_allow_unauthenticated",
+    "pixel_gain", "pixel_muted", "pixel_buffer_ms", "pixel_dup", "pixel_auto_on_headphones", "pixel_allowed_ips",
+    "pixel_control_token",
+    "agent_mcp_enabled", "agent_max_volume", "agent_max_local_volume", "agent_remote_token", "allow_lan_tokens",
+)
+# Shown only as set ("***REDACTED***") or not set ("").
+SECRET_CONFIG_KEYS = ("link_key", "pixel_control_token", "agent_remote_token")
+# LAN-controlled names, cleaned like every other name that reaches agents.
+_LAN_NAME_CONFIG_KEYS = ("beam_room", "beam_model", "link_local_name", "link_peer_name")
+
+
+def sanitized_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """The part of `cfg` agents may read (beam://config): allowlisted keys only, secrets redacted."""
+    out: Dict[str, Any] = {}
+    for key in SANITIZED_CONFIG_KEYS:
+        value = cfg.get(key)
+        if value is None:
+            continue
+        if key in SECRET_CONFIG_KEYS:
+            value = "***REDACTED***" if str(value).strip() else ""
+        elif key in _LAN_NAME_CONFIG_KEYS:
+            value = sanitize_lan_text(value, "Beam" if key == "beam_room" else "")
+        out[key] = value
+    out["agent_mcp_enabled"] = agent_mcp_enabled(cfg)
+    out["agent_max_volume"] = agent_max_volume(cfg)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1084,11 +1119,7 @@ def handle_standalone_rpc(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         if uri == "beam://status":
             txt = json.dumps(standalone_status(), indent=2)
         elif uri == "beam://config":
-            cfg = load_config()
-            for k in ("pixel_control_token", "agent_remote_token", "link_key"):
-                if cfg.get(k):
-                    cfg[k] = "***REDACTED***"
-            txt = json.dumps(cfg, indent=2)
+            txt = json.dumps(sanitized_config(load_config()), indent=2)
         else:
             txt = json.dumps({"note": "Start Beam.app or BeamWin.exe --tray for full live resource telemetry."}, indent=2)
         return {"jsonrpc": "2.0", "id": rid, "result": {"contents": [{"uri": uri, "mimeType": "application/json", "text": txt}]}}

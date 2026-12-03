@@ -39,3 +39,5 @@ beamwin-status.json
 beamlink-status.json
 *.log
 *.env
+*.jks
+*.keystore

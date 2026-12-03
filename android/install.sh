@@ -4,7 +4,16 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="${SCRIPT_DIR}/BeamPixel"
-APK="${PROJECT_DIR}/app/build/outputs/apk/debug/app-debug.apk"
+
+# With BEAMPIXEL_KEYSTORE set (see app/build.gradle.kts) the signed, non-debuggable release APK is
+# built; otherwise the debug APK, whose settings any host with adb access can read via run-as.
+if [[ -n "${BEAMPIXEL_KEYSTORE:-}" ]]; then
+    GRADLE_TASK=assembleRelease
+    APK="${PROJECT_DIR}/app/build/outputs/apk/release/app-release.apk"
+else
+    GRADLE_TASK=assembleDebug
+    APK="${PROJECT_DIR}/app/build/outputs/apk/debug/app-debug.apk"
+fi
 
 if command -v gradle >/dev/null 2>&1; then
     GRADLE_CMD=(gradle)
@@ -15,8 +24,11 @@ else
     exit 1
 fi
 
-echo "==> Building BeamPixel APK..."
-"${GRADLE_CMD[@]}" -p "${PROJECT_DIR}" assembleDebug
+echo "==> Building BeamPixel APK (${GRADLE_TASK})..."
+if [[ "$GRADLE_TASK" == assembleDebug ]]; then
+    echo "    Debug build: set BEAMPIXEL_KEYSTORE to build a signed release APK instead (see README)."
+fi
+"${GRADLE_CMD[@]}" -p "${PROJECT_DIR}" "$GRADLE_TASK"
 
 ADB_BIN="$(command -v adb || echo /opt/homebrew/bin/adb)"
 if [[ ! -x "$ADB_BIN" ]]; then

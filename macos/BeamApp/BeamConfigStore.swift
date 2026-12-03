@@ -11,6 +11,7 @@ import Foundation
 ///    file is fixed or deleted.
 ///  - Writes are atomic (temp file + rename) and serialized: an in-process lock plus an advisory
 ///    flock() on config.json.lock shared with the Python scripts.
+///  - The file holds tokens and keys: it is written mode 0600 and a new directory is made 0700.
 ///  - Keys this app does not know are carried through untouched.
 ///
 /// Foundation only, so it compiles on its own for the config tests (macos/tests/config-tool).
@@ -186,6 +187,7 @@ enum BeamConfigStore {
         if existing.count >= maxCorruptBackups { return nil }
         do {
             try fm.copyItem(atPath: path, toPath: backup)
+            _ = chmod(backup, 0o600)  // a copy of a file that may hold tokens
             return backup
         } catch {
             return nil
@@ -201,11 +203,9 @@ enum BeamConfigStore {
             return false
         }
         data.append(0x0A)
-        let dir = (path as NSString).deletingLastPathComponent
         do {
-            try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-            // .atomic: written to a temporary file, then renamed over config.json.
-            try data.write(to: URL(fileURLWithPath: path), options: .atomic)
+            try createConfigDirectory()
+            try writeOwnerOnlyAtomically(data, to: path)
         } catch {
             let ns = error as NSError
             NSLog("BeamConfigStore: could not write %@ (%@ %ld)", path, ns.domain, ns.code)
@@ -215,6 +215,45 @@ enum BeamConfigStore {
         lastBad = nil
         setState(.ok, nil)
         return true
+    }
+
+    /// The config directory, created owner-only (0700) when it does not exist yet.
+    private static func createConfigDirectory() throws {
+        let dir = (path as NSString).deletingLastPathComponent
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+    }
+
+    /// Writes `data` to a temporary file created with mode 0600 (mkstemp) in the same directory,
+    /// fsyncs it, then renames it over `target`. The config holds tokens and keys, so the result is
+    /// owner-only whatever mode an older file had, and it is never world-readable, not even briefly.
+    private static func writeOwnerOnlyAtomically(_ data: Data, to target: String) throws {
+        var template = Array((target + ".tmp-XXXXXX").utf8CString)
+        let fd = template.withUnsafeMutableBufferPointer { buf -> Int32 in mkstemp(buf.baseAddress!) }
+        guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: nil) }
+        let tmpPath = template.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
+        var failure: Int32 = 0
+        let wroteAll = data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Bool in
+            guard let base = raw.baseAddress else { return true }
+            var offset = 0
+            while offset < raw.count {
+                let n = write(fd, base + offset, raw.count - offset)
+                if n < 0 && errno == EINTR { continue }
+                if n <= 0 { failure = errno; return false }
+                offset += n
+            }
+            return true
+        }
+        if wroteAll {
+            _ = fchmod(fd, 0o600)
+            if fsync(fd) != 0 { failure = errno }
+        }
+        close(fd)
+        guard wroteAll, failure == 0, rename(tmpPath, target) == 0 else {
+            let code = failure != 0 ? failure : errno
+            unlink(tmpPath)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: nil)
+        }
     }
 
     private static func setState(_ state: State, _ problem: String?) {
@@ -240,8 +279,7 @@ enum BeamConfigStore {
             fileLockDepth += 1
             return FileLockToken(fd: -1, counted: true)
         }
-        let dir = (path as NSString).deletingLastPathComponent
-        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        try? createConfigDirectory()
         let fd = open(path + ".lock", O_RDWR | O_CREAT, 0o600)
         guard fd >= 0 else { return FileLockToken(fd: -1, counted: false) }
         for _ in 0..<80 {

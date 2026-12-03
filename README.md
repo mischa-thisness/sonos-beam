@@ -252,6 +252,8 @@ Toggle **Start with Windows** in the **Hardware** tab to add a per-user startup 
 # Windows (with Android device connected via USB or Wireless ADB)
 .\android\install.ps1
 ```
+By default this builds and installs the debug APK. A debug build is debuggable: any computer with adb access to the unlocked phone can read the app's settings, including the control token and pairing key. To install a signed, non-debuggable release build instead, create a keystore once (for example with `keytool -genkeypair -keystore beampixel.jks -alias beampixel -keyalg RSA -validity 10000`), keep it outside the repository, and set `BEAMPIXEL_KEYSTORE` (path), `BEAMPIXEL_KEYSTORE_PASSWORD`, `BEAMPIXEL_KEY_ALIAS` and optionally `BEAMPIXEL_KEY_PASSWORD` before running the script. Android refuses to update an app signed with a different key, so when you switch from the debug to the release build (or back), uninstall BeamPixel first (`adb uninstall us.thisness.beampixel`) and enter its settings again. BeamPixel's settings are not included in Android backups or phone-to-phone transfers, so enter them again on a new phone too.
+
 Open **Beam** on your phone, tap **⚙ Settings** to enter your Sonos Beam IP and desktop host IP(s), then tap **Add Quick Settings Tile**, **Pin 2×1 Toggle**, or **Pin 4×2 Controls**.
 
 ---
@@ -294,6 +296,7 @@ Both `Beam.app` and `BeamWin` share the exact same config schema at `~/.config/s
 
 - **A file that cannot be parsed is never overwritten.** If an edit leaves a typo, the apps keep running on the last settings they read (after a restart: on defaults, with the agent API switched **off** rather than back on), show the problem (a red banner in the flyout / panel, `stderr` in the CLIs), keep a copy as `config.json.corrupt-<timestamp>`, and refuse to save anything until you fix the file in place or delete it to start over. A missing or empty file simply means defaults.
 - **Writes are atomic and serialized.** Every save goes to a temporary file that is renamed over `config.json`, under a writer lock (`config.json.lock`), so a reader never sees a half-written file and two writers do not drop each other's changes.
+- **The file is private.** It holds tokens and keys, so on macOS (and Linux) every save leaves it mode `0600`, and a new `~/.config/sonos-beam` directory is created `0700`. An older `0644` file is tightened the next time any app saves. On Windows it inherits your profile's ACL.
 - **Check or change a key without opening an editor (Windows):** `BeamWin.exe --config check`, `BeamWin.exe --config get <key>`, `BeamWin.exe --config set <key> <value>` (exit code `3` means the file is broken and nothing was written). BeamWin also tolerates trailing commas and `//` comments when reading; the other apps need strict JSON, and comments are dropped the next time BeamWin saves.
 - **Unknown keys are kept.** A key written by a newer version or another platform survives a save by any of the four writers.
 - **`SONOS_BEAM_CONFIG`** (environment variable) points all four at a different file, for tests or a portable setup.

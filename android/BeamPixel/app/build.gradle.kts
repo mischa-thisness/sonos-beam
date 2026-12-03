@@ -3,6 +3,13 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+// Release signing is opt-in: point BEAMPIXEL_KEYSTORE at your own keystore (and set
+// BEAMPIXEL_KEYSTORE_PASSWORD, BEAMPIXEL_KEY_ALIAS, optionally BEAMPIXEL_KEY_PASSWORD) and
+// android/install.sh / install.ps1 build and install the release APK, which is not debuggable,
+// so adb run-as cannot read the app's settings (control token, pairing key). Nothing is stored in
+// the repository; without the variables the debug APK is built as before.
+val releaseKeystore: String? = System.getenv("BEAMPIXEL_KEYSTORE")?.trim()?.takeIf { it.isNotEmpty() }
+
 android {
     namespace = "us.thisness.beampixel"
     compileSdk = 35
@@ -15,8 +22,23 @@ android {
         versionName = "1.4.0"
     }
 
+    signingConfigs {
+        val keystorePath = releaseKeystore
+        if (keystorePath != null) {
+            create("release") {
+                storeFile = file(keystorePath)
+                storePassword = System.getenv("BEAMPIXEL_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("BEAMPIXEL_KEY_ALIAS")
+                keyPassword = System.getenv("BEAMPIXEL_KEY_PASSWORD") ?: System.getenv("BEAMPIXEL_KEYSTORE_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
+            if (releaseKeystore != null) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),

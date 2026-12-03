@@ -28,7 +28,6 @@ import secrets
 import shutil
 import signal
 import socket
-import stat
 import struct
 import subprocess
 import sys
@@ -159,6 +158,8 @@ def _backup_corrupt_config() -> Optional[Path]:
         if len(list(CONFIG_FILE.parent.glob(CONFIG_FILE.name + ".corrupt-*"))) >= _CONFIG_MAX_CORRUPT_BACKUPS:
             return None
         shutil.copy2(str(CONFIG_FILE), str(backup))
+        if os.name == "posix":
+            os.chmod(str(backup), 0o600)  # a copy of a file that may hold tokens
         return backup
     except OSError:
         return None
@@ -236,7 +237,7 @@ def _config_file_lock():
     fd = None
     locked = False
     try:
-        CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        CONFIG_FILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         fd = os.open(str(CONFIG_FILE) + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
         deadline = time.monotonic() + 2.0
         while True:
@@ -282,17 +283,15 @@ def _write_config(cfg: Dict[str, Any]) -> bool:
     data = (json.dumps(cfg, indent=2) + "\n").encode("utf-8")
     tmp = None
     try:
-        CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        CONFIG_FILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=str(CONFIG_FILE.parent), prefix=CONFIG_FILE.name + ".tmp-")
         with os.fdopen(fd, "wb") as f:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
         if os.name == "posix":
-            try:
-                os.chmod(tmp, stat.S_IMODE(os.stat(str(CONFIG_FILE)).st_mode))  # keep the file's mode
-            except OSError:
-                pass  # new file: stays 0600 from mkstemp
+            # The config holds tokens and keys: owner-only, whatever mode an older file had.
+            os.chmod(tmp, 0o600)
         attempts = 12
         for attempt in range(1, attempts + 1):
             try:
@@ -1058,7 +1057,7 @@ def keepalive_start() -> dict:
     dev = find_spdif_device()
     if not dev:
         return {"ok": False, "error": "USB SPDIF Adapter not connected"}
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    CONFIG_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     proc = subprocess.Popen(
         [str(KEEPALIVE_BIN), dev["uid"]],
         stdin=subprocess.DEVNULL,

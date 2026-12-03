@@ -1454,19 +1454,41 @@ final class BeamAgentServer: @unchecked Sendable {
         ]
     }
 
+    /// Keys beam://config and GET /api/v1/config show agents: the same list as BuildSanitizedConfig in
+    /// BeamWin and sanitized_config in mcp/sonos_beam_mcp.py. An allowlist, so a key added to
+    /// config.json later stays out of agent view until it is added here on purpose.
+    static let sanitizedConfigKeys: [String] = [
+        "beam_ip", "beam_rincon", "beam_room", "beam_model",
+        "auto_mute_on_sleep", "auto_return_optical", "capture_volume_keys",
+        "link_mode", "link_host_output", "link_auto_pull_headphones", "link_buffer_ms", "link_remote_gain",
+        "link_local_name", "link_peer_name", "link_peer_ip", "link_peer_ips", "link_allow_remote_capture",
+        "link_key", "link_allow_unauthenticated",
+        "pixel_gain", "pixel_muted", "pixel_buffer_ms", "pixel_dup", "pixel_auto_on_headphones", "pixel_allowed_ips",
+        "pixel_control_token",
+        "agent_mcp_enabled", "agent_max_volume", "agent_max_local_volume", "agent_remote_token", "allow_lan_tokens",
+    ]
+    /// Shown only as set ("***REDACTED***") or not set ("").
+    static let secretConfigKeys: Set<String> = ["link_key", "pixel_control_token", "agent_remote_token"]
+    /// LAN-controlled names, cleaned like every other name that reaches agents.
+    static let lanNameConfigKeys: Set<String> = ["beam_room", "beam_model", "link_local_name", "link_peer_name"]
+
     private func buildSanitizedConfig() -> [String: Any] {
-        var cfg = MacAudioHelper.loadConfig()
-        for secretKey in ["pixel_control_token", "agent_remote_token", "link_key"] {
-            if let s = cfg[secretKey] as? String, !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                cfg[secretKey] = "***REDACTED***"
+        let cfg = MacAudioHelper.loadConfig()
+        var out: [String: Any] = [:]
+        for key in Self.sanitizedConfigKeys {
+            guard let value = cfg[key], !(value is NSNull) else { continue }
+            if Self.secretConfigKeys.contains(key) {
+                let text = (value as? String) ?? "\(value)"
+                out[key] = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : "***REDACTED***"
+            } else if Self.lanNameConfigKeys.contains(key) {
+                out[key] = LanText.sanitize(value as? String, fallback: key == "beam_room" ? "Beam" : "")
+            } else {
+                out[key] = value
             }
         }
-        cfg["agent_mcp_enabled"] = Self.isAgentMcpEnabled(cfg: cfg)
-        cfg["agent_max_volume"] = Self.agentMaxVolume(cfg: cfg)
-        for nameKey in ["beam_room", "beam_model", "link_local_name", "link_peer_name"] {
-            if let s = cfg[nameKey] as? String { cfg[nameKey] = LanText.sanitize(s) }
-        }
-        return cfg
+        out["agent_mcp_enabled"] = Self.isAgentMcpEnabled(cfg: cfg)
+        out["agent_max_volume"] = Self.agentMaxVolume(cfg: cfg)
+        return out
     }
 
     private func readResource(uri: String) -> String? {

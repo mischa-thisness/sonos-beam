@@ -5,18 +5,29 @@
 $ErrorActionPreference = "Stop"
 
 $ProjectDir = Join-Path $PSScriptRoot "BeamPixel"
-$Apk = Join-Path $ProjectDir "app\build\outputs\apk\debug\app-debug.apk"
+# With BEAMPIXEL_KEYSTORE set (see app\build.gradle.kts) the signed, non-debuggable release APK is
+# built; otherwise the debug APK, whose settings any host with adb access can read via run-as.
+if ($env:BEAMPIXEL_KEYSTORE) {
+    $GradleTask = "assembleRelease"
+    $Apk = Join-Path $ProjectDir "app\build\outputs\apk\release\app-release.apk"
+} else {
+    $GradleTask = "assembleDebug"
+    $Apk = Join-Path $ProjectDir "app\build\outputs\apk\debug\app-debug.apk"
+}
 
 $gradle = Get-Command gradle -ErrorAction SilentlyContinue
 if ($gradle) {
-    Write-Host "==> Building BeamPixel APK..."
-    & $gradle.Source -p $ProjectDir assembleDebug
+    $gradleExe = $gradle.Source
 } elseif (Test-Path (Join-Path $ProjectDir "gradlew.bat")) {
-    Write-Host "==> Building BeamPixel APK..."
-    & (Join-Path $ProjectDir "gradlew.bat") -p $ProjectDir assembleDebug
+    $gradleExe = Join-Path $ProjectDir "gradlew.bat"
 } else {
     throw "gradle not found. Install Gradle or Android Studio."
 }
+Write-Host "==> Building BeamPixel APK ($GradleTask)..."
+if ($GradleTask -eq "assembleDebug") {
+    Write-Host "    Debug build: set BEAMPIXEL_KEYSTORE to build a signed release APK instead (see README)."
+}
+& $gradleExe -p $ProjectDir $GradleTask
 
 $adbCmd = Get-Command adb -ErrorAction SilentlyContinue
 $adb = if ($adbCmd) { $adbCmd.Source } else { $null }
