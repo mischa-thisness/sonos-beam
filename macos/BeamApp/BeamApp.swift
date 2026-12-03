@@ -261,9 +261,12 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
     // Size and concurrency caps against unauthenticated LAN clients. Each connection is served by a
     // blocking thread, so the caps also keep slow clients from pinning the shared GCD thread pool.
     // Loopback is exempt from the per-IP cap (local tools, SSE subscribers) but counts toward the global one.
+    // The last loopbackReservedConnections slots are for loopback only, so a few LAN hosts holding slow
+    // connections cannot lock out local clients.
     private static let maxHeaderBytes = 16_384
     private static let maxBodyBytes = 262_144
     private static let maxConnections = 48
+    private static let loopbackReservedConnections = 12
     private static let maxConnectionsPerIP = 16
     private let connLock = NSLock()
     private var activeConnections = 0
@@ -518,7 +521,8 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
         connLock.lock()
         defer { connLock.unlock() }
         let perIP = connectionsPerIP[ip, default: 0]
-        guard activeConnections < Self.maxConnections, isLoopback || perIP < Self.maxConnectionsPerIP else { return false }
+        let limit = isLoopback ? Self.maxConnections : Self.maxConnections - Self.loopbackReservedConnections
+        guard activeConnections < limit, isLoopback || perIP < Self.maxConnectionsPerIP else { return false }
         activeConnections += 1
         connectionsPerIP[ip] = perIP + 1
         return true

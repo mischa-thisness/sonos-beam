@@ -79,6 +79,8 @@ class RequestCapSourceTests(unittest.TestCase):
             self.assertIn("431 Request Header Fields Too Large", src, path.name)
             self.assertIn("413 Content Too Large", src, path.name)
             self.assertRegex(src, r"(?i)maxConnectionsPerIp", path.name)
+            # LAN hosts must not be able to fill every slot and lock out loopback clients.
+            self.assertRegex(src, r"(?i)loopbackReservedConnections", path.name)
 
     def test_server_proof_route_on_both_servers(self):
         self.assertIn("ServerProofRoute", read(CS_LISTENER))

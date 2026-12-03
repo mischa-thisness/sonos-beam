@@ -67,10 +67,12 @@ public sealed class LocalLosslessStreamServer : IDisposable
     private const int MediaSendIdleTimeoutMs = 600000; // each media chunk (a paused speaker stops reading)
     private const int SseWriteTimeoutMs = 5000;
     // Size and concurrency caps against unauthenticated LAN clients. Loopback is exempt from the per-IP cap
-    // (local tools and SSE subscribers) but counts toward the global one.
+    // (local tools and SSE subscribers) but counts toward the global one. The last LoopbackReservedConnections
+    // slots are for loopback only, so a few LAN hosts holding slow connections cannot lock out local clients.
     private const int MaxHeaderBytes = 16384;
     private const int MaxBodyBytes = 262144;
     private const int MaxConnections = 64;
+    private const int LoopbackReservedConnections = 16;
     private const int MaxConnectionsPerIp = 16;
     private int _activeConnections;
     private readonly ConcurrentDictionary<IPAddress, int> _connectionsPerIp = new();
@@ -314,7 +316,8 @@ public sealed class LocalLosslessStreamServer : IDisposable
 
     private bool TryAdmit(IPAddress peer)
     {
-        if (Interlocked.Increment(ref _activeConnections) > MaxConnections)
+        int limit = IPAddress.IsLoopback(peer) ? MaxConnections : MaxConnections - LoopbackReservedConnections;
+        if (Interlocked.Increment(ref _activeConnections) > limit)
         {
             Interlocked.Decrement(ref _activeConnections);
             return false;
