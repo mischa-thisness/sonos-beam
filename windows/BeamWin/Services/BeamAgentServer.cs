@@ -1867,16 +1867,22 @@ public sealed class BeamAgentServer
     private static string? GetString(JsonObject o, string key) =>
         o.TryGetPropertyValue(key, out var n) && n != null ? n.GetValue<string>() : null;
 
+    // Integer arguments beyond this are refused: far past any volume, EQ, gain or buffer value, and it keeps
+    // later arithmetic (current volume + step) clear of int overflow.
+    private const int ArgIntLimit = 1_000_000;
+
     private static int? GetInt(JsonObject o, string key)
     {
         if (!o.TryGetPropertyValue(key, out var n) || n == null) return null;
+        int? val = null;
         if (n is JsonValue v)
         {
-            if (v.TryGetValue<int>(out int iv)) return iv;
-            if (v.TryGetValue<double>(out double dv)) return (int)Math.Round(dv);
-            if (v.TryGetValue<string>(out var sv) && int.TryParse(sv, out int piv)) return piv;
+            if (v.TryGetValue<int>(out int iv)) val = iv;
+            // (int) of NaN, infinity or 1e300 is undefined, so only finite in-range doubles are converted.
+            else if (v.TryGetValue<double>(out double dv) && double.IsFinite(dv) && Math.Abs(dv) <= ArgIntLimit) val = (int)Math.Round(dv);
+            else if (v.TryGetValue<string>(out var sv) && int.TryParse(sv, out int piv)) val = piv;
         }
-        return null;
+        return val is { } x && Math.Abs((long)x) <= ArgIntLimit ? x : null;
     }
 
     private static bool GetBool(JsonObject o, string key, bool def) => GetNullableBool(o, key) ?? def;

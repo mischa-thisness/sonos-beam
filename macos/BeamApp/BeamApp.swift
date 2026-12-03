@@ -236,6 +236,17 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
     private static let sendTimeoutSeconds = 15
     private static let mediaSendTimeoutSeconds = 600 // a paused speaker stops reading for a while
     private static let sseSendTimeoutSeconds = 5
+    // Size and concurrency caps against unauthenticated LAN clients. Each connection is served by a
+    // blocking thread, so the caps also keep slow clients from pinning the shared GCD thread pool.
+    // Loopback is exempt from the per-IP cap (local tools, SSE subscribers) but counts toward the global one.
+    private static let maxHeaderBytes = 16_384
+    private static let maxBodyBytes = 262_144
+    private static let maxConnections = 48
+    private static let maxConnectionsPerIP = 16
+    private let connLock = NSLock()
+    private var activeConnections = 0
+    private var connectionsPerIP: [String: Int] = [:]
+    private let clientQueue = DispatchQueue(label: "beam.http.clients", qos: .userInitiated, attributes: .concurrent)
 
     init(port: UInt16 = 18420) {
         self.port = port
@@ -468,10 +479,35 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
             var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
             let remoteIP = inet_ntop(AF_INET, &addrCopy, &ipBuf, socklen_t(INET_ADDRSTRLEN)).map { String(cString: $0) } ?? ""
             let isLoopback = (remoteIP == "127.0.0.1")
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                self?.handleClient(cfd, remoteIP: remoteIP, isLoopback: isLoopback)
+            guard admit(remoteIP, isLoopback: isLoopback) else {
+                // Over the cap: drop the connection at once instead of queueing work for it.
+                Darwin.close(cfd)
+                continue
+            }
+            clientQueue.async { [weak self] in
+                guard let self = self else { Darwin.close(cfd); return }
+                defer { self.releaseAdmission(remoteIP) }
+                self.handleClient(cfd, remoteIP: remoteIP, isLoopback: isLoopback)
             }
         }
+    }
+
+    private func admit(_ ip: String, isLoopback: Bool) -> Bool {
+        connLock.lock()
+        defer { connLock.unlock() }
+        let perIP = connectionsPerIP[ip, default: 0]
+        guard activeConnections < Self.maxConnections, isLoopback || perIP < Self.maxConnectionsPerIP else { return false }
+        activeConnections += 1
+        connectionsPerIP[ip] = perIP + 1
+        return true
+    }
+
+    private func releaseAdmission(_ ip: String) {
+        connLock.lock()
+        activeConnections -= 1
+        let left = connectionsPerIP[ip, default: 1] - 1
+        if left <= 0 { connectionsPerIP.removeValue(forKey: ip) } else { connectionsPerIP[ip] = left }
+        connLock.unlock()
     }
 
     private func sendAll(_ fd: Int32, _ data: Data) -> Bool {
@@ -573,8 +609,8 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
         Self.setSendTimeout(fd, seconds: Self.sendTimeoutSeconds)
         let readDeadline = Date().addingTimeInterval(Self.requestReadSeconds)
 
-        // Read HTTP headers + full Content-Length body (capped safely at 256 KB)
-        let maxRequestBytes = 262_144
+        // Read HTTP headers (at most maxHeaderBytes) + the full Content-Length body (at most maxBodyBytes)
+        let maxRequestBytes = Self.maxHeaderBytes + 4 + Self.maxBodyBytes
         let sep = Data([0x0D, 0x0A, 0x0D, 0x0A])
         var rawReq = Data()
         var chunk = [UInt8](repeating: 0, count: 8192)
@@ -587,15 +623,33 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
             let n = Darwin.recv(fd, &chunk, chunk.count, 0)
             if n <= 0 { break }
             rawReq.append(contentsOf: chunk[0..<n])
-            if headerEndOffset == nil, let range = rawReq.range(of: sep) {
+            if headerEndOffset == nil {
+                guard let range = rawReq.range(of: sep) else {
+                    if rawReq.count > Self.maxHeaderBytes {
+                        sendJSON(fd, status: "431 Request Header Fields Too Large", body: Data("{\"ok\":false,\"error\":\"headers_too_large\"}".utf8), method: "GET")
+                        return
+                    }
+                    continue
+                }
+                if range.lowerBound > Self.maxHeaderBytes {
+                    sendJSON(fd, status: "431 Request Header Fields Too Large", body: Data("{\"ok\":false,\"error\":\"headers_too_large\"}".utf8), method: "GET")
+                    return
+                }
                 headerEndOffset = range.lowerBound
                 if let hdrStr = String(data: rawReq[0..<range.lowerBound], encoding: .utf8) {
                     for ln in hdrStr.components(separatedBy: "\r\n").dropFirst() {
-                        if ln.lowercased().hasPrefix("content-length:"),
-                           let cl = Int(ln.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)) {
-                            contentLength = max(0, min(maxRequestBytes, cl))
-                            break
+                        guard ln.lowercased().hasPrefix("content-length:") else { continue }
+                        let rawCL = ln.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)
+                        guard let cl = Int(rawCL), cl >= 0 else {
+                            sendJSON(fd, status: "400 Bad Request", body: Data("{\"ok\":false,\"error\":\"bad_content_length\"}".utf8), method: "GET")
+                            return
                         }
+                        guard cl <= Self.maxBodyBytes else {
+                            sendJSON(fd, status: "413 Content Too Large", body: Data("{\"ok\":false,\"error\":\"body_too_large\"}".utf8), method: "GET")
+                            return
+                        }
+                        contentLength = cl
+                        break
                     }
                 }
             }

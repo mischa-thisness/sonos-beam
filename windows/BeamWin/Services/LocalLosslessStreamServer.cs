@@ -66,6 +66,14 @@ public sealed class LocalLosslessStreamServer : IDisposable
     private const int SendIdleTimeoutMs = 15000;      // each control response write
     private const int MediaSendIdleTimeoutMs = 600000; // each media chunk (a paused speaker stops reading)
     private const int SseWriteTimeoutMs = 5000;
+    // Size and concurrency caps against unauthenticated LAN clients. Loopback is exempt from the per-IP cap
+    // (local tools and SSE subscribers) but counts toward the global one.
+    private const int MaxHeaderBytes = 16384;
+    private const int MaxBodyBytes = 262144;
+    private const int MaxConnections = 64;
+    private const int MaxConnectionsPerIp = 16;
+    private int _activeConnections;
+    private readonly ConcurrentDictionary<IPAddress, int> _connectionsPerIp = new();
 
     public void Start()
     {
@@ -289,8 +297,55 @@ public sealed class LocalLosslessStreamServer : IDisposable
                 catch (OperationCanceledException) { break; }
                 continue;
             }
-            _ = Task.Run(() => HandleClientAsync(client, ct));
+            var peer = (client.Client.RemoteEndPoint as IPEndPoint)?.Address is { } ra ? NormalizeIp(ra) : IPAddress.None;
+            if (!TryAdmit(peer))
+            {
+                // Over the cap: drop the connection at once instead of queueing work for it.
+                client.Dispose();
+                continue;
+            }
+            _ = Task.Run(async () =>
+            {
+                try { await HandleClientAsync(client, ct).ConfigureAwait(false); }
+                finally { ReleaseAdmission(peer); }
+            });
         }
+    }
+
+    private bool TryAdmit(IPAddress peer)
+    {
+        if (Interlocked.Increment(ref _activeConnections) > MaxConnections)
+        {
+            Interlocked.Decrement(ref _activeConnections);
+            return false;
+        }
+        int perIp = _connectionsPerIp.AddOrUpdate(peer, 1, (_, n) => n + 1);
+        if (perIp > MaxConnectionsPerIp && !IPAddress.IsLoopback(peer))
+        {
+            ReleaseAdmission(peer);
+            return false;
+        }
+        return true;
+    }
+
+    private void ReleaseAdmission(IPAddress peer)
+    {
+        Interlocked.Decrement(ref _activeConnections);
+        while (_connectionsPerIp.TryGetValue(peer, out var n))
+        {
+            if (n <= 1 ? _connectionsPerIp.TryRemove(new KeyValuePair<IPAddress, int>(peer, n))
+                       : _connectionsPerIp.TryUpdate(peer, n - 1, n))
+                return;
+        }
+    }
+
+    private static async Task WriteSimpleJsonAsync(NetworkStream stream, string status, string json, CancellationToken ct)
+    {
+        var body = Encoding.UTF8.GetBytes(json);
+        var hdr = Encoding.ASCII.GetBytes($"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n");
+        await stream.WriteAsync(hdr, ct).ConfigureAwait(false);
+        await stream.WriteAsync(body, ct).ConfigureAwait(false);
+        await stream.FlushAsync(ct).ConfigureAwait(false);
     }
 
     public void BroadcastSseEvent(string eventName, string jsonData)
@@ -414,14 +469,13 @@ public sealed class LocalLosslessStreamServer : IDisposable
                 client.SendTimeout = 15000;
                 using var stream = client.GetStream();
 
-                // Read HTTP headers + full Content-Length body (capped safely at 256 KB)
-                const int maxRequestBytes = 262144;
+                // Read HTTP headers (at most MaxHeaderBytes) + the full Content-Length body (at most MaxBodyBytes)
                 using var reqMs = new MemoryStream();
                 var reqChunk = new byte[8192];
                 int headerEnd = -1;
                 int contentLength = 0;
 
-                while (reqMs.Length < maxRequestBytes)
+                while (true)
                 {
                     int read = await stream.ReadAsync(reqChunk, ct).ConfigureAwait(false);
                     if (read <= 0) break;
@@ -431,21 +485,40 @@ public sealed class LocalLosslessStreamServer : IDisposable
                     if (headerEnd < 0)
                     {
                         headerEnd = FindHeaderEnd(rawArr, totalLen);
-                        if (headerEnd >= 0)
+                        if (headerEnd < 0)
                         {
-                            var hdrStr = Encoding.ASCII.GetString(rawArr, 0, headerEnd);
-                            foreach (var hln in hdrStr.Split("\r\n").Skip(1))
+                            if (totalLen > MaxHeaderBytes)
                             {
-                                if (hln.StartsWith("content-length:", StringComparison.OrdinalIgnoreCase) &&
-                                    int.TryParse(hln["content-length:".Length..].Trim(), out int cl))
-                                {
-                                    contentLength = Math.Clamp(cl, 0, maxRequestBytes);
-                                    break;
-                                }
+                                await WriteSimpleJsonAsync(stream, "431 Request Header Fields Too Large", "{\"ok\":false,\"error\":\"headers_too_large\"}", ct).ConfigureAwait(false);
+                                return;
                             }
+                            continue;
+                        }
+                        if (headerEnd > MaxHeaderBytes)
+                        {
+                            await WriteSimpleJsonAsync(stream, "431 Request Header Fields Too Large", "{\"ok\":false,\"error\":\"headers_too_large\"}", ct).ConfigureAwait(false);
+                            return;
+                        }
+                        var hdrStr = Encoding.ASCII.GetString(rawArr, 0, headerEnd);
+                        foreach (var hln in hdrStr.Split("\r\n").Skip(1))
+                        {
+                            if (!hln.StartsWith("content-length:", StringComparison.OrdinalIgnoreCase)) continue;
+                            if (!int.TryParse(hln["content-length:".Length..].Trim(), System.Globalization.NumberStyles.None,
+                                    System.Globalization.CultureInfo.InvariantCulture, out int cl))
+                            {
+                                await WriteSimpleJsonAsync(stream, "400 Bad Request", "{\"ok\":false,\"error\":\"bad_content_length\"}", ct).ConfigureAwait(false);
+                                return;
+                            }
+                            if (cl > MaxBodyBytes)
+                            {
+                                await WriteSimpleJsonAsync(stream, "413 Content Too Large", "{\"ok\":false,\"error\":\"body_too_large\"}", ct).ConfigureAwait(false);
+                                return;
+                            }
+                            contentLength = cl;
+                            break;
                         }
                     }
-                    if (headerEnd >= 0 && totalLen >= headerEnd + 4 + contentLength)
+                    if (totalLen >= headerEnd + 4 + contentLength)
                         break;
                 }
 

@@ -317,14 +317,14 @@ final class BeamAgentServer: @unchecked Sendable {
 
     static func agentMaxVolume(cfg: [String: Any]? = nil) -> Int {
         let c = cfg ?? MacAudioHelper.loadConfig()
-        let raw = (c["agent_max_volume"] as? Int) ?? (c["agent_max_volume"] as? Double).map { Int($0.rounded()) } ?? 50
+        let raw = (c["agent_max_volume"] as? Int) ?? (c["agent_max_volume"] as? Double).flatMap { safeInt($0) } ?? 50
         return max(10, min(100, raw))
     }
 
     /// Ceiling for target local (headphones / Mac speakers): the lower of agent_max_local_volume and agent_max_volume.
     static func agentMaxLocalVolume(cfg: [String: Any]? = nil) -> Int {
         let c = cfg ?? MacAudioHelper.loadConfig()
-        let raw = (c["agent_max_local_volume"] as? Int) ?? (c["agent_max_local_volume"] as? Double).map { Int($0.rounded()) } ?? 35
+        let raw = (c["agent_max_local_volume"] as? Int) ?? (c["agent_max_local_volume"] as? Double).flatMap { safeInt($0) } ?? 35
         return min(agentMaxVolume(cfg: c), max(10, min(100, raw)))
     }
 
@@ -1730,11 +1730,25 @@ final class BeamAgentServer: @unchecked Sendable {
         String(data: encodeJSON(obj, pretty: pretty), encoding: .utf8) ?? "{}"
     }
 
+    /// Integer arguments beyond this are refused: far past any volume, EQ, gain or buffer value, and it keeps
+    /// later arithmetic (current volume + step) clear of overflow traps.
+    static let argIntLimit = 1_000_000
+
+    /// Int for a finite Double within +/-argIntLimit, else nil. Int(_:) traps on NaN, infinity and
+    /// out-of-range values such as {"value": 1e300}, which would crash the app.
+    static func safeInt(_ d: Double) -> Int? {
+        guard d.isFinite, abs(d) <= Double(argIntLimit) else { return nil }
+        return Int(d.rounded())
+    }
+
     private static func intArg(_ args: [String: Any], _ key: String) -> Int? {
-        if let i = args[key] as? Int { return i }
-        if let d = args[key] as? Double { return Int(d.rounded()) }
-        if let s = args[key] as? String, let i = Int(s.trimmingCharacters(in: .whitespaces)) { return i }
-        return nil
+        let value: Int?
+        if let i = args[key] as? Int { value = i }
+        else if let d = args[key] as? Double { value = safeInt(d) }
+        else if let s = args[key] as? String { value = Int(s.trimmingCharacters(in: .whitespaces)) }
+        else { value = nil }
+        guard let v = value, (-argIntLimit...argIntLimit).contains(v) else { return nil }
+        return v
     }
 
     private static func boolArg(_ args: [String: Any], _ key: String) -> Bool? {

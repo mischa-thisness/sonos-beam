@@ -24,6 +24,7 @@ import hmac
 import http.client
 import ipaddress
 import json
+import math
 import os
 import re
 import secrets
@@ -798,6 +799,34 @@ def arg_bool(args: Dict[str, Any], key: str) -> Optional[bool]:
     return None
 
 
+class ArgumentError(ValueError):
+    """A tool argument that is not a usable value; reported to the caller as invalid_argument."""
+
+
+ARG_INT_LIMIT = 1_000_000  # far beyond any volume, EQ or buffer value; keeps arithmetic and SOAP bodies sane
+
+
+def int_arg(args: Dict[str, Any], key: str) -> int:
+    """Integer tool argument (int, float or numeric string). Raises ArgumentError for anything else,
+    including booleans, NaN, infinity and values beyond +/-ARG_INT_LIMIT."""
+    raw = args.get(key)
+    if isinstance(raw, bool):
+        raise ArgumentError(f"invalid_{key}")
+    if isinstance(raw, int):
+        num = raw
+    else:
+        try:
+            f = float(raw.strip() if isinstance(raw, str) else raw)
+        except (TypeError, ValueError):
+            raise ArgumentError(f"invalid_{key}") from None
+        if not math.isfinite(f) or abs(f) > ARG_INT_LIMIT:
+            raise ArgumentError(f"invalid_{key}")
+        num = int(round(f))
+    if abs(num) > ARG_INT_LIMIT:
+        raise ArgumentError(f"invalid_{key}")
+    return num
+
+
 def execute_standalone_tool(name: str, args: Dict[str, Any], cfg: Optional[Dict[str, Any]] = None) -> Tuple[bool, Dict[str, Any]]:
     cfg = load_config() if cfg is None else cfg
     # Same kill switch as the desktop apps' /mcp (503 agent_mcp_disabled): nothing reaches the speaker or config.
@@ -859,7 +888,7 @@ def execute_standalone_tool(name: str, args: Dict[str, Any], cfg: Optional[Dict[
         if act in ("set", "step", "ramp"):
             if "value" not in args:
                 return False, {"ok": False, "error": "missing_value"}
-            val = int(args["value"])
+            val = int_arg(args, "value")
             cur: Optional[int] = None
             if act == "step":
                 snap = standalone_status()["sonos"]
@@ -899,15 +928,15 @@ def execute_standalone_tool(name: str, args: Dict[str, Any], cfg: Optional[Dict[
             applied["preset"] = p["name"]
         for k, act_name, tag in (("bass", "SetBass", "DesiredBass"), ("treble", "SetTreble", "DesiredTreble")):
             if k in args and args[k] is not None:
-                v = max(-10, min(10, int(args[k])))
+                v = max(-10, min(10, int_arg(args, k)))
                 sonos_soap(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", act_name, f"<InstanceID>0</InstanceID><{tag}>{v}</{tag}>")
                 applied[k] = v
         if "height" in args and args["height"] is not None:
-            v = max(-10, min(10, int(args["height"])))
+            v = max(-10, min(10, int_arg(args, "height")))
             sonos_soap(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetEQ", f"<InstanceID>0</InstanceID><EQType>HeightChannelLevel</EQType><DesiredValue>{v}</DesiredValue>")
             applied["height"] = v
         if "dialog_sync" in args and args["dialog_sync"] is not None:
-            v = max(0, min(5, int(args["dialog_sync"])))
+            v = max(0, min(5, int_arg(args, "dialog_sync")))
             sonos_soap(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetEQ", f"<InstanceID>0</InstanceID><EQType>AudioDelay</EQType><DesiredValue>{v}</DesiredValue>")
             applied["dialog_sync"] = v
         loudness = arg_bool(args, "loudness")
@@ -965,6 +994,8 @@ def handle_standalone_rpc(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         return None
     rid = req["id"]
     params = req.get("params") or {}
+    if not isinstance(params, dict):
+        return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "Invalid params: params must be an object"}}
 
     if method == "initialize":
         ver = params.get("protocolVersion", "2025-11-25")
@@ -1004,7 +1035,13 @@ def handle_standalone_rpc(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         pname = str(params.get("name", ""))
         return {"jsonrpc": "2.0", "id": rid, "result": {"description": f"Sonos Beam workflow: {pname}", "messages": [{"role": "user", "content": {"type": "text", "text": f"Run {pname} using beam_status and beam_scene/beam_announce."}}]}}
     if method == "tools/call":
-        ok, payload = execute_standalone_tool(str(params.get("name", "")), params.get("arguments") or {})
+        args = params.get("arguments") or {}
+        if not isinstance(args, dict):
+            return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "Invalid params: arguments must be an object"}}
+        try:
+            ok, payload = execute_standalone_tool(str(params.get("name", "")), args)
+        except ArgumentError as e:
+            ok, payload = False, {"ok": False, "error": "invalid_argument", "detail": str(e)}
         return {
             "jsonrpc": "2.0",
             "id": rid,
@@ -1086,7 +1123,16 @@ def serve_stdio() -> int:
             sys.stdout.flush()
             continue
 
-        resp = handle_standalone_rpc(req)
+        if not isinstance(req, dict):
+            resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
+        else:
+            try:
+                resp = handle_standalone_rpc(req)
+            except Exception as e:
+                # One bad request must not end the server: answer it with a JSON-RPC error and keep reading.
+                resp = None if "id" not in req else {
+                    "jsonrpc": "2.0", "id": req.get("id"),
+                    "error": {"code": -32603, "message": f"Internal error ({type(e).__name__})"}}
         if resp is not None:
             sys.stdout.write(json.dumps(resp) + "\n")
             sys.stdout.flush()
