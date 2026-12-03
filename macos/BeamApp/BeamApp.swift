@@ -2447,10 +2447,11 @@ final class BeamViewModel: ObservableObject {
         lastUserAdjust = Date()
         onStatusBarNeedsUpdate?()
         sendCommand("Volume ramp", refreshAfter: true) { c in
-            try c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetMute",
-                       body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>0</DesiredMute>")
+            // The ramp starts from zero, so unmuting after it (not before) is quiet.
             try c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "RampToVolume",
                        body: "<InstanceID>0</InstanceID><Channel>Master</Channel><RampType>AUTOPLAY_RAMP_TYPE</RampType><DesiredVolume>\(target)</DesiredVolume><ResetVolumeAfter>0</ResetVolumeAfter><ProgramURI></ProgramURI>")
+            try c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetMute",
+                       body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>0</DesiredMute>")
         }
     }
 

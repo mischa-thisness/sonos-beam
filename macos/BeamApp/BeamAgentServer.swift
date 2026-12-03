@@ -961,16 +961,18 @@ final class BeamAgentServer: @unchecked Sendable {
             }
             if let err = checkVolumeCeiling(desired, current: current) { return (false, err) }
 
-            if desired > 0 {
-                try client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetMute",
-                                body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>0</DesiredMute>")
-            }
+            // Level first, unmute second: unmuting first would play a muted speaker at its old (possibly
+            // loud) volume for one round trip. RampToVolume starts from zero, so unmuting after it is quiet.
             if action == "ramp" {
                 try client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "RampToVolume",
                                 body: "<InstanceID>0</InstanceID><Channel>Master</Channel><RampType>SLEEP_TIMER_RAMP_TYPE</RampType><DesiredVolume>\(desired)</DesiredVolume><ResetVolumeAfter>0</ResetVolumeAfter><ProgramURI></ProgramURI>")
             } else {
                 try client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetVolume",
                                 body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>\(desired)</DesiredVolume>")
+            }
+            if desired > 0 {
+                try client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetMute",
+                                body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>0</DesiredMute>")
             }
             triggerRefresh()
             return (true, ["ok": true, "target": "beam", "action": action, "volume": desired, "muted": false])

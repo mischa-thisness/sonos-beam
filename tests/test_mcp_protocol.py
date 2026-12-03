@@ -1,5 +1,5 @@
 """
-MCP and media-server protocol correctness (COR-9, COR-25).
+MCP and media-server protocol correctness (COR-9, COR-25, COR-21).
 
 - The stdio proxies (mcp/sonos_beam_mcp.py and BeamWin.exe --mcp) turn a desktop /mcp answer that is
   not JSON-RPC (503 agent_mcp_disabled, 401/403 refused credentials) into a JSON-RPC error carrying
@@ -7,6 +7,7 @@ MCP and media-server protocol correctness (COR-9, COR-25).
   loopback port stands in for :18420; SONOS_BEAM_TOKEN is a placeholder.
 - BeamWin.exe --mcp runs only when BEAMWIN_EXE is set.
 - GET /mcp is 405 with an Allow header on both desktop servers (source-level check).
+- Agent volume 'set'/'ramp' send the level before SetMute(0) (fake speaker for Python, source for C#/Swift).
 
 Run with:  python -m unittest discover -s tests
 """
@@ -172,6 +173,61 @@ class GetMcpIs405Source(unittest.TestCase):
         self.assertIn('extra["Allow"] = "POST, DELETE"', block)
         self.assertIn("(405,", block)
         self.assertNotIn("MCP endpoint metadata", text)
+
+
+class VolumeBeforeUnmute(unittest.TestCase):
+    """COR-21: 'set' and 'ramp' apply the level before SetMute(0), so a muted speaker never plays at
+    its old volume. The Python path runs against a fake speaker; C# and Swift are checked in source."""
+
+    def setUp(self):
+        from test_truthful_errors import FakeSpeaker, OK_BODY
+        self.FakeSpeaker, self.OK_BODY = FakeSpeaker, OK_BODY
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        path = Path(self._tmp.name) / "config.json"
+        path.write_text(json.dumps({"beam_ip": "127.0.0.1", "beam_rincon": "RINCON_000E58A1B2C301400",
+                                    "agent_mcp_enabled": True, "agent_max_volume": 50}), encoding="utf-8")
+        self.mod = bt.load_script("mcp", path)
+
+    def run_tool(self, args):
+        from unittest import mock
+        real = self.mod.http.client.HTTPConnection
+        with self.FakeSpeaker(200, self.OK_BODY) as spk, mock.patch.object(
+                self.mod.http.client, "HTTPConnection",
+                lambda host, _port, timeout=None: real(host, spk.port, timeout=timeout)):
+            ok, res = self.mod.execute_standalone_tool("beam_volume", args)
+        return ok, res, spk.actions
+
+    def test_python_set(self):
+        ok, res, actions = self.run_tool({"action": "set", "value": 30})
+        self.assertTrue(ok, res)
+        self.assertEqual(actions, ["SetVolume", "SetMute"])
+
+    def test_python_ramp(self):
+        ok, res, actions = self.run_tool({"action": "ramp", "value": 30})
+        self.assertTrue(ok, res)
+        self.assertEqual(actions, ["RampToVolume", "SetMute"])
+
+    def test_python_set_zero_does_not_unmute(self):
+        ok, res, actions = self.run_tool({"action": "set", "value": 0})
+        self.assertTrue(ok, res)
+        self.assertEqual(actions, ["SetVolume"])
+
+    def assert_level_then_unmute(self, text, start, end):
+        block = mcp_route_block(text, start, end)
+        unmute = block.index("<DesiredMute>0</DesiredMute>")
+        self.assertLess(block.index('"RampToVolume"'), unmute)
+        if '"SetVolume"' in block:
+            self.assertLess(block.index('"SetVolume"'), unmute)
+
+    def test_csharp_agent(self):
+        self.assert_level_then_unmute(CS_AGENT.read_text(encoding="utf-8"),
+                                      "CheckVolumeCeiling(desired, local: false, currentVolume: current)",
+                                      "_vm.RefreshAsync(fullOverride: false)")
+
+    def test_swift_agent(self):
+        self.assert_level_then_unmute(SWIFT_AGENT.read_text(encoding="utf-8"),
+                                      "checkVolumeCeiling(desired, current: current)", "triggerRefresh()")
 
 
 if __name__ == "__main__":

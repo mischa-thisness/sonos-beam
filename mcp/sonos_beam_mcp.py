@@ -1067,12 +1067,14 @@ def _execute_standalone_tool(name: str, args: Dict[str, Any], cfg: Optional[Dict
             if val > max_v and not (cur is not None and val <= cur):
                 return False, {"ok": False, "error": "volume_exceeds_agent_max", "requested": val, "agent_max_volume": max_v,
                                "hint": f"Safety ceiling is {max_v}%. Agents cannot override it; only the user can raise agent_max_volume."}
-            if val > 0:
-                sonos_soap(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetMute", "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>0</DesiredMute>")
+            # Level first, unmute second: unmuting first would play a muted speaker at its old (possibly
+            # loud) volume for one round trip. RampToVolume starts from zero, so unmuting after it is quiet.
             if act == "ramp":
                 sonos_soap(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "RampToVolume", f"<InstanceID>0</InstanceID><Channel>Master</Channel><RampType>SLEEP_TIMER_RAMP_TYPE</RampType><DesiredVolume>{val}</DesiredVolume><ResetVolumeAfter>0</ResetVolumeAfter><ProgramURI></ProgramURI>")
             else:
                 sonos_soap(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetVolume", f"<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>{val}</DesiredVolume>")
+            if val > 0:
+                sonos_soap(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetMute", "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>0</DesiredMute>")
             return True, {"ok": True, "volume": val, "muted": False}
 
     if name == "beam_eq_and_dsp":

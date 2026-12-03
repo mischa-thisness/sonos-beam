@@ -1952,10 +1952,11 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
         {
             try
             {
-                await Client.SoapAsync("/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetMute",
-                    "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>0</DesiredMute>").ConfigureAwait(false);
+                // The ramp starts from zero, so unmuting after it (not before) is quiet.
                 await Client.SoapAsync("/MediaRenderer/RenderingControl/Control", "RenderingControl", "RampToVolume",
                     $"<InstanceID>0</InstanceID><Channel>Master</Channel><RampType>AUTOPLAY_RAMP_TYPE</RampType><DesiredVolume>{target}</DesiredVolume><ResetVolumeAfter>0</ResetVolumeAfter><ProgramURI></ProgramURI>").ConfigureAwait(false);
+                await Client.SoapAsync("/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetMute",
+                    "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>0</DesiredMute>").ConfigureAwait(false);
             }
             catch (Exception ex)
             {

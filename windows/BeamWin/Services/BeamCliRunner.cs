@@ -392,13 +392,14 @@ public static class BeamCliRunner
                     return 2;
                 }
 
+                // Level first, unmute second, so a muted speaker never plays at its old volume.
+                await client.SoapAsync("/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetVolume",
+                    $"<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>{target}</DesiredVolume>");
                 if (target > curVol)
                 {
                     await client.SoapAsync("/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetMute",
                         "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>0</DesiredMute>");
                 }
-                await client.SoapAsync("/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetVolume",
-                    $"<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>{target}</DesiredVolume>");
                 Console.WriteLine($"Beam volume: {target}%");
                 mutated = true;
                 break;
@@ -412,10 +413,11 @@ public static class BeamCliRunner
                     return 2;
                 }
                 target = Math.Clamp(target, 0, 100);
-                await client.SoapAsync("/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetMute",
-                    "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>0</DesiredMute>");
+                // The ramp starts from zero, so unmuting after it (not before) is quiet.
                 await client.SoapAsync("/MediaRenderer/RenderingControl/Control", "RenderingControl", "RampToVolume",
                     $"<InstanceID>0</InstanceID><Channel>Master</Channel><RampType>AUTOPLAY_RAMP_TYPE</RampType><DesiredVolume>{target}</DesiredVolume><ResetVolumeAfter>0</ResetVolumeAfter><ProgramURI></ProgramURI>");
+                await client.SoapAsync("/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetMute",
+                    "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>0</DesiredMute>");
                 Console.WriteLine($"Beam ramping to {target}%");
                 mutated = true;
                 break;

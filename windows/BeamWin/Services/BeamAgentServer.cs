@@ -684,12 +684,8 @@ public sealed class BeamAgentServer
             var (allowed, err) = CheckVolumeCeiling(desired, local: false, currentVolume: current);
             if (!allowed) return (false, err!);
 
-            if (desired > 0)
-            {
-                await _vm.Client.SoapAsync("/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetMute",
-                    "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>0</DesiredMute>").ConfigureAwait(false);
-            }
-
+            // Level first, unmute second: unmuting first would play a muted speaker at its old (possibly
+            // loud) volume for one round trip. RampToVolume starts from zero, so unmuting after it is quiet.
             if (action == "ramp")
             {
                 await _vm.Client.SoapAsync("/MediaRenderer/RenderingControl/Control", "RenderingControl", "RampToVolume",
@@ -699,6 +695,12 @@ public sealed class BeamAgentServer
             {
                 await _vm.Client.SoapAsync("/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetVolume",
                     $"<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>{desired}</DesiredVolume>").ConfigureAwait(false);
+            }
+
+            if (desired > 0)
+            {
+                await _vm.Client.SoapAsync("/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetMute",
+                    "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>0</DesiredMute>").ConfigureAwait(false);
             }
             _ = _vm.RefreshAsync(fullOverride: false);
             return (true, new { ok = true, target = "beam", action, volume = desired, muted = false });
