@@ -31,6 +31,7 @@ public partial class App : System.Windows.Application
     private VolumeKeyHook? _volumeHook;
 
     private (TrayOutputKind Kind, bool Online, bool Muted, bool Push, bool Mix, int Volume)? _lastIconKey;
+    private bool _wasSendingAudio;
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -282,6 +283,21 @@ public partial class App : System.Windows.Application
         string tip = _vm.Online
             ? $"{outPart}{srcPart}"
             : $"Beam · Offline ({_vm.Ip}) · {outPart}{srcPart}";
+
+        // BeamLink Secondary captures everything this PC plays: keep it visible in the tray tooltip
+        // and announce each start with a Windows notification.
+        bool sendingAudio = _vm.Link.ActiveRole == "client";
+        if (sendingAudio)
+        {
+            tip = $"Sending PC audio → {_vm.Link.PeerName} · {tip}";
+            if (!_wasSendingAudio)
+            {
+                _trayHost.ShowNotification(
+                    "BeamLink is sending this PC's audio",
+                    $"Everything this PC plays is streamed to {_vm.Link.PeerName}. Open BeamWin and choose Primary, Auto or Off to stop.");
+            }
+        }
+        _wasSendingAudio = sendingAudio;
 
         if (_lastIconKey != nextKey)
         {

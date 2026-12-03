@@ -5,6 +5,7 @@ import Darwin
 import Foundation
 import Network
 import UniformTypeIdentifiers
+import UserNotifications
 
 // MARK: - Low-Latency Direct-Ethernet UPnP Client (IP_BOUND_IF -> en8)
 
@@ -3936,6 +3937,7 @@ final class BeamAppDelegate: NSObject, NSApplicationDelegate {
     private var localMonitor: Any?
     private var suppressDismiss = false
     private var lastStatusBarKey: String = ""
+    private var wasSendingAudio = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -4046,9 +4048,18 @@ final class BeamAppDelegate: NSObject, NSApplicationDelegate {
             : "\(vm.roomName) · \(activeMuted ? "Mute" : "\(activeVol)%")"
         let srcPart = (vm.link.peerOnline && vm.link.peerRole == "client" ? " · \(vm.link.peerName)" : "")
             + (vm.pixelAudio.isStreaming ? " · Pixel" : "")
-        let tip = vm.online
+        var tip = vm.online
             ? "\(outPart)\(srcPart)"
             : "Beam · Offline (\(vm.ip)) · \(outPart)\(srcPart)"
+
+        // BeamLink Secondary captures this Mac's audio: keep it visible in the menu bar tooltip
+        // and announce each start with a notification.
+        let sendingAudio = vm.link.activeRole == .client
+        if sendingAudio {
+            tip = "Sending Mac audio → \(vm.link.peerName) · \(tip)"
+            if !wasSendingAudio { Self.postCaptureStartedNotification(peerName: vm.link.peerName) }
+        }
+        wasSendingAudio = sendingAudio
         btn.toolTip = tip
 
         let key = "\(kind.rawValue)|\(vm.online)|\(activeMuted)|\(vm.isPushActive)|\(mixActive)|\(activeVol)"
@@ -4069,6 +4080,18 @@ final class BeamAppDelegate: NSObject, NSApplicationDelegate {
         btn.imagePosition = .imageOnly
         btn.title = ""
         btn.appearsDisabled = false
+    }
+
+    // nonisolated: the completion handler runs on a background queue and touches no app state.
+    nonisolated private static func postCaptureStartedNotification(peerName: String) {
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) { granted, _ in
+            guard granted else { return }
+            let content = UNMutableNotificationContent()
+            content.title = "BeamLink is sending this Mac's audio"
+            content.body = "Audio played to BlackHole is streamed to \(peerName). Open Beam and choose Primary, Auto or Off to stop."
+            let request = UNNotificationRequest(identifier: "us.thisness.beam.beamlink-capture", content: content, trigger: nil)
+            UNUserNotificationCenter.current().add(request, withCompletionHandler: nil)
+        }
     }
 
     private func buildAudioOutputMenu() -> NSMenu {

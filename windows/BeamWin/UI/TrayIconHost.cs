@@ -38,6 +38,8 @@ public sealed class TrayIconHost : IDisposable
     private const uint NIF_MESSAGE = 0x00000001;
     private const uint NIF_ICON = 0x00000002;
     private const uint NIF_TIP = 0x00000004;
+    private const uint NIF_INFO = 0x00000010;
+    private const uint NIIF_INFO = 0x00000001;
 
     private const uint ICON_UID = 1;
     private const int HOTKEY_ID = 0xB3A1;
@@ -134,6 +136,17 @@ public sealed class TrayIconHost : IDisposable
                 RegisterIcon();
             }
         }
+    }
+
+    /// <summary>Shows a Windows notification (tray balloon / toast) from the tray icon.</summary>
+    public void ShowNotification(string title, string text)
+    {
+        if (_disposed || !_added) return;
+        var data = BuildData(NIF_INFO);
+        data.szInfoTitle = title.Length > 63 ? title[..63] : title;
+        data.szInfo = text.Length > 255 ? text[..255] : text;
+        data.dwInfoFlags = NIIF_INFO;
+        Shell_NotifyIconW(NIM_MODIFY, ref data);
     }
 
     public Point? TryGetAnchorPoint()

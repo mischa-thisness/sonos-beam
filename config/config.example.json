@@ -15,6 +15,7 @@
   "link_peer_name": "",
   "link_peer_ip": "",
   "link_peer_ips": [],
+  "link_allow_remote_capture": false,
   "pixel_gain": 1.0,
   "pixel_muted": false,
   "pixel_buffer_ms": 50,

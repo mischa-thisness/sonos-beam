@@ -414,6 +414,10 @@ public sealed class BeamLinkEngine : IDisposable
     private readonly AdaptiveAudioRingBuffer _pixelRing = new(capacity: 16384, targetFrames: 2400, maxCreepFrames: 4800);
 
     private string _mode = "auto"; // auto | host | client | off
+    // Client (Secondary) role captures everything this PC plays and sends it to the peer. Unless the
+    // user opts in (link_allow_remote_capture), only the user's own choice of "client" starts it:
+    // Auto mode never follows the peer into it and a peer's set_mode "client" request is refused.
+    private readonly bool _allowRemoteCapture;
     private string _hostOutputMode = "follow"; // follow | spdif
     private string _activeRole = "idle"; // idle | host | client
     private bool _localHasSpdif;
@@ -522,6 +526,7 @@ public sealed class BeamLinkEngine : IDisposable
             _mode = cfg.LinkMode;
         if (cfg.LinkHostOutput is "follow" or "spdif")
             _hostOutputMode = cfg.LinkHostOutput;
+        _allowRemoteCapture = cfg.LinkAllowRemoteCapture;
         if (cfg.LinkBufferMs is 6 or 10 or 16)
         {
             _targetBufferMs = cfg.LinkBufferMs;
@@ -753,6 +758,15 @@ public sealed class BeamLinkEngine : IDisposable
         lock (_stateLock) cur = _activeRole;
         if (cur == "host") SetMode("client", syncPeer: true);
         else SetMode("host", syncPeer: true);
+    }
+
+    /// <summary>True when link_allow_remote_capture lets peers and agents start client capture.</summary>
+    public bool AllowRemoteCapture => _allowRemoteCapture;
+
+    /// <summary>True when SwapRoles() would turn this computer into the capturing client.</summary>
+    public bool SwapWouldStartCapture
+    {
+        get { lock (_stateLock) return _activeRole == "host"; }
     }
 
     public void SetTargetBufferMs(int ms)
@@ -1013,12 +1027,15 @@ public sealed class BeamLinkEngine : IDisposable
             }
             if (!isRunning) return;
 
+            // Auto mode becomes the capturing client only with link_allow_remote_capture; otherwise the
+            // peer's heartbeat claims (has_spdif / role) never start capture on their own.
+            bool peerWantsAudio = pAlive && (pSpdif || pRole == "host");
             string desired = m switch
             {
                 "off" => "idle",
                 "host" => "host",
                 "client" => pAlive ? "client" : "idle",
-                _ => spdif ? "host" : (pAlive && (pSpdif || pRole == "host") ? "client" : "idle")
+                _ => spdif ? "host" : (peerWantsAudio && _allowRemoteCapture ? "client" : "idle")
             };
 
             if (desired == oldRole)
@@ -1100,10 +1117,22 @@ public sealed class BeamLinkEngine : IDisposable
                         StopAudioEngines(restoreOutput: false);
                         lock (_stateLock)
                         {
-                            _statusDetail = m == "off" ? "Disabled" : (m == "client" ? $"Waiting for {RemotePeerName}…" : "Waiting for peer / USB SPDIF");
+                            _statusDetail = IdleStatusLocked(m, peerWantsAudio);
                             _currentBufferMs = 0;
                         }
                         deviceChanged = true;
+                    }
+                    else
+                    {
+                        lock (_stateLock)
+                        {
+                            string idleStatus = IdleStatusLocked(m, peerWantsAudio);
+                            if (_statusDetail != idleStatus)
+                            {
+                                _statusDetail = idleStatus;
+                                deviceChanged = true;
+                            }
+                        }
                     }
                 }
                 else if (desired == "client")
@@ -1165,7 +1194,7 @@ public sealed class BeamLinkEngine : IDisposable
                 {
                     lock (_stateLock)
                     {
-                        _statusDetail = m == "off" ? "Disabled" : (m == "client" ? $"Waiting for {RemotePeerName}…" : "Waiting for peer / USB SPDIF");
+                        _statusDetail = IdleStatusLocked(m, peerWantsAudio);
                         _txRms = 0f;
                         _currentBufferMs = 0;
                     }
@@ -1173,6 +1202,15 @@ public sealed class BeamLinkEngine : IDisposable
             }
             EmitSnapshot();
         }
+    }
+
+    /// <summary>Status text for the idle role. Caller holds _stateLock.</summary>
+    private string IdleStatusLocked(string mode, bool peerWantsAudio)
+    {
+        if (mode == "off") return "Disabled";
+        if (mode == "client") return $"Waiting for {RemotePeerName}…";
+        if (peerWantsAudio && !_allowRemoteCapture) return $"{RemotePeerName} is Primary · choose Secondary to send audio";
+        return "Waiting for peer / USB SPDIF";
     }
 
     private void EnsureHostReceiverActiveAsync(bool allowWhenIdle)
@@ -1862,7 +1900,21 @@ public sealed class BeamLinkEngine : IDisposable
                     if (root.TryGetProperty("cmd", out var cEl) && cEl.GetString() == "set_mode" &&
                         root.TryGetProperty("value", out var vEl) && vEl.GetString() is string val)
                     {
-                        SetMode(val, syncPeer: false);
+                        // A peer may hand this PC the receiving side, but it may not make it start
+                        // capturing its audio unless the user opted in (link_allow_remote_capture).
+                        if (val == "client" && !_allowRemoteCapture)
+                        {
+                            lock (_stateLock)
+                            {
+                                if (_activeRole != "client")
+                                    _statusDetail = $"{RemotePeerName} asked this PC to send its audio · choose Secondary to allow";
+                            }
+                            EmitSnapshot();
+                        }
+                        else
+                        {
+                            SetMode(val, syncPeer: false);
+                        }
                     }
                 }
             }

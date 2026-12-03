@@ -18,7 +18,7 @@ Every tool except `beam_status` changes state and is annotated `destructiveHint:
 - `beam_volume`: Context-aware (`active`/`beam`/`local`) get/set/step/ramp/mute (raising is capped at `agent_max_volume`, default 50%, and `agent_max_local_volume`, default 35%, for `local`; agents cannot override the cap)
 - `beam_eq_and_dsp`: Presets (`flat`/`music`/`cinema`/`night`/`voice`) or batch Bass/Treble/Height/Dialog/Loudness/Night/Speech
 - `beam_audio_route`: Switch desktop output (`beam`/`headphones`/`speakers`/name), Optical TV, keep-alive, ungroup
-- `beam_link`: Dual-PC UDP PCM roles (`auto`/`host`/`client`/`off`), `swap`, `follow`/`spdif`, `pull_to_headphones`, peer gain/buffer
+- `beam_link`: Dual-PC UDP PCM roles (`auto`/`host`/`client`/`off`), `swap`, `follow`/`spdif`, `pull_to_headphones`, peer gain/buffer. Starting `client` (capture of all computer audio) returns `capture_needs_user` unless the user set `link_allow_remote_capture`
 - `beam_android_audio`: Android/Pixel 48 kHz raw-PCM mixer (`start`/`beam`/`stop`/`toggle`/gain/mute/buffer/dup)
 - `beam_announce`: Harmonic `chime` or native `tts` voice announcement (auto-returns to Optical TV); local file push is GUI/CLI only, not available to agents
 - `beam_hardware`: LED, touch button lock, IR repeater/LED, TV autoplay, sleep timer, rename, sleep auto-mute, volume keys

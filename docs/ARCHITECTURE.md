@@ -54,8 +54,9 @@ Identical binary + JSON protocol implemented in `macos/BeamApp/BeamLinkEngine.sw
   ```
 - **Auto Role Negotiation (`mode == "auto"`):**
   - Local `has_spdif == true` → `host` (Receiver only)
-  - Else if peer online (`< 6.5 s` since last pong/hb) and `(peer_has_spdif || peer_role == "host")` → `client` (Sender only)
-  - Else → `idle` (never sends and receives simultaneously — zero feedback loops)
+  - Else if `link_allow_remote_capture` is `true` and the peer is online (`< 6.5 s` since last pong/hb) and `(peer_has_spdif || peer_role == "host")` → `client` (Sender only)
+  - Else → `idle` (never sends and receives simultaneously — zero feedback loops). With `link_allow_remote_capture` off (the default) the status line says the peer is Primary and the user chooses Secondary to send audio.
+- **Capture consent:** `client` captures all audio the computer plays, so a received `set_mode` with `value: "client"` is applied only when `link_allow_remote_capture` is `true`; otherwise it is refused and the status line reports the request. `host`, `auto` and `off` requests are applied as before. Agent `beam_link` calls that would start `client` return `capture_needs_user` under the same rule, and every start of `client` raises a desktop notification.
 
 ### Local HTTP Stream, Control & Embedded MCP Server — `TCP :18420`
 - Serves lossless files (`FLAC/WAV/ALAC/AIFF/MP3/OGG`) and in-memory Chime/TTS WAV with `HTTP 206 Partial Content` byte-range support for Sonos `AVTransport`.

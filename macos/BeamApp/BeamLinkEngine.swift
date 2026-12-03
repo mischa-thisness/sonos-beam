@@ -348,6 +348,11 @@ final class BeamLinkEngine: @unchecked Sendable {
     private var txPacketBuf = [UInt8](repeating: 0, count: 16 + 192 * 4)
 
     private var mode: BeamLinkMode = .auto
+    // Client (Secondary) role captures everything this Mac sends to BlackHole and streams it to the
+    // peer. Unless the user opts in (link_allow_remote_capture), only the user's own choice of
+    // Secondary starts it: Auto mode never follows the peer into it and a peer's set_mode "client"
+    // request is refused.
+    private(set) var allowRemoteCapture: Bool = false
     private var hostOutputMode: String = "follow" // follow | spdif
     private var activeRole: BeamLinkActiveRole = .idle
     private var activeOutDeviceName: String = ""
@@ -417,6 +422,7 @@ final class BeamLinkEngine: @unchecked Sendable {
         if let ho = cfg["link_host_output"] as? String, (ho == "follow" || ho == "spdif") {
             hostOutputMode = ho
         }
+        allowRemoteCapture = (cfg["link_allow_remote_capture"] as? Bool) ?? false
         if let b = cfg["link_buffer_ms"] as? Int, [6, 10, 16].contains(b) {
             targetBufferMs = b
             ring.targetFrames = b * 48
@@ -620,6 +626,13 @@ final class BeamLinkEngine: @unchecked Sendable {
         } else {
             setMode(.host, syncPeer: true)
         }
+    }
+
+    /// True when swapRoles() would turn this Mac into the capturing client.
+    var swapWouldStartCapture: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return activeRole == .host
     }
 
     func setTargetBufferMs(_ ms: Int) {
@@ -864,6 +877,7 @@ final class BeamLinkEngine: @unchecked Sendable {
 
         guard isRunning else { return }
 
+        let peerWantsAudio = pAlive && (pSpdif || pRole == "host")
         let desired: BeamLinkActiveRole
         switch m {
         case .off:
@@ -873,9 +887,11 @@ final class BeamLinkEngine: @unchecked Sendable {
         case .client:
             desired = pAlive ? .client : .idle
         case .auto:
+            // Auto becomes the capturing client only with link_allow_remote_capture; otherwise the
+            // peer's heartbeat claims (has_spdif / role) never start capture on their own.
             if spdif {
                 desired = .host
-            } else if pAlive && (pSpdif || pRole == "host") {
+            } else if peerWantsAudio && allowRemoteCapture {
                 desired = .client
             } else {
                 desired = .idle
@@ -899,6 +915,10 @@ final class BeamLinkEngine: @unchecked Sendable {
                     if let target = preferredHostOutputDevice() {
                         startHostReceiver(deviceId: target)
                     }
+                } else if desired == .idle {
+                    stateLock.lock()
+                    statusDetail = idleStatusLocked(mode: m, peerWantsAudio: peerWantsAudio)
+                    stateLock.unlock()
                 }
             } else {
                 // Lazy Client (Secondary) mode: stop BlackHole capture AU after 5s silence so coreaudiod
@@ -943,13 +963,21 @@ final class BeamLinkEngine: @unchecked Sendable {
                 startHostReceiver(deviceId: dev)
             } else {
                 stateLock.lock()
-                statusDetail = (m == .off) ? "Disabled" : (m == .client ? "Waiting for \(remotePeerName)…" : "Waiting for peer / USB SPDIF")
+                statusDetail = idleStatusLocked(mode: m, peerWantsAudio: peerWantsAudio)
                 txRms = 0
                 currentBufferMs = 0
                 stateLock.unlock()
             }
         }
         emitSnapshot()
+    }
+
+    /// Status text for the idle role. Caller holds stateLock.
+    private func idleStatusLocked(mode m: BeamLinkMode, peerWantsAudio: Bool) -> String {
+        if m == .off { return "Disabled" }
+        if m == .client { return "Waiting for \(remotePeerName)…" }
+        if peerWantsAudio && !allowRemoteCapture { return "\(remotePeerName) is Primary · choose Secondary to send audio" }
+        return "Waiting for peer / USB SPDIF"
     }
 
     private func ensureHostReceiverActive(allowWhenIdle: Bool = false) {
@@ -1709,7 +1737,18 @@ final class BeamLinkEngine: @unchecked Sendable {
             } else if kind == "cmd" {
                 if let cmd = json["cmd"] as? String, cmd == "set_mode",
                    let val = json["value"] as? String, let parsed = BeamLinkMode(rawValue: val) {
-                    setMode(parsed, syncPeer: false)
+                    // A peer may hand this Mac the receiving side, but it may not make it start
+                    // capturing its audio unless the user opted in (link_allow_remote_capture).
+                    if parsed == .client && !allowRemoteCapture {
+                        stateLock.lock()
+                        if activeRole != .client {
+                            statusDetail = "\(remotePeerName) asked this Mac to send its audio · choose Secondary to allow"
+                        }
+                        stateLock.unlock()
+                        emitSnapshot()
+                    } else {
+                        setMode(parsed, syncPeer: false)
+                    }
                 }
             }
         }

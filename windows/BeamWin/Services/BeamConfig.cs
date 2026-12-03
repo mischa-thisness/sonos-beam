@@ -62,6 +62,9 @@ public sealed class BeamConfigData
     [JsonPropertyName("link_peer_ips")]
     public List<string> LinkPeerIps { get; set; } = new();
 
+    [JsonPropertyName("link_allow_remote_capture")]
+    public bool LinkAllowRemoteCapture { get; set; } = false;
+
     [JsonPropertyName("pixel_gain")]
     public double PixelGain { get; set; } = 1.0;
 

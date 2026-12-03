@@ -1018,6 +1018,24 @@ final class BeamAgentServer: @unchecked Sendable {
     private func executeBeamLink(_ args: [String: Any]) -> (Bool, [String: Any]) {
         guard let vm = vm else { return (false, ["ok": false, "error": "unavailable"]) }
         let action = ((args["action"] as? String) ?? "status").lowercased()
+        // Secondary (client) captures everything this Mac plays and sends it to the peer.
+        // An agent may not start that unless the user opted in with link_allow_remote_capture.
+        let startsCapture: Bool
+        switch action {
+        case "swap":
+            startsCapture = vm.linkEngine.swapWouldStartCapture
+        case "set_mode", "configure":
+            startsCapture = ((args["mode"] as? String)?.lowercased() == "client")
+        default:
+            startsCapture = false
+        }
+        if startsCapture && !vm.linkEngine.allowRemoteCapture {
+            return (false, [
+                "ok": false,
+                "error": "capture_needs_user",
+                "hint": "BeamLink Secondary sends all audio this computer plays to the peer, so only the user starts it (app, CLI or Raycast). Setting link_allow_remote_capture to true in config.json lets agents and the peer start it.",
+            ])
+        }
         switch action {
         case "status":
             break

@@ -101,6 +101,11 @@
       "default": [],
       "description": "Candidate addresses of the BeamLink peer. Also the allowlist for inbound BeamLink UDP."
     },
+    "link_allow_remote_capture": {
+      "type": "boolean",
+      "default": false,
+      "description": "Let something other than you start BeamLink Secondary (capture of all of this computer's audio): Auto mode following the peer, a peer's Swap / set_mode request, and AI agents. Off: only choosing Secondary in the app, CLI or Raycast starts capture."
+    },
     "pixel_gain": {
       "type": "number",
       "minimum": 0,

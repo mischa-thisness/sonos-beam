@@ -35,9 +35,13 @@
    - Media for the speaker is served from `TCP :18420` under one-off `/media/<128-bit random>.<ext>` URLs, only to the speaker it was pushed to and to loopback, only for audio file types, and only until playback ends or the entry times out.
 6. **Strict UDP Peer IP Allowlists:**
    - `UDP :18422` (audio) and `UDP :18423` (control/RTT) silently drop packets from any IP address not present in your configured `link_peer_ips` / `link_peer_ip` / `pixel_allowed_ips`.
-7. **LAN-Controlled Names Are Cleaned and Labelled:**
+7. **BeamLink Audio Capture Needs You (Data Flows):**
+   - What leaves the computer: in **Secondary (client)** role BeamWin sends everything Windows plays (VB-Cable made the default output at unity volume, or WASAPI loopback of the default output, meeting audio included) and Beam.app sends everything played to BlackHole 2ch, as 48 kHz PCM to the peer on `UDP :18422`. In **Primary (host)** role nothing is captured; peer and phone audio is received and played. BeamPixel's Direct UDP mode sends the phone's media, game and unknown-usage playback (Android `AudioPlaybackCapture`, started only after Android's own screen-cast consent and shown by its ongoing notification) to the chosen desktop on `UDP :18422`. The adb bridge carries phone audio over USB or Wireless ADB, not BeamLink UDP.
+   - Who can start capture: only you, by choosing **Secondary** in the app, the CLI or Raycast (`/beamlink/*` needs the local secret). Unless `"link_allow_remote_capture": true` is set, `Auto` mode never turns into Secondary because the peer reports `has_spdif` or `role: host`, a peer's `set_mode client` request (Swap Roles on the other computer) is refused, and the MCP/REST `beam_link` tool returns `capture_needs_user` for `set_mode client`, `configure` with `mode: client` and a `swap` that would make this computer the sender.
+   - Visibility: every start of Secondary raises a notification (Windows notification from the tray icon; macOS notification once Beam is allowed to post them, in addition to macOS's own microphone-in-use indicator for the BlackHole input), and the tray / menu bar tooltip starts with `Sending … audio → <peer>` for as long as capture runs.
+8. **LAN-Controlled Names Are Cleaned and Labelled:**
    - Sonos room and model names, BeamLink peer names and roles, and audio device names can be set by other hosts on the LAN. Before they reach the UI, the config or AI agents they are cut to 64 characters and stripped of control, invisible-formatting and markup characters; agent status, resources and SSE events carry an `untrusted_text` note telling agents to treat them as data.
-8. **Externalized Runtime Config & Zero-PII Hygiene:**
+9. **Externalized Runtime Config & Zero-PII Hygiene:**
    - Speaker IPs, Sonos UDNs (`beam_rincon`), peer routes, device serials, and tokens live strictly outside the repository in `~/.config/sonos-beam/config.json`.
 
 ## Reporting a Vulnerability

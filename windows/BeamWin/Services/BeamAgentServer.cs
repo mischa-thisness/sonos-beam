@@ -824,6 +824,23 @@ public sealed class BeamAgentServer
     private (bool, object) ExecuteBeamLink(JsonObject args)
     {
         var action = (GetString(args, "action") ?? "status").ToLowerInvariant();
+        // Secondary (client) captures everything this computer plays and sends it to the peer.
+        // An agent may not start that unless the user opted in with link_allow_remote_capture.
+        bool startsCapture = action switch
+        {
+            "swap" => _vm.LinkEngine.SwapWouldStartCapture,
+            "set_mode" or "configure" => string.Equals(GetString(args, "mode"), "client", StringComparison.OrdinalIgnoreCase),
+            _ => false
+        };
+        if (startsCapture && !_vm.LinkEngine.AllowRemoteCapture)
+        {
+            return (false, new
+            {
+                ok = false,
+                error = "capture_needs_user",
+                hint = "BeamLink Secondary sends all audio this computer plays to the peer, so only the user starts it (app, CLI or Raycast). Setting link_allow_remote_capture to true in config.json lets agents and the peer start it."
+            });
+        }
         switch (action)
         {
             case "status":
@@ -1243,6 +1260,7 @@ public sealed class BeamAgentServer
             link_peer_name = LanText.Sanitize(cfg.LinkPeerName),
             link_peer_ip = cfg.LinkPeerIp,
             link_peer_ips = cfg.LinkPeerIps,
+            link_allow_remote_capture = cfg.LinkAllowRemoteCapture,
             pixel_gain = cfg.PixelGain,
             pixel_muted = cfg.PixelMuted,
             pixel_buffer_ms = cfg.PixelBufferMs,

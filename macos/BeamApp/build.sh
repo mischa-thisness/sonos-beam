@@ -21,6 +21,7 @@ swiftc -O -whole-module-optimization \
   -sdk "$SDK_PATH" \
   -framework AppKit -framework SwiftUI -framework Combine -framework Foundation \
   -framework CoreAudio -framework AudioToolbox -framework UniformTypeIdentifiers -framework Network \
+  -framework UserNotifications \
   "${DIR}/BeamConfigStore.swift" \
   "${DIR}/BeamLinkEngine.swift" \
   "${DIR}/BeamPixelAudioEngine.swift" \
