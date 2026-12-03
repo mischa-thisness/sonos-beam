@@ -928,7 +928,10 @@ def discover_sonos_speakers(subnet_override: str | None = None, quick: bool = Fa
                 except (OSError, AttributeError):
                     ifindex = 0
                 net = ipaddress.ip_network(f"{local_ip}/{nm}", strict=False)
-                # Cap scan to /22 (1022 hosts) so it finishes in ~1.2s
+                # Sweep at most a /22 (1022 hosts); a larger subnet falls back to the /24 around this
+                # Mac. 192 workers with a 0.25 s connect timeout need about 1.5 s for a silent /22,
+                # on top of the 1.5 s SSDP wait above. Interfaces come from the memoized
+                # _get_lan_interfaces(), so probes start no ifconfig processes.
                 if net.num_addresses > 1024:
                     net = ipaddress.ip_network(f"{local_ip}/24", strict=False)
                 targets.extend((str(h), ifindex) for h in net.hosts() if str(h) != local_ip)
