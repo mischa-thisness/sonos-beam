@@ -218,7 +218,7 @@ public sealed class SonosUpnpClient
         }
 
         snap.Online = true;
-        snap.RoomName = XmlTag("ZoneName", zp) ?? snap.RoomName;
+        snap.RoomName = LanText.Sanitize(XmlTag("ZoneName", zp), snap.RoomName);
         snap.Firmware = XmlTag("SoftwareVersion", zp) ?? snap.Firmware;
         snap.DspVersion = XmlTag("DspVersion", zp) ?? snap.DspVersion;
         var uid = XmlTag("LocalUID", zp);

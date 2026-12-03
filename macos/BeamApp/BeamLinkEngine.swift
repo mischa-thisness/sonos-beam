@@ -439,7 +439,7 @@ final class BeamLinkEngine: @unchecked Sendable {
             if !trimmed.isEmpty { localPeerName = trimmed }
         }
         if let pn = cfg["link_peer_name"] as? String {
-            let trimmed = pn.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmed = LanText.sanitize(pn)
             if !trimmed.isEmpty { remotePeerName = trimmed }
         }
         var seenPeerIps: Set<String> = []
@@ -1659,11 +1659,11 @@ final class BeamLinkEngine: @unchecked Sendable {
             let now = Date()
             if kind == "hb" {
                 let ts = (json["ts"] as? Double) ?? 0
-                let pName = (json["peer"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let pName = LanText.sanitize(json["peer"] as? String)
                 stateLock.lock()
                 peerLastSeen = now
                 peerHasSpdif = (json["has_spdif"] as? Bool) ?? false
-                peerRole = (json["role"] as? String) ?? "idle"
+                peerRole = LanText.sanitize(json["role"] as? String, fallback: "idle", maxLength: 16)
                 if !pName.isEmpty { remotePeerName = pName }
                 let curRoute = activeRouteIp
                 var updatedIp: String? = nil
@@ -1695,12 +1695,12 @@ final class BeamLinkEngine: @unchecked Sendable {
                 let echoTs = (json["echo_ts"] as? Double) ?? 0
                 let nowMs = now.timeIntervalSince1970 * 1000.0
                 let rtt = max(0.1, min(500.0, nowMs - echoTs))
-                let pName = (json["peer"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let pName = LanText.sanitize(json["peer"] as? String)
 
                 stateLock.lock()
                 peerLastSeen = now
                 peerHasSpdif = (json["has_spdif"] as? Bool) ?? false
-                peerRole = (json["role"] as? String) ?? "idle"
+                peerRole = LanText.sanitize(json["role"] as? String, fallback: "idle", maxLength: 16)
                 if !pName.isEmpty { remotePeerName = pName }
                 routeStats[srcIp] = (rttMs: rtt, lastSeen: now, label: labelForIp(srcIp))
                 pickBestRouteLocked(now: now)

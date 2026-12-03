@@ -538,7 +538,7 @@ public sealed class BeamLinkEngine : IDisposable
         if (!string.IsNullOrWhiteSpace(cfg.LinkLocalName))
             LocalPeerName = cfg.LinkLocalName.Trim();
         if (!string.IsNullOrWhiteSpace(cfg.LinkPeerName))
-            RemotePeerName = cfg.LinkPeerName.Trim();
+            RemotePeerName = LanText.Sanitize(cfg.LinkPeerName, "Peer");
 
         var seenPeerIps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         void AddPeerCandidate(string? rawIp)
@@ -1792,8 +1792,8 @@ public sealed class BeamLinkEngine : IDisposable
                 {
                     double ts = root.TryGetProperty("ts", out var tsEl) ? tsEl.GetDouble() : 0;
                     bool pSpdif = root.TryGetProperty("has_spdif", out var spEl) && spEl.GetBoolean();
-                    string pRole = root.TryGetProperty("role", out var rEl) ? (rEl.GetString() ?? "idle") : "idle";
-                    string? pName = root.TryGetProperty("peer", out var pnEl) ? pnEl.GetString()?.Trim() : null;
+                    string pRole = LanText.Sanitize(root.TryGetProperty("role", out var rEl) ? rEl.GetString() : null, "idle", 16);
+                    string? pName = LanText.Sanitize(root.TryGetProperty("peer", out var pnEl) ? pnEl.GetString() : null);
 
                     bool localSpdif, roleInputsChanged;
                     string localRole, localMode;
@@ -1837,8 +1837,8 @@ public sealed class BeamLinkEngine : IDisposable
                     double nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                     double rtt = Math.Clamp(nowMs - echoTs, 0.1, 500.0);
                     bool pSpdif = root.TryGetProperty("has_spdif", out var spEl) && spEl.GetBoolean();
-                    string pRole = root.TryGetProperty("role", out var rEl) ? (rEl.GetString() ?? "idle") : "idle";
-                    string? pName = root.TryGetProperty("peer", out var pnEl) ? pnEl.GetString()?.Trim() : null;
+                    string pRole = LanText.Sanitize(root.TryGetProperty("role", out var rEl) ? rEl.GetString() : null, "idle", 16);
+                    string? pName = LanText.Sanitize(root.TryGetProperty("peer", out var pnEl) ? pnEl.GetString() : null);
 
                     bool roleInputsChanged;
                     lock (_stateLock)

@@ -25,7 +25,9 @@
    - Media for the speaker is served from `TCP :18420` under one-off `/media/<128-bit random>.<ext>` URLs, only to the speaker it was pushed to and to loopback, only for audio file types, and only until playback ends or the entry times out.
 6. **Strict UDP Peer IP Allowlists:**
    - `UDP :18422` (audio) and `UDP :18423` (control/RTT) silently drop packets from any IP address not present in your configured `link_peer_ips` / `link_peer_ip` / `pixel_allowed_ips`.
-7. **Externalized Runtime Config & Zero-PII Hygiene:**
+7. **LAN-Controlled Names Are Cleaned and Labelled:**
+   - Sonos room and model names, BeamLink peer names and roles, and audio device names can be set by other hosts on the LAN. Before they reach the UI, the config or AI agents they are cut to 64 characters and stripped of control, invisible-formatting and markup characters; agent status, resources and SSE events carry an `untrusted_text` note telling agents to treat them as data.
+8. **Externalized Runtime Config & Zero-PII Hygiene:**
    - Speaker IPs, Sonos UDNs (`beam_rincon`), peer routes, device serials, and tokens live strictly outside the repository in `~/.config/sonos-beam/config.json`.
 
 ## Reporting a Vulnerability

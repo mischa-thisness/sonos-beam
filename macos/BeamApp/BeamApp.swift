@@ -1270,7 +1270,7 @@ final class BeamViewModel: ObservableObject {
             self.client.rincon = br
         }
         if let rn = cfg["beam_room"] as? String, !rn.isEmpty {
-            self.roomName = rn
+            self.roomName = LanText.sanitize(rn, fallback: self.roomName)
         }
         self.autoMuteOnSleep = (cfg["auto_mute_on_sleep"] as? Bool) ?? false
         self.captureVolumeKeys = (cfg["capture_volume_keys"] as? Bool) ?? true
@@ -1726,7 +1726,7 @@ final class BeamViewModel: ObservableObject {
 
             if let zp = try? currentClient.get(path: "/status/zp") {
                 box.isOnline = true
-                box.room = SonosUPnPClient.xmlTag("ZoneName", in: zp) ?? box.room
+                box.room = LanText.sanitize(SonosUPnPClient.xmlTag("ZoneName", in: zp), fallback: box.room)
                 box.fw = SonosUPnPClient.xmlTag("SoftwareVersion", in: zp) ?? box.fw
                 box.dsp = SonosUPnPClient.xmlTag("DspVersion", in: zp) ?? box.dsp
                 if let uid = SonosUPnPClient.xmlTag("LocalUID", in: zp), !uid.isEmpty {

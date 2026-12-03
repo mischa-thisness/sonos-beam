@@ -55,8 +55,8 @@ public static class SonosDiscovery
             if (string.IsNullOrWhiteSpace(xml) || !xml.Contains("Sonos", StringComparison.OrdinalIgnoreCase))
                 return null;
 
-            var room = SonosUpnpClient.XmlTag("roomName", xml) ?? "beam";
-            var model = SonosUpnpClient.XmlTag("modelName", xml) ?? "Sonos";
+            var room = LanText.Sanitize(SonosUpnpClient.XmlTag("roomName", xml), "beam");
+            var model = LanText.Sanitize(SonosUpnpClient.XmlTag("modelName", xml), "Sonos");
             var modelNum = SonosUpnpClient.XmlTag("modelNumber", xml) ?? "";
             var udn = SonosUpnpClient.XmlTag("UDN", xml) ?? "";
             var rincon = udn.StartsWith("uuid:", StringComparison.OrdinalIgnoreCase) ? udn[5..] : udn;

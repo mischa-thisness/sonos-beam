@@ -76,11 +76,12 @@ public sealed class BeamAgentServer
             ts_utc = DateTime.UtcNow.ToString("O"),
             platform = "windows",
             version = ServerVersion,
+            untrusted_text = LanText.AgentNote,
             sonos = new
             {
                 online = _vm.Online,
                 ip = _vm.Ip,
-                room = _vm.RoomName,
+                room = LanText.Sanitize(_vm.RoomName, "Beam"),
                 audio_in = _vm.AudioInLabel,
                 is_tv_source = _vm.IsTvSource,
                 volume = (int)Math.Round(_vm.Volume),
@@ -93,8 +94,8 @@ public sealed class BeamAgentServer
             },
             host_audio = new
             {
-                default_device = _vm.PcAudio.DefaultOutputName,
-                default_short = _vm.PcAudio.DefaultShortName,
+                default_device = LanText.Sanitize(_vm.PcAudio.DefaultOutputName),
+                default_short = LanText.Sanitize(_vm.PcAudio.DefaultShortName),
                 local_volume = (int)Math.Round(_vm.LocalVolume),
                 local_muted = _vm.LocalMuted,
                 is_beam_selected = _vm.IsBeamSelectedOnPc,
@@ -727,7 +728,7 @@ public sealed class BeamAgentServer
                 _ => audio.RenderDevices.FirstOrDefault(d => d.Name.Contains(output, StringComparison.OrdinalIgnoreCase))?.Id
             };
             if (string.IsNullOrEmpty(targetId))
-                return (false, new { ok = false, error = "output_device_not_found", requested = output, available = audio.RenderDevices.Select(d => d.Name).ToList() });
+                return (false, new { ok = false, error = "output_device_not_found", requested = output, available = audio.RenderDevices.Select(d => LanText.Sanitize(d.Name)).ToList() });
 
             WindowsAudioHelper.SetDefaultOutputDevice(targetId, unmuteIfSafe: low is "headphones" or "phones", pinNonBtMicIfBt: true);
             _vm.LinkEngine.NotifyDefaultOutputChanged();
@@ -1105,12 +1106,13 @@ public sealed class BeamAgentServer
             ok = true,
             platform = "windows",
             version = ServerVersion,
+            untrusted_text = LanText.AgentNote,
             sonos = new
             {
                 online = liveSnap?.Online ?? _vm.Online,
                 ip = _vm.Client.Ip,
                 rincon = liveSnap?.Rincon ?? _vm.Client.Rincon,
-                room = liveSnap?.RoomName ?? _vm.RoomName,
+                room = LanText.Sanitize(liveSnap?.RoomName ?? _vm.RoomName, "Beam"),
                 firmware = liveSnap?.Firmware ?? _vm.Firmware,
                 audio_in = liveSnap?.AudioInLabel ?? _vm.AudioInLabel,
                 transport = liveSnap?.TransportState ?? _vm.TransportState,
@@ -1133,19 +1135,19 @@ public sealed class BeamAgentServer
             },
             host_audio = new
             {
-                default_device = audio.DefaultOutputName,
-                default_short = audio.DefaultShortName,
+                default_device = LanText.Sanitize(audio.DefaultOutputName),
+                default_short = LanText.Sanitize(audio.DefaultShortName),
                 local_volume = audio.DefaultVolumePercent,
                 local_muted = audio.DefaultMuted,
                 is_beam_selected = audio.IsBeamSelected,
                 is_headphones_selected = audio.IsHeadphonesSelected,
                 spdif_connected = audio.SpdifConnected,
-                spdif_device = audio.SpdifDeviceName,
+                spdif_device = LanText.Sanitize(audio.SpdifDeviceName),
                 spdif_sample_rate = audio.SpdifSampleRate,
                 spdif_bits = audio.SpdifBits,
                 virtual_cable_ready = audio.HasVirtualCable,
                 keepalive_running = _vm.KeepAliveRunning,
-                output_devices = audio.RenderDevices.Select(d => new { d.Name, d.IsDefault, d.IsVirtual, d.IsSpdif, d.IsHeadphones }).ToList()
+                output_devices = audio.RenderDevices.Select(d => new { Name = LanText.Sanitize(d.Name), d.IsDefault, d.IsVirtual, d.IsSpdif, d.IsHeadphones }).ToList()
             },
             beamlink = link,
             android_audio = px,
@@ -1168,9 +1170,10 @@ public sealed class BeamAgentServer
         {
             ok = true,
             platform = "windows",
-            sonos = new { ip = _vm.Client.Ip, rincon = _vm.Client.Rincon, room = _vm.RoomName, online = _vm.Online },
-            default_output = audio.DefaultOutputName,
-            render_devices = audio.RenderDevices
+            untrusted_text = LanText.AgentNote,
+            sonos = new { ip = _vm.Client.Ip, rincon = _vm.Client.Rincon, room = LanText.Sanitize(_vm.RoomName, "Beam"), online = _vm.Online },
+            default_output = LanText.Sanitize(audio.DefaultOutputName),
+            render_devices = audio.RenderDevices.Select(d => d with { Name = LanText.Sanitize(d.Name), ShortName = LanText.Sanitize(d.ShortName) }).ToList()
         };
     }
 
@@ -1181,7 +1184,7 @@ public sealed class BeamAgentServer
         {
             beam_ip = cfg.BeamIp,
             beam_rincon = cfg.BeamRincon,
-            beam_room = cfg.BeamRoom,
+            beam_room = LanText.Sanitize(cfg.BeamRoom, "Beam"),
             beam_model = cfg.BeamModel,
             auto_mute_on_sleep = cfg.AutoMuteOnSleep,
             auto_return_optical = cfg.AutoReturnOptical,
@@ -1191,8 +1194,8 @@ public sealed class BeamAgentServer
             link_auto_pull_headphones = cfg.LinkAutoPullHeadphones,
             link_buffer_ms = cfg.LinkBufferMs,
             link_remote_gain = cfg.LinkRemoteGain,
-            link_local_name = cfg.LinkLocalName,
-            link_peer_name = cfg.LinkPeerName,
+            link_local_name = LanText.Sanitize(cfg.LinkLocalName),
+            link_peer_name = LanText.Sanitize(cfg.LinkPeerName),
             link_peer_ip = cfg.LinkPeerIp,
             link_peer_ips = cfg.LinkPeerIps,
             pixel_gain = cfg.PixelGain,
@@ -1214,7 +1217,7 @@ public sealed class BeamAgentServer
         {
             "beam://status" => JsonSerializer.Serialize(await BuildUnifiedStatusAsync(refreshLive: true).ConfigureAwait(false), PrettyJson),
             "beam://devices" => JsonSerializer.Serialize(BuildDevicesSnapshot(), PrettyJson),
-            "beam://link" => JsonSerializer.Serialize(new { beamlink = _vm.LinkEngine.GetSnapshot(), android_audio = _vm.PixelAudioEngine.GetSnapshot() }, PrettyJson),
+            "beam://link" => JsonSerializer.Serialize(new { untrusted_text = LanText.AgentNote, beamlink = _vm.LinkEngine.GetSnapshot(), android_audio = _vm.PixelAudioEngine.GetSnapshot() }, PrettyJson),
             "beam://config" => JsonSerializer.Serialize(BuildSanitizedConfig(), PrettyJson),
             _ => null
         };

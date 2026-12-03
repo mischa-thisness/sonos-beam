@@ -980,7 +980,7 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
         _configProblem = BeamConfig.Problem;
         BeamConfig.ProblemChanged += OnConfigProblemChanged;
         _ip = cfg.BeamIp?.Trim() ?? "";
-        _roomName = string.IsNullOrWhiteSpace(cfg.BeamRoom) ? "Beam" : cfg.BeamRoom;
+        _roomName = LanText.Sanitize(cfg.BeamRoom, "Beam");
         _autoMuteOnSleep = cfg.AutoMuteOnSleep;
         _autoReturnToOptical = cfg.AutoReturnOptical;
         _captureVolumeKeys = cfg.CaptureVolumeKeys;
