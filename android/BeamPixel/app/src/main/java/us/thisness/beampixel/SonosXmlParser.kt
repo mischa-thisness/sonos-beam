@@ -30,6 +30,14 @@ object SonosPresets {
 }
 
 object SonosXmlParser {
+    /**
+     * The shared "online" test: /status/zp answered with a Sonos status document. Any other answer
+     * on :1400 (another device, an error page) is not a speaker. Same rule as BeamWin, Beam.app and
+     * the MCP server (docs/ARCHITECTURE.md, shared predicates).
+     */
+    fun isZonePlayerStatus(xml: String?): Boolean =
+        xml != null && xml.contains("<ZPSupportInfo", ignoreCase = true)
+
     fun xmlTag(tag: String, xml: String): String? {
         val open = "<$tag>"
         val close = "</$tag>"

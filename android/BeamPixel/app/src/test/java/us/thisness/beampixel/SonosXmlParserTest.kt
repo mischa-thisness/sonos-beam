@@ -1,7 +1,9 @@
 package us.thisness.beampixel
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SonosXmlParserTest {
@@ -21,6 +23,15 @@ class SonosXmlParserTest {
         assertEquals("RINCON_000E58A1B2C301400", SonosXmlParser.xmlTag("LocalUID", xml))
         assertEquals("Stereo PCM 2.0", SonosXmlParser.decodeHTAudioIn(SonosXmlParser.xmlTag("HTAudioInCode", xml)!!.toInt()))
         assertNull(SonosXmlParser.xmlTag("MissingTag", xml))
+        assertTrue(SonosXmlParser.isZonePlayerStatus(xml))
+    }
+
+    @Test
+    fun onlineNeedsAZonePlayerStatusDocument() {
+        assertFalse(SonosXmlParser.isZonePlayerStatus(null))
+        assertFalse(SonosXmlParser.isZonePlayerStatus(""))
+        assertFalse(SonosXmlParser.isZonePlayerStatus("<html><body>router login</body></html>"))
+        assertTrue(SonosXmlParser.isZonePlayerStatus("<?xml version=\"1.0\"?><zpsupportinfo/>"))
     }
 
     @Test

@@ -29,6 +29,7 @@ object SonosUpnpClient {
     suspend fun pollStatus(ip: String): SonosStatus = coroutineScope {
         if (ip.isBlank()) return@coroutineScope SonosStatus(online = false, audioInLabel = "Set Sonos IP in Settings")
         val zp = withContext(Dispatchers.IO) { httpGet(ip, "/status/zp", 1200) }
+            ?.takeIf { SonosXmlParser.isZonePlayerStatus(it) }
             ?: return@coroutineScope SonosStatus(online = false)
 
         val room = SonosXmlParser.xmlTag("ZoneName", zp) ?: "Beam"
@@ -136,7 +137,9 @@ object SonosUpnpClient {
     suspend fun switchToOpticalTv(ip: String, rincon: String): Boolean = withContext(Dispatchers.IO) {
         if (ip.isBlank()) return@withContext false
         val effectiveRincon = if (rincon.isBlank()) {
-            httpGet(ip, "/status/zp", 1200)?.let { SonosXmlParser.xmlTag("LocalUID", it) } ?: ""
+            httpGet(ip, "/status/zp", 1200)
+                ?.takeIf { SonosXmlParser.isZonePlayerStatus(it) }
+                ?.let { SonosXmlParser.xmlTag("LocalUID", it) } ?: ""
         } else {
             rincon
         }
@@ -151,8 +154,8 @@ object SonosUpnpClient {
             "<InstanceID>0</InstanceID><CurrentURI>$uri</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>"
         ) != null
         soap(ip, "/MediaRenderer/AVTransport/Control", "AVTransport", "Play", "<InstanceID>0</InstanceID><Speed>1</Speed>")
-        soap(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetMute", "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>0</DesiredMute>")
-        soap(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetEQ", "<InstanceID>0</InstanceID><EQType>AudioDelay</EQType><DesiredValue>0</DesiredValue>")
+        // Mute and Dialog Sync (AudioDelay) are left as the user set them, as on the desktop apps
+        // (docs/ARCHITECTURE.md, shared predicates: "Switch to optical").
         ok
     }
 

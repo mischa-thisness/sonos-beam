@@ -374,6 +374,14 @@ final class SonosUPnPClient: @unchecked Sendable {
         xmlEscape("x-sonos-htastream:\(rincon):spdif")
     }
 
+    /// The shared "online" test: /status/zp answered with a Sonos status document. Any other
+    /// answer on :1400 (another device, an error page) is not a speaker. Same rule as BeamWin,
+    /// BeamPixel and the MCP server (docs/ARCHITECTURE.md, shared predicates).
+    static func isZonePlayerStatus(_ zp: String?) -> Bool {
+        guard let zp = zp else { return false }
+        return zp.range(of: "<ZPSupportInfo", options: .caseInsensitive) != nil
+    }
+
     static func xmlTag(_ tag: String, in xml: String) -> String? {
         guard let s = xml.range(of: "<\(tag)>"),
               let e = xml.range(of: "</\(tag)>", range: s.upperBound..<xml.endIndex) else {
@@ -2390,7 +2398,7 @@ final class BeamViewModel: ObservableObject {
             let mac = MacAudioHelper.inspect()
             let box = SonosPollBox()
 
-            if let zp = try? currentClient.get(path: "/status/zp") {
+            if let zp = try? currentClient.get(path: "/status/zp"), SonosUPnPClient.isZonePlayerStatus(zp) {
                 box.isOnline = true
                 box.room = LanText.sanitize(SonosUPnPClient.xmlTag("ZoneName", in: zp), fallback: box.room)
                 box.fw = SonosUPnPClient.xmlTag("SoftwareVersion", in: zp) ?? box.fw

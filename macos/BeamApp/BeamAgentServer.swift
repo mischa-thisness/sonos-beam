@@ -786,7 +786,7 @@ final class BeamAgentServer: @unchecked Sendable {
                 return (false, ["ok": false, "error": "invalid_set_ip", "ip": setIp, "hint": problem])
             }
             let probe = SonosUPnPClient(ip: setIp, rincon: "")
-            guard let zp = try? probe.get(path: "/status/zp") else {
+            guard let zp = try? probe.get(path: "/status/zp"), SonosUPnPClient.isZonePlayerStatus(zp) else {
                 return (false, ["ok": false, "error": "no_sonos_at_ip", "ip": setIp, "hint": "Verify Sonos speaker power and port 1400 reachability."])
             }
             let room = LanText.sanitize(SonosUPnPClient.xmlTag("ZoneName", in: zp), fallback: "Beam")
@@ -1421,7 +1421,8 @@ final class BeamAgentServer: @unchecked Sendable {
 
     private func buildUnifiedStatus(refreshLive: Bool) -> [String: Any] {
         var ui = readUiSnap()
-        if refreshLive, let client = vm?.client, !client.ip.isEmpty, let zp = try? client.get(path: "/status/zp") {
+        if refreshLive, let client = vm?.client, !client.ip.isEmpty, let zp = try? client.get(path: "/status/zp"),
+           SonosUPnPClient.isZonePlayerStatus(zp) {
             ui.online = true
             ui.room = LanText.sanitize(SonosUPnPClient.xmlTag("ZoneName", in: zp), fallback: ui.room)
             ui.firmware = SonosUPnPClient.xmlTag("SoftwareVersion", in: zp) ?? ui.firmware
