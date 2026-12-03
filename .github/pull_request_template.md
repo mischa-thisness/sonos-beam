@@ -14,7 +14,7 @@
 
 - [ ] C#: `dotnet build windows/BeamWin/BeamWin.csproj -c Release` succeeds with 0 errors.
 - [ ] Swift: `macos/BeamApp/build.sh --no-install` succeeds on macOS 14+.
-- [ ] Android: `gradle -p android/BeamPixel testDebugUnitTest assembleDebug` succeeds.
+- [ ] Android: `android/BeamPixel/gradlew -p android/BeamPixel testDebugUnitTest assembleDebug` succeeds.
 - [ ] Python: `python3 -m py_compile mcp/sonos_beam_mcp.py macos/cli/sonos-beam`, `python3 mcp/sonos_beam_mcp.py --self-test` and `python3 -m unittest discover -s tests` exit `0`.
 - [ ] Parity: config keys (`config/config.schema.json` + `config/config.example.json`), the BeamLink wire protocol, MCP tool/resource/prompt schemas, REST endpoints and agent guardrails stay aligned across `BeamAgentServer.cs`, `BeamAgentServer.swift` and `mcp/sonos_beam_mcp.py`.
 - [ ] Zero cloud: all new traffic stays on localhost or the private network.

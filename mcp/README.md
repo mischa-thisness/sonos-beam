@@ -86,7 +86,7 @@ Windows native (zero Python required):
 - `beam://status` — Full unified state JSON
 - `beam://devices` — Desktop output devices + pinned Sonos speaker
 - `beam://link` — Live BeamLink RTT/buffer/RMS + Android mixer telemetry
-- `beam://config` — Current `~/.config/sonos-beam/config.json` (secret tokens automatically redacted)
+- `beam://config` — Allowlisted keys of `~/.config/sonos-beam/config.json` (secret tokens redacted; other keys, such as the phone's adb serial, not shown)
 
 ### 4 Built-In Prompts (`prompts/get`)
 - `movie-night`
