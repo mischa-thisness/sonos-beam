@@ -146,17 +146,17 @@
     "pixel_usb_serial": {
       "type": "string",
       "default": "",
-      "description": "adb serial of the phone to use over USB. Empty means the first online device."
+      "description": "adb serial of the phone to capture from (USB, or Wireless ADB checked against ro.serialno). Empty means the only USB-attached device, or a device at pixel_lan_ip / pixel_tailscale_ip; with several devices attached nothing is picked."
     },
     "pixel_lan_ip": {
       "type": "string",
       "default": "",
-      "description": "LAN address of the phone (Wireless ADB reconnect, allowlist)."
+      "description": "LAN address of the phone (IPv4; Wireless debugging reconnect, allowlist)."
     },
     "pixel_tailscale_ip": {
       "type": "string",
       "default": "",
-      "description": "Tailscale address of the phone (Wireless ADB reconnect, allowlist)."
+      "description": "Tailscale address of the phone (IPv4; Wireless debugging reconnect, allowlist)."
     },
     "pixel_allowed_ips": {
       "type": "array",

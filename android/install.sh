@@ -1,6 +1,35 @@
 #!/usr/bin/env bash
 # Build & install BeamPixel onto a connected Android device via ADB (macOS / Linux)
+#
+#   ./android/install.sh [-s SERIAL]
+#
+# Without -s (or ANDROID_SERIAL) the APK goes only to a single USB-attached device; with several
+# devices online, or only a network (Wireless ADB) device, name the target with -s.
 set -euo pipefail
+
+usage() {
+    echo "Usage: $0 [-s SERIAL]   (SERIAL as shown by 'adb devices'; ANDROID_SERIAL works too)"
+}
+
+SERIAL="${ANDROID_SERIAL:-}"
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -s|--serial)
+            if [[ $# -lt 2 || -z "$2" ]]; then usage >&2; exit 2; fi
+            SERIAL="$2"
+            shift 2
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "Error: unknown argument: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="${SCRIPT_DIR}/BeamPixel"
@@ -36,10 +65,32 @@ if [[ ! -x "$ADB_BIN" ]]; then
     exit 1
 fi
 
-SERIAL="$("$ADB_BIN" devices | awk 'NR>1 && $2=="device"{print $1; exit}')"
-if [[ -z "$SERIAL" ]]; then
+ONLINE=()
+while IFS= read -r dev; do
+    [[ -n "$dev" ]] && ONLINE+=("$dev")
+done < <("$ADB_BIN" devices | awk 'NR>1 && $2=="device"{print $1}')
+
+if [[ -n "$SERIAL" ]]; then
+    FOUND=0
+    for dev in ${ONLINE[@]+"${ONLINE[@]}"}; do
+        if [[ "$dev" == "$SERIAL" ]]; then FOUND=1; fi
+    done
+    if [[ "$FOUND" -ne 1 ]]; then
+        echo "Error: device '${SERIAL}' is not online (see 'adb devices')." >&2
+        exit 1
+    fi
+elif [[ ${#ONLINE[@]} -eq 0 ]]; then
     echo "Error: No online ADB device found. Connect an Android device via USB or Wireless ADB first." >&2
     exit 1
+elif [[ ${#ONLINE[@]} -gt 1 ]]; then
+    echo "Error: several devices are online; choose one with -s SERIAL:" >&2
+    printf '    %s\n' "${ONLINE[@]}" >&2
+    exit 1
+elif [[ "${ONLINE[0]}" == *:* || "${ONLINE[0]}" == *._adb* ]]; then
+    echo "Error: the only online device, ${ONLINE[0]}, is a network connection; confirm it with -s ${ONLINE[0]}" >&2
+    exit 1
+else
+    SERIAL="${ONLINE[0]}"
 fi
 
 echo "==> Installing BeamPixel onto ${SERIAL}..."

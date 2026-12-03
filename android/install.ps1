@@ -1,7 +1,15 @@
 <#
 .SYNOPSIS
     Build & install BeamPixel onto a connected Android device via ADB (Windows).
+.PARAMETER Serial
+    adb serial of the target device (as shown by 'adb devices'; defaults to ANDROID_SERIAL).
+    Without it the APK goes only to a single USB-attached device; with several devices online, or
+    only a network (Wireless ADB) device, name the target with -Serial.
 #>
+param(
+    [Alias("s")]
+    [string]$Serial = $env:ANDROID_SERIAL
+)
 $ErrorActionPreference = "Stop"
 
 $ProjectDir = Join-Path $PSScriptRoot "BeamPixel"
@@ -37,10 +45,20 @@ if (-not $adb) {
 }
 if (-not $adb) { throw "adb.exe not found." }
 
-$deviceLines = (& $adb devices | Select-Object -Skip 1) | Where-Object { $_ -match "\sdevice$" }
-$target = ($deviceLines | Select-Object -First 1) -replace "\s+device$", ""
-if (-not $target) {
+$online = @((& $adb devices | Select-Object -Skip 1) | Where-Object { $_ -match "\sdevice$" } | ForEach-Object { ($_ -replace "\s+device$", "").Trim() })
+if ($Serial) {
+    if ($online -notcontains $Serial) {
+        throw "Device '$Serial' is not online (see 'adb devices')."
+    }
+    $target = $Serial
+} elseif ($online.Count -eq 0) {
     throw "No online ADB device found. Connect an Android device via USB or Wireless ADB first."
+} elseif ($online.Count -gt 1) {
+    throw "Several devices are online; choose one with -Serial: $($online -join ', ')"
+} elseif ($online[0] -match ":" -or $online[0] -match "\._adb") {
+    throw "The only online device, $($online[0]), is a network connection; confirm it with -Serial $($online[0])"
+} else {
+    $target = $online[0]
 }
 
 Write-Host "==> Installing BeamPixel onto $target..."

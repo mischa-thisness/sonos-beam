@@ -12,7 +12,8 @@ namespace BeamWin.Services;
 // Native Android / Pixel Raw-PCM Audio Receiver (scrcpy-server -> BeamLinkEngine WASAPI Mixer)
 //
 // 1:1 parity with macOS Beam.app (BeamPixelAudioEngine.swift):
-//   1. On-demand ADB resolution (USB -> active wireless -> `adb mdns services` _adb-tls-connect._tcp -> LAN/Tailscale)
+//   1. On-demand ADB resolution of the chosen phone only (pinned pixel_usb_serial, else the single USB
+//      device or one at pixel_lan_ip / pixel_tailscale_ip; Wireless debugging via `adb mdns services`)
 //      using ~/.config/sonos-beam/config.json (and optional ~/.config/pixel-bridge/config.json).
 //   2. Pushes scrcpy-server to a dedicated path (/data/local/tmp/beam-scrcpy-server.jar)
 //      so it never collides with PixelWin / scrcpy mirror sessions.
@@ -88,7 +89,8 @@ public sealed class BeamPixelAudioEngine : IDisposable
     private string _usbSerial = "";
     private string _tailscaleIp = "";
     private string _lanIp = "";
-    private int _adbPort = 5555;
+    // Why the last device pick found nothing usable (several phones, pinned phone missing), or null.
+    private volatile string? _pickRefusal;
 
     public event Action<PixelAudioSnapshot>? StateChanged;
     public event Action? StreamStarted;
@@ -128,8 +130,7 @@ public sealed class BeamPixelAudioEngine : IDisposable
                 _tailscaleIp = ts.GetString()!.Trim();
             if (root.TryGetProperty("lan_ip", out var lan) && !string.IsNullOrWhiteSpace(lan.GetString()))
                 _lanIp = lan.GetString()!.Trim();
-            if (root.TryGetProperty("adb_port", out var ap) && ap.TryGetInt32(out int port) && port > 0 && port <= 65535)
-                _adbPort = port;
+            // adb_port (legacy plaintext `adb tcpip` port) is no longer used: see ResolveOrReconnectAdb.
         }
         catch { }
     }
@@ -373,7 +374,7 @@ public sealed class BeamPixelAudioEngine : IDisposable
                 }
                 else
                 {
-                    ClearWantsStreamingAndError("Pixel unreachable — check USB or Wireless ADB");
+                    ClearWantsStreamingAndError(_pickRefusal ?? "Pixel unreachable — check USB or Wireless ADB");
                 }
             }
             return;
@@ -777,52 +778,50 @@ public sealed class BeamPixelAudioEngine : IDisposable
         }
     }
 
-    // MARK: - ADB On-Demand Discovery (USB -> Wireless -> `adb mdns services` -> LAN/Tailscale)
+    // MARK: - ADB On-Demand Discovery (USB -> Wireless -> `adb mdns services` at known addresses)
+    //
+    // Capture only ever starts on the phone the user chose: the pinned pixel_usb_serial (checked
+    // against ro.serialno for network connections), or, with no pin, the only USB-attached device or
+    // a device at the configured pixel_lan_ip / pixel_tailscale_ip. Never "whatever is online first",
+    // never every _adb-tls-connect advertiser on the LAN, and no plaintext `adb connect <ip>:5555`.
 
     private string? ResolveOrReconnectAdb(string adbPath)
     {
         string? found = PickOnlineDevice(adbPath);
         if (!string.IsNullOrEmpty(found)) return found;
 
-        // On-demand mDNS scan via built-in `adb mdns services` for Android Wireless Debugging rotating TLS port
+        // Android 11+ Wireless debugging (TLS, paired): rotating port, found via `adb mdns services`.
+        // Only advertisers that are the pinned phone or sit at a configured phone address are tried.
         var (mdnsCode, mdnsOut) = RunProcess(adbPath, new[] { "mdns", "services" }, timeoutMs: 4000);
         if (mdnsCode == 0 && !string.IsNullOrWhiteSpace(mdnsOut))
         {
-            var candidates = new List<(string Endpoint, string Port, bool MatchesUsb)>();
+            var candidates = new List<(string Endpoint, string Port, bool MatchesPin)>();
             foreach (var rawLine in mdnsOut.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
             {
                 if (!rawLine.Contains("_adb-tls-connect._tcp", StringComparison.OrdinalIgnoreCase)) continue;
                 var m = Regex.Match(rawLine, @"(\d{1,3}(?:\.\d{1,3}){3}):(\d{2,5})");
-                if (m.Success)
-                {
-                    bool matchesUsb = !string.IsNullOrEmpty(_usbSerial) &&
-                                      rawLine.Contains(_usbSerial, StringComparison.OrdinalIgnoreCase);
-                    candidates.Add((m.Value, m.Groups[2].Value, matchesUsb));
-                }
+                if (!m.Success) continue;
+                bool matchesPin = !string.IsNullOrEmpty(_usbSerial) &&
+                                  rawLine.Contains(_usbSerial, StringComparison.OrdinalIgnoreCase);
+                string ip = m.Groups[1].Value;
+                bool atKnownAddress = (!string.IsNullOrEmpty(_lanIp) && ip == _lanIp) ||
+                                      (!string.IsNullOrEmpty(_tailscaleIp) && ip == _tailscaleIp);
+                if (matchesPin || atKnownAddress) candidates.Add((m.Value, m.Groups[2].Value, matchesPin));
             }
 
-            foreach (var cand in candidates.OrderByDescending(c => c.MatchesUsb))
+            foreach (var cand in candidates.OrderByDescending(c => c.MatchesPin))
             {
                 RunProcess(adbPath, new[] { "connect", cand.Endpoint }, timeoutMs: 3000);
                 found = PickOnlineDevice(adbPath);
                 if (!string.IsNullOrEmpty(found)) return found;
 
-                if (!string.IsNullOrEmpty(_tailscaleIp))
+                if (cand.MatchesPin && !string.IsNullOrEmpty(_tailscaleIp))
                 {
                     RunProcess(adbPath, new[] { "connect", $"{_tailscaleIp}:{cand.Port}" }, timeoutMs: 3000);
                     found = PickOnlineDevice(adbPath);
                     if (!string.IsNullOrEmpty(found)) return found;
                 }
             }
-        }
-
-        // Fixed TCP/IP fallback (LAN first, then Tailscale)
-        foreach (var ip in new[] { _lanIp, _tailscaleIp })
-        {
-            if (string.IsNullOrWhiteSpace(ip)) continue;
-            RunProcess(adbPath, new[] { "connect", $"{ip}:{_adbPort}" }, timeoutMs: 2500);
-            found = PickOnlineDevice(adbPath);
-            if (!string.IsNullOrEmpty(found)) return found;
         }
 
         return null;
@@ -840,30 +839,54 @@ public sealed class BeamPixelAudioEngine : IDisposable
                 online.Add(parts[0]);
             }
         }
-        if (online.Count == 0) return null;
+        var (pick, verify, refusal) = SelectAdbDevice(online, _usbSerial, _lanIp, _tailscaleIp);
+        _pickRefusal = refusal;
+        foreach (var candidate in verify)
+        {
+            // A network connection claims to be the pinned phone: ask it (a reused IP or another
+            // phone's advertiser must not get the audio server or start capture).
+            var (code, serialNo) = RunProcess(adbPath, new[] { "-s", candidate, "shell", "getprop", "ro.serialno" }, timeoutMs: 3000);
+            if (code == 0 && serialNo.Trim().Equals(_usbSerial, StringComparison.OrdinalIgnoreCase))
+            {
+                _pickRefusal = null;
+                return candidate;
+            }
+        }
+        return pick;
+    }
 
-        // Prefer matching USB serial > any direct USB device > LAN IP > Tailscale IP > first online device
-        if (!string.IsNullOrEmpty(_usbSerial))
+    /// <summary>adb serials of network connections: <c>ip:port</c> or an mDNS service name.</summary>
+    internal static bool IsNetworkAdbSerial(string serial) =>
+        serial.Contains(':') || serial.Contains("._adb", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Pure device choice (mirrored in Beam.app). With a pinned serial: that device, or network
+    /// connections to be checked against ro.serialno (<c>Verify</c>), never anything else. Without a
+    /// pin: the only USB device, else a device at the configured LAN / Tailscale address. Several USB
+    /// devices without a pin is refused rather than guessed.
+    /// </summary>
+    internal static (string? Pick, IReadOnlyList<string> Verify, string? Refusal) SelectAdbDevice(
+        IReadOnlyList<string> online, string pinnedSerial, string lanIp, string tailscaleIp)
+    {
+        var none = Array.Empty<string>();
+        if (online.Count == 0) return (null, none, null);
+        if (!string.IsNullOrEmpty(pinnedSerial))
         {
-            var usbMatch = online.FirstOrDefault(s => s.Equals(_usbSerial, StringComparison.OrdinalIgnoreCase));
-            if (usbMatch != null) return usbMatch;
+            var exact = online.FirstOrDefault(s => s.Equals(pinnedSerial, StringComparison.OrdinalIgnoreCase));
+            if (exact != null) return (exact, none, null);
+            var verify = online.Where(IsNetworkAdbSerial).ToList();
+            return (null, verify, "Pinned phone (pixel_usb_serial) is not connected");
         }
-        else
+        var usb = online.Where(s => !IsNetworkAdbSerial(s)).ToList();
+        if (usb.Count == 1) return (usb[0], none, null);
+        if (usb.Count > 1) return (null, none, "Several Android devices attached — set pixel_usb_serial");
+        foreach (var ip in new[] { lanIp, tailscaleIp })
         {
-            var anyUsb = online.FirstOrDefault(s => !s.Contains(':'));
-            if (anyUsb != null) return anyUsb;
+            if (string.IsNullOrEmpty(ip)) continue;
+            var match = online.FirstOrDefault(s => s.StartsWith(ip + ":", StringComparison.Ordinal));
+            if (match != null) return (match, none, null);
         }
-        if (!string.IsNullOrEmpty(_lanIp))
-        {
-            var lanMatch = online.FirstOrDefault(s => s.StartsWith(_lanIp + ":", StringComparison.Ordinal));
-            if (lanMatch != null) return lanMatch;
-        }
-        if (!string.IsNullOrEmpty(_tailscaleIp))
-        {
-            var tsMatch = online.FirstOrDefault(s => s.StartsWith(_tailscaleIp + ":", StringComparison.Ordinal));
-            if (tsMatch != null) return tsMatch;
-        }
-        return online[0];
+        return (null, none, "Connected phone is not the configured one — set pixel_usb_serial or pixel_lan_ip");
     }
 
     // MARK: - Pinned WinGet Binary Resolution

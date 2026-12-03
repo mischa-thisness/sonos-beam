@@ -4,7 +4,8 @@ import Foundation
 // MARK: - Native Android / Pixel Raw-PCM Audio Receiver (scrcpy-server -> BeamLinkEngine CoreAudio Mixer)
 //
 // Zero SDL3, zero macOS default-output hijacking (1:1 parity with Windows BeamPixelAudioEngine.cs):
-//   1. On-demand ADB resolution (USB -> wireless -> `adb mdns services` -> dns-sd -> LAN/Tailscale fixed TCP/IP)
+//   1. On-demand ADB resolution of the chosen phone only (pinned pixel_usb_serial, else the single USB
+//      device or one at pixel_lan_ip / pixel_tailscale_ip; Wireless debugging via `adb mdns services` / dns-sd)
 //      using ~/.config/pixel-bridge/config.json as the single source of truth.
 //   2. Pushes scrcpy-server to a dedicated path (/data/local/tmp/beam-scrcpy-server.jar)
 //      so it never collides with Pixel.app mirror sessions, with auto-detected scrcpy version.
@@ -72,7 +73,8 @@ final class BeamPixelAudioBridge: @unchecked Sendable {
     private var usbSerial = ""
     private var tailscaleIP = ""
     private var lanIP = ""
-    private var adbPort: Int = 5555
+    // Why the last device pick found nothing usable (several phones, pinned phone missing), or nil.
+    private var pickRefusal: String?
 
     var onStateChanged: ((PixelAudioSnapshot) -> Void)?
     var onStreamStarted: (() -> Void)?
@@ -117,9 +119,7 @@ final class BeamPixelAudioBridge: @unchecked Sendable {
         if let lan = obj["lan_ip"] as? String, let ip = Self.ipv4Literal(lan) {
             lanIP = ip
         }
-        if let port = obj["adb_port"] as? Int, port > 0 && port <= 65535 {
-            adbPort = port
-        }
+        // adb_port (legacy plaintext `adb tcpip` port) is no longer used: see resolveOrReconnectADB.
     }
 
     /// `value` trimmed when it is a dotted-quad IPv4 literal, else nil. The phone addresses come from
@@ -321,7 +321,7 @@ final class BeamPixelAudioBridge: @unchecked Sendable {
                 if isReconnect && shouldAutoReconnect(myToken) {
                     scheduleAutoReconnect(myToken, note: "Pixel unreachable — retrying…")
                 } else {
-                    clearWantsStreamingAndError("Pixel unreachable — check USB or Wireless ADB")
+                    clearWantsStreamingAndError(pickRefusal ?? "Pixel unreachable — check USB or Wireless ADB")
                 }
             }
             return
@@ -742,7 +742,39 @@ final class BeamPixelAudioBridge: @unchecked Sendable {
         return nil
     }
 
-    // MARK: - ADB On-Demand Discovery (USB -> Wireless -> `adb mdns services` -> dns-sd -> LAN/Tailscale TCP/IP)
+    // MARK: - ADB On-Demand Discovery (USB -> Wireless -> `adb mdns services` / dns-sd at known addresses)
+    //
+    // Capture only ever starts on the phone the user chose: the pinned pixel_usb_serial (checked
+    // against ro.serialno for network connections), or, with no pin, the only USB-attached device or
+    // a device at the configured pixel_lan_ip / pixel_tailscale_ip. Never "whatever is online first",
+    // never every _adb-tls-connect advertiser on the LAN, and no plaintext `adb connect <ip>:5555`.
+    // Same rules as SelectAdbDevice in BeamWin's BeamPixelAudioEngine.cs.
+
+    /// adb serials of network connections: `ip:port` or an mDNS service name.
+    static func isNetworkAdbSerial(_ serial: String) -> Bool {
+        return serial.contains(":") || serial.range(of: "._adb", options: .caseInsensitive) != nil
+    }
+
+    /// Pure device choice. With a pinned serial: that device, or network connections to be checked
+    /// against ro.serialno (`verify`), never anything else. Without a pin: the only USB device, else a
+    /// device at the configured LAN / Tailscale address. Several USB devices without a pin is refused.
+    static func selectAdbDevice(online: [String], pinnedSerial: String, lanIP: String, tailscaleIP: String)
+        -> (pick: String?, verify: [String], refusal: String?) {
+        if online.isEmpty { return (nil, [], nil) }
+        if !pinnedSerial.isEmpty {
+            if let exact = online.first(where: { $0.caseInsensitiveCompare(pinnedSerial) == .orderedSame }) {
+                return (exact, [], nil)
+            }
+            return (nil, online.filter { isNetworkAdbSerial($0) }, "Pinned phone (pixel_usb_serial) is not connected")
+        }
+        let usb = online.filter { !isNetworkAdbSerial($0) }
+        if usb.count == 1 { return (usb[0], [], nil) }
+        if usb.count > 1 { return (nil, [], "Several Android devices attached — set pixel_usb_serial") }
+        for ip in [lanIP, tailscaleIP] where !ip.isEmpty {
+            if let match = online.first(where: { $0.hasPrefix(ip + ":") }) { return (match, [], nil) }
+        }
+        return (nil, [], "Connected phone is not the configured one — set pixel_usb_serial or pixel_lan_ip")
+    }
 
     private func pickOnlineDevice(adbPath: String) -> String? {
         let (_, devOut) = runProcess(adbPath, ["devices"], timeoutSec: 4.0)
@@ -753,22 +785,19 @@ final class BeamPixelAudioBridge: @unchecked Sendable {
                 online.append(String(parts[0]))
             }
         }
-        if online.isEmpty { return nil }
-
-        // Prefer matching USB serial > any direct USB device > LAN IP > Tailscale IP > first online device (1:1 with Windows)
-        if !usbSerial.isEmpty, let usbMatch = online.first(where: { $0.caseInsensitiveCompare(usbSerial) == .orderedSame }) {
-            return usbMatch
+        let choice = Self.selectAdbDevice(online: online, pinnedSerial: usbSerial, lanIP: lanIP, tailscaleIP: tailscaleIP)
+        pickRefusal = choice.refusal
+        for candidate in choice.verify {
+            // A network connection claims to be the pinned phone: ask it (a reused IP or another
+            // phone's advertiser must not get the audio server or start capture).
+            let (code, serialNo) = runProcess(adbPath, ["-s", candidate, "shell", "getprop", "ro.serialno"], timeoutSec: 3.0)
+            if code == 0,
+               serialNo.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(usbSerial) == .orderedSame {
+                pickRefusal = nil
+                return candidate
+            }
         }
-        if usbSerial.isEmpty, let anyUsb = online.first(where: { !$0.contains(":") }) {
-            return anyUsb
-        }
-        if !lanIP.isEmpty, let lanMatch = online.first(where: { $0.hasPrefix(lanIP + ":") }) {
-            return lanMatch
-        }
-        if !tailscaleIP.isEmpty, let tsMatch = online.first(where: { $0.hasPrefix(tailscaleIP + ":") }) {
-            return tsMatch
-        }
-        return online[0]
+        return choice.pick
     }
 
     private func resolveOrReconnectADB(adbPath: String) -> String? {
@@ -776,26 +805,32 @@ final class BeamPixelAudioBridge: @unchecked Sendable {
             return found
         }
 
-        // 1. Native `adb mdns services` scan for Android Wireless Debugging rotating TLS port
+        // 1. Android 11+ Wireless debugging (TLS, paired): rotating port, found via `adb mdns services`.
+        //    Only advertisers that are the pinned phone or sit at a configured phone address are tried.
         let (mdnsCode, mdnsOut) = runProcess(adbPath, ["mdns", "services"], timeoutSec: 4.0)
         if mdnsCode == 0 && !mdnsOut.isEmpty,
            let re = try? NSRegularExpression(pattern: #"(\d{1,3}(?:\.\d{1,3}){3}):(\d{2,5})"#, options: []) {
-            var candidates: [(endpoint: String, port: String, matchesUsb: Bool)] = []
+            var candidates: [(endpoint: String, port: String, matchesPin: Bool)] = []
             for rawLine in mdnsOut.components(separatedBy: .newlines) {
                 guard rawLine.localizedCaseInsensitiveContains("_adb-tls-connect._tcp") else { continue }
                 let range = NSRange(rawLine.startIndex..<rawLine.endIndex, in: rawLine)
                 if let m = re.firstMatch(in: rawLine, options: [], range: range),
                    m.numberOfRanges >= 3,
                    let epRange = Range(m.range(at: 0), in: rawLine),
+                   let ipRange = Range(m.range(at: 1), in: rawLine),
                    let portRange = Range(m.range(at: 2), in: rawLine) {
-                    let matchesUsb = !usbSerial.isEmpty && rawLine.localizedCaseInsensitiveContains(usbSerial)
-                    candidates.append((String(rawLine[epRange]), String(rawLine[portRange]), matchesUsb))
+                    let matchesPin = !usbSerial.isEmpty && rawLine.localizedCaseInsensitiveContains(usbSerial)
+                    let ip = String(rawLine[ipRange])
+                    let atKnownAddress = (!lanIP.isEmpty && ip == lanIP) || (!tailscaleIP.isEmpty && ip == tailscaleIP)
+                    if matchesPin || atKnownAddress {
+                        candidates.append((String(rawLine[epRange]), String(rawLine[portRange]), matchesPin))
+                    }
                 }
             }
-            for cand in candidates.sorted(by: { $0.matchesUsb && !$1.matchesUsb }) {
+            for cand in candidates.sorted(by: { $0.matchesPin && !$1.matchesPin }) {
                 _ = runProcess(adbPath, ["connect", cand.endpoint], timeoutSec: 3.0)
                 if let found = pickOnlineDevice(adbPath: adbPath) { return found }
-                if !tailscaleIP.isEmpty {
+                if cand.matchesPin && !tailscaleIP.isEmpty {
                     _ = runProcess(adbPath, ["connect", "\(tailscaleIP):\(cand.port)"], timeoutSec: 3.0)
                     if let found = pickOnlineDevice(adbPath: adbPath) { return found }
                 }
@@ -824,14 +859,6 @@ final class BeamPixelAudioBridge: @unchecked Sendable {
             // The script text is constant: the LAN IP, Tailscale IP and adb path go in as positional
             // parameters ($1, $2, $3), so nothing read from a config file is ever parsed as shell code.
             _ = runProcess("/bin/zsh", ["-c", script, "zsh", lanIP, tailscaleIP, adbPath], timeoutSec: 6.0)
-            if let found = pickOnlineDevice(adbPath: adbPath) {
-                return found
-            }
-        }
-
-        // 3. Fixed TCP/IP fallback (LAN first, then Tailscale)
-        for ip in [lanIP, tailscaleIP] where !ip.isEmpty {
-            _ = runProcess(adbPath, ["connect", "\(ip):\(adbPort)"], timeoutSec: 2.5)
             if let found = pickOnlineDevice(adbPath: adbPath) {
                 return found
             }

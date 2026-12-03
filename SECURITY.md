@@ -47,6 +47,7 @@
 9. **Externalized Runtime Config & Zero-PII Hygiene:**
    - Speaker IPs, Sonos UDNs (`beam_rincon`), peer routes, device serials, and tokens live strictly outside the repository in `~/.config/sonos-beam/config.json`.
    - On macOS (and wherever the Python scripts run on a POSIX system) `config.json` is written mode `0600` and a newly created `~/.config/sonos-beam` is `0700`, so other accounts on the same computer cannot read the tokens; an older world-readable file is tightened on the next save. On Windows the file inherits the user profile's ACL.
+   - The adb bridge captures only from the phone you chose: the pinned `pixel_usb_serial` (a Wireless ADB connection must report the same `ro.serialno`), or with no pin the single USB-attached phone or one at `pixel_lan_ip` / `pixel_tailscale_ip`. It does not connect to every Wireless-debugging advertiser on the LAN and no longer falls back to plaintext `adb connect <ip>:5555`. `android/install.sh` / `install.ps1` install only onto a single USB device unless you name one with `-s` / `-Serial`.
    - BeamPixel keeps its control token and pairing key out of Android backups and device-to-device transfer (`allowBackup="false"` plus data-extraction rules), and the token field is masked. The debug APK is debuggable, so a host with adb access to the unlocked phone can read the app's settings; set `BEAMPIXEL_KEYSTORE` (see `android/BeamPixel/app/build.gradle.kts`) to have the install scripts build and install a signed, non-debuggable release APK.
 
 ## Reporting a Vulnerability
