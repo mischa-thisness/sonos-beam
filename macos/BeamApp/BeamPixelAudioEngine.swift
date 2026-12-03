@@ -479,10 +479,14 @@ final class BeamPixelAudioBridge: @unchecked Sendable {
             self?.onStreamStarted?()
         }
 
-        // Start dedicated real-time reader thread
-        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+        // Start a dedicated real-time reader thread (a real Thread, not a GCD worker: the loop
+        // blocks in recv for the whole session).
+        let reader = Thread { [weak self] in
             self?.readLoop(fd: connectedFD, token: myToken)
         }
+        reader.name = "us.thisness.beam.pixelAudio.reader"
+        reader.qualityOfService = .userInteractive
+        reader.start()
     }
 
     private func readLoop(fd: Int32, token: UInt64) {

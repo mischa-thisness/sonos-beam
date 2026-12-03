@@ -562,9 +562,18 @@ final class BeamLinkEngine: @unchecked Sendable {
         }
         installCoreAudioListeners()
 
-        DispatchQueue.global(qos: .userInteractive).async { [weak self] in self?.audioRecvLoop() }
-        DispatchQueue.global(qos: .utility).async { [weak self] in self?.ctrlRecvLoop() }
-        DispatchQueue.global(qos: .utility).async { [weak self] in self?.heartbeatLoop() }
+        // These loops block in recvfrom/usleep for the life of the app, so each gets its own thread
+        // instead of permanently parking workers of the shared GCD pool (SOAP sends, role callbacks).
+        Self.startLoopThread("us.thisness.beamlink.audio-recv", qos: .userInteractive) { [weak self] in self?.audioRecvLoop() }
+        Self.startLoopThread("us.thisness.beamlink.ctrl-recv", qos: .utility) { [weak self] in self?.ctrlRecvLoop() }
+        Self.startLoopThread("us.thisness.beamlink.heartbeat", qos: .utility) { [weak self] in self?.heartbeatLoop() }
+    }
+
+    private static func startLoopThread(_ name: String, qos: QualityOfService, _ body: @escaping @Sendable () -> Void) {
+        let thread = Thread(block: body)
+        thread.name = name
+        thread.qualityOfService = qos
+        thread.start()
     }
 
     private func installCoreAudioListeners() {

@@ -116,6 +116,18 @@ final class SonosUPnPClient: @unchecked Sendable {
     /// until the peer stops (SO_RCVTIMEO alone lets a slow trickle run forever).
     static let maxResponseBytes = 1024 * 1024
 
+    /// The status poll (BeamViewModel.refresh) runs on its own serial queue, and its parallel SOAP
+    /// queries on a pool capped at 8, so a slow or unreachable speaker never parks a pile of
+    /// threads from the shared GCD pool.
+    static let pollQueue = DispatchQueue(label: "beam.sonos.poll", qos: .userInitiated)
+    static let pollQueryQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "beam.sonos.poll-queries"
+        q.maxConcurrentOperationCount = 8
+        q.qualityOfService = .userInitiated
+        return q
+    }()
+
     private func sendHTTP(method: String, path: String, headers: [(String, String)], body: Data?, timeoutSec: Int = 2, action: String? = nil) throws -> String {
         let what = action ?? "\(method) \(path)"
         // One consistent snapshot for the whole exchange (see stateLock).
@@ -405,8 +417,16 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
     var agentControlAuthorizer: ((String, String?) -> Bool)?
     var agentHttpHandler: ((String, String, Data) -> (Int, String, Data, [String: String]))?
     var sseInitialStatusProvider: (() -> String)?
+    // SSE subscribers are owned by sseQueue (serial): every write to them (events and pings) and
+    // every change to this state happens there, so frames never interleave and a socket is closed
+    // exactly once, by its read source's cancel handler. No thread is held per subscriber: a read
+    // source notices the disconnect and one timer pings all of them.
+    private let sseQueue = DispatchQueue(label: "beam.http.sse", qos: .utility)
     private var sseClients: [Int32] = []
-    private let sseLock = NSLock()
+    private var sseReadSources: [Int32: DispatchSourceRead] = [:]
+    private var ssePingTimer: DispatchSourceTimer?
+    private static let maxSseClients = 16
+    private static let ssePingSeconds = 20
     /// Called (on a background queue) whenever `bindError` changes.
     var onBindErrorChanged: ((String?) -> Void)?
     private var bindErrorValue: String?
@@ -489,9 +509,13 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
         // Control routes require the per-install local secret even from loopback (see BeamHTTPGuard).
         BeamHTTPGuard.ensureLocalToken()
 
-        DispatchQueue.global(qos: .utility).async { [weak self] in
+        // The accept loop blocks for the life of the app: a dedicated thread, not a GCD worker.
+        let acceptThread = Thread { [weak self] in
             self?.serveLoop()
         }
+        acceptThread.name = "beam.http.accept"
+        acceptThread.qualityOfService = .utility
+        acceptThread.start()
     }
 
     /// MIME type for the audio extensions the push feature accepts, or nil.
@@ -728,73 +752,90 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
     private static let lanTokenRefusedJSON =
         "{\"ok\":false,\"error\":\"token_refused_on_lan\",\"hint\":\"Tokens travel in cleartext over plain-LAN HTTP, so they are accepted only from loopback and Tailscale (100.64.0.0/10). Connect over Tailscale, or set allow_lan_tokens: true in config.json to accept them on the LAN anyway.\"}"
 
+    /// Sends one event to every SSE subscriber. Safe from any thread; the writes run on sseQueue.
     func broadcastSseEvent(_ eventName: String, jsonData: String) {
-        sseLock.lock()
-        let clients = sseClients
-        sseLock.unlock()
-        guard !clients.isEmpty else { return }
         let singleLine = jsonData.replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: " ")
         let payload = Data("event: \(eventName)\ndata: \(singleLine)\n\n".utf8)
-        var dead: [Int32] = []
-        for fd in clients {
-            if !sendAll(fd, payload) {
-                dead.append(fd)
-            }
-        }
-        if !dead.isEmpty {
-            sseLock.lock()
-            sseClients.removeAll { dead.contains($0) }
-            sseLock.unlock()
-            for fd in dead { Darwin.close(fd) }
+        sseQueue.async { [weak self] in
+            self?.sendToSseClients(payload)
         }
     }
 
-    private func handleSseClient(_ fd: Int32) {
-        // Broadcasts write to every client from one thread: a stalled client must fail fast.
-        Self.setSendTimeout(fd, seconds: Self.sseSendTimeoutSeconds)
-        sseLock.lock()
-        let tooMany = sseClients.count >= 16
-        if !tooMany { sseClients.append(fd) }
-        sseLock.unlock()
+    /// sseQueue only. A subscriber that cannot take the bytes within sseSendTimeoutSeconds is dropped.
+    private func sendToSseClients(_ payload: Data) {
+        for fd in sseClients where !sendAll(fd, payload) {
+            dropSseClient(fd)
+        }
+    }
 
+    /// sseQueue only. Forgets `fd`; cancelling its read source closes the socket.
+    private func dropSseClient(_ fd: Int32) {
+        sseClients.removeAll { $0 == fd }
+        if let source = sseReadSources.removeValue(forKey: fd) {
+            source.cancel()
+        } else {
+            Darwin.close(fd)
+        }
+    }
+
+    /// Takes over `fd` as an SSE subscriber. Returns true when the stream now owns the socket (it is
+    /// closed when the subscriber goes away), false when the caller still owns it and must close it.
+    private func handleSseClient(_ fd: Int32) -> Bool {
+        // Events go to every client from one queue: a stalled client must fail fast.
+        Self.setSendTimeout(fd, seconds: Self.sseSendTimeoutSeconds)
+        let tooMany = sseQueue.sync { sseClients.count >= Self.maxSseClients }
         if tooMany {
             sendJSON(fd, status: "503 Service Unavailable", body: Data("{\"ok\":false,\"error\":\"too_many_sse_clients\"}".utf8), method: "GET")
-            return
+            return false
         }
 
+        // Not registered yet, so nothing else writes to fd while the header and first status go out.
         let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache, no-transform\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n"
-        guard sendAll(fd, Data(hdr.utf8)) else {
-            sseLock.lock()
-            sseClients.removeAll { $0 == fd }
-            sseLock.unlock()
-            return
-        }
-
+        guard sendAll(fd, Data(hdr.utf8)) else { return false }
         if let initial = sseInitialStatusProvider?() {
             let line = initial.replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: " ")
-            _ = sendAll(fd, Data("event: status\ndata: \(line)\n\n".utf8))
+            guard sendAll(fd, Data("event: status\ndata: \(line)\n\n".utf8)) else { return false }
         }
 
-        let ping = Data(": ping\n\n".utf8)
-        while running {
-            for _ in 0..<20 {
-                if !running { break }
-                usleep(1_000_000)
+        return sseQueue.sync { () -> Bool in
+            // Re-checked here: other subscribers may have registered while this one was set up.
+            guard running, sseClients.count < Self.maxSseClients else { return false }
+            sseClients.append(fd)
+            let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: sseQueue)
+            source.setEventHandler { [weak self] in
+                // Subscribers send nothing after the request, so readable means EOF or an error;
+                // anything else they send is drained and ignored.
+                var scratch = [UInt8](repeating: 0, count: 512)
+                let n = Darwin.recv(fd, &scratch, scratch.count, MSG_DONTWAIT)
+                if n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                    self?.dropSseClient(fd)
+                }
             }
-            sseLock.lock()
-            let stillActive = sseClients.contains(fd)
-            sseLock.unlock()
-            if !stillActive || !running { break }
-            if !sendAll(fd, ping) { break }
+            source.setCancelHandler { Darwin.close(fd) }
+            sseReadSources[fd] = source
+            source.resume()
+            startSsePingTimerIfNeeded()
+            return true
         }
+    }
 
-        sseLock.lock()
-        sseClients.removeAll { $0 == fd }
-        sseLock.unlock()
+    /// sseQueue only. One timer keeps every SSE connection alive through proxies and idle timeouts.
+    private func startSsePingTimerIfNeeded() {
+        guard ssePingTimer == nil else { return }
+        let ping = Data(": ping\n\n".utf8)
+        let timer = DispatchSource.makeTimerSource(queue: sseQueue)
+        timer.schedule(deadline: .now() + .seconds(Self.ssePingSeconds), repeating: .seconds(Self.ssePingSeconds))
+        timer.setEventHandler { [weak self] in
+            self?.sendToSseClients(ping)
+        }
+        ssePingTimer = timer
+        timer.resume()
     }
 
     private func handleClient(_ fd: Int32, remoteIP: String, isLoopback: Bool) {
-        defer { Darwin.close(fd) }
+        // An SSE subscription takes the socket over (handleSseClient); everything else closes it here.
+        var handedOff = false
+        defer { if !handedOff { Darwin.close(fd) } }
         var noSigPipe: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
         var tv = timeval(tv_sec: 5, tv_usec: 0)
@@ -969,7 +1010,7 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
                     sendJSON(fd, status: "503 Service Unavailable", body: Data("{\"ok\":false,\"error\":\"agent_mcp_disabled\"}".utf8), method: method)
                     return
                 }
-                handleSseClient(fd)
+                handedOff = handleSseClient(fd)
                 return
             }
             let (code, ctype, respBody, extra) = handler(method, routeKey, reqBody)
@@ -2318,7 +2359,7 @@ final class BeamViewModel: ObservableObject {
         }
         refreshInFlight = true
         let currentClient = self.client
-        DispatchQueue.global(qos: .userInitiated).async {
+        SonosUPnPClient.pollQueue.async {
             let mac = MacAudioHelper.inspect()
             let box = SonosPollBox()
 
@@ -2340,11 +2381,11 @@ final class BeamViewModel: ObservableObject {
                 }
 
                 // Execute SOAP queries in parallel (drops full-poll latency from ~350 ms to <40 ms)
-                let q = DispatchQueue.global(qos: .userInitiated)
+                let q = SonosUPnPClient.pollQueryQueue
                 let group = DispatchGroup()
                 func query(_ work: @escaping () -> Void) {
                     group.enter()
-                    q.async {
+                    q.addOperation {
                         defer { group.leave() }
                         work()
                     }
@@ -2536,9 +2577,8 @@ final class BeamViewModel: ObservableObject {
         if !force && key == lastSseBroadcastKey { return }
         lastSseBroadcastKey = key
         let json = srv.buildSseStatusJSON()
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            self?.streamServer.broadcastSseEvent("status", jsonData: json)
-        }
+        // Returns at once: the writes run on the stream server's own SSE queue.
+        streamServer.broadcastSseEvent("status", jsonData: json)
     }
 
     func setAgentMcpEnabled(_ on: Bool) {
