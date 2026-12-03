@@ -1642,20 +1642,19 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
         if (e.Mode == PowerModes.Suspend && AutoMuteOnSleep && Online && !Muted && !IsLocalOutputVolumeActive)
         {
             _mutedBySleep = true;
-            // Non-blocking fire-and-forget so SystemEvents message window thread never stalls
-            _ = Task.Run(async () =>
+            // Wait (bounded) for the mute: returning at once lets Windows suspend before the
+            // request leaves the machine. The SOAP call times out at 800 ms and the wait is capped
+            // at 1.5 s, well inside the time Windows grants a suspend notification.
+            try
             {
-                try
-                {
-                    await Client.SoapAsync(
-                        "/MediaRenderer/RenderingControl/Control",
-                        "RenderingControl",
-                        "SetMute",
-                        "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>1</DesiredMute>",
-                        800).ConfigureAwait(false);
-                }
-                catch { }
-            });
+                Task.Run(() => Client.SoapAsync(
+                    "/MediaRenderer/RenderingControl/Control",
+                    "RenderingControl",
+                    "SetMute",
+                    "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>1</DesiredMute>",
+                    800)).Wait(1500);
+            }
+            catch { }
         }
         else if (e.Mode == PowerModes.Resume)
         {
