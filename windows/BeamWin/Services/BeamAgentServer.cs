@@ -491,15 +491,15 @@ public sealed class BeamAgentServer
         }
     }
 
+    /// <summary>Agents may set BeamLink / Android mix gain up to unity; above that only the user (UI, CLI).</summary>
+    private const int AgentMaxGainPercent = 100;
+
     /// <summary>
     /// Agent volume ceiling: agent_max_volume for the speaker, and the lower of that and
     /// agent_max_local_volume for headphones / PC speakers (target local). Agents have no
     /// override: a caller-set flag is self-certification, so only the user raises the ceiling
     /// (Hardware tab or config.json). Turning the volume down is always allowed.
     /// </summary>
-    /// <summary>Agents may set BeamLink / Android mix gain up to unity; above that only the user (UI, CLI).</summary>
-    private const int AgentMaxGainPercent = 100;
-
     internal static int AgentVolumeCeiling(BeamConfigData cfg, bool local)
     {
         int beamCap = Math.Clamp(cfg.AgentMaxVolume, 10, 100);
@@ -1737,7 +1737,7 @@ public sealed class BeamAgentServer
         {
             var snap = !string.IsNullOrWhiteSpace(client.Ip) ? await client.PollSnapshotAsync(full: true).ConfigureAwait(false) : new BeamStateSnapshot();
             var audio = WindowsAudioHelper.Inspect(false);
-            return (true, new { ok = true, standalone = true, tray_running = false, sonos = snap, host_audio = audio, hint = "Launch BeamWin.exe --tray for BeamLink, Android audio, SSE events, and live Chime/TTS." });
+            return (true, new { ok = true, standalone = true, tray_running = false, untrusted_text = LanText.AgentNote, sonos = snap, host_audio = audio, hint = "Launch BeamWin.exe --tray for BeamLink, Android audio, SSE events, and live Chime/TTS." });
         }
         if (name == "beam_volume" && !string.IsNullOrWhiteSpace(client.Ip))
         {
