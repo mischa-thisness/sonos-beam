@@ -7,6 +7,7 @@ Run with:  python -m unittest discover -s tests
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import tempfile
@@ -114,6 +115,8 @@ class McpScriptSafety(PythonWriterSafety, unittest.TestCase):
 
     def test_discover_pin_reports_when_config_cannot_be_saved(self):
         self.write(BROKEN)
+        # The documentation address stands in for a LAN subnet of this computer (SEC-14 set_ip check).
+        self.mod._local_ipv4_networks = lambda: (ipaddress.IPv4Network("192.0.2.0/24"),)
         self.mod.sonos_get = lambda ip, path, *a, **k: (
             "<root><device><manufacturer>Sonos</manufacturer><roomName>Den</roomName>"
             "<modelName>Sonos Beam</modelName><UDN>uuid:RINCON_000E58A1B2C301400</UDN></device></root>")

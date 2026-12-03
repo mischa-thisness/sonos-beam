@@ -402,9 +402,12 @@ public sealed class BeamAgentServer
 
             case "beam_discover":
             {
-                var setIp = GetString(args, "set_ip");
+                var setIp = GetString(args, "set_ip")?.Trim();
                 if (!string.IsNullOrWhiteSpace(setIp))
                 {
+                    var ipProblem = SonosDiscovery.SpeakerIpProblem(setIp);
+                    if (ipProblem != null)
+                        return (false, new { ok = false, error = "invalid_set_ip", ip = setIp, hint = ipProblem });
                     var info = await SonosDiscovery.FetchDeviceInfoAsync(setIp, 2000).ConfigureAwait(false);
                     if (info == null)
                         return (false, new { ok = false, error = "no_sonos_at_ip", ip = setIp, hint = "Verify speaker power, LAN subnet, and port 1400 reachability." });
@@ -1377,7 +1380,7 @@ public sealed class BeamAgentServer
                 new JsonObject
                 {
                     ["pin"] = Prop("boolean", "true: pin the best-ranked speaker found, replacing the configured one. false: list only. Omitted: only the configured speaker is followed to a new IP (the best match is pinned on first run)."),
-                    ["set_ip"] = Prop("string", "Optional IPv4 address to verify and pin directly.")
+                    ["set_ip"] = Prop("string", "IPv4 address of a speaker to verify and pin directly: private (10/8, 172.16/12, 192.168/16), link-local or on this computer's LAN subnet. Host names are refused.")
                 },
                 null, readOnly: false, idempotent: true, openWorld: true),
 

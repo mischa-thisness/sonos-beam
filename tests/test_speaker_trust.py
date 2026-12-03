@@ -7,6 +7,7 @@ Run with:  python -m unittest discover -s tests
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import tempfile
 import unittest
@@ -74,6 +75,52 @@ class McpReadCapped(ReadCappedMixin, unittest.TestCase):
 
 
 class CliReadCapped(ReadCappedMixin, unittest.TestCase):
+    KIND = "cli"
+
+
+class SpeakerIpMixin:
+    KIND = ""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.mod = bt.load_script(self.KIND, Path(self._tmp.name) / "config.json")
+        self.mod._local_ipv4_networks = lambda: (ipaddress.IPv4Network("198.51.100.0/24"),)
+
+    def test_private_and_link_local_literals_are_accepted(self):
+        for ip in ("10.1.2.3", "172.16.0.9", "172.31.255.1", "192.168.1.20", "169.254.10.10", " 192.168.1.20 "):
+            self.assertIsNone(self.mod.speaker_ip_problem(ip), ip)
+
+    def test_address_on_a_local_subnet_is_accepted(self):
+        self.assertIsNone(self.mod.speaker_ip_problem("198.51.100.77"))
+
+    def test_host_names_and_malformed_addresses_are_refused(self):
+        for ip in ("", "sonos.example.com", "localhost", "192.168.1", "192.168.1.256", "1e3.0.0.1",
+                   "192.168.1.20:1400", "0x0a.0.0.1", "::1", "192.168.1.20/24"):
+            self.assertEqual(self.mod.speaker_ip_problem(ip), self.mod.SPEAKER_IP_FORMAT_PROBLEM, ip)
+
+    def test_public_loopback_and_off_subnet_addresses_are_refused(self):
+        for ip in ("203.0.113.5", "127.0.0.1", "172.32.0.1", "0.0.0.0", "224.0.0.251", "255.255.255.255"):
+            self.assertEqual(self.mod.speaker_ip_problem(ip), self.mod.SPEAKER_IP_NOT_LOCAL_PROBLEM, ip)
+
+
+class McpSpeakerIp(SpeakerIpMixin, unittest.TestCase):
+    KIND = "mcp"
+
+    def test_set_ip_outside_the_lan_is_refused_without_a_request(self):
+        path = Path(self._tmp.name) / "config.json"
+        path.write_text(json.dumps({"agent_mcp_enabled": True}), encoding="utf-8")
+        requested = []
+        self.mod.sonos_get = lambda ip, *a, **k: requested.append(ip)
+        ok, result = self.mod.execute_standalone_tool("beam_discover", {"set_ip": "attacker.example.com"},
+                                                      cfg={"agent_mcp_enabled": True})
+        self.assertFalse(ok)
+        self.assertEqual(result["error"], "invalid_set_ip")
+        self.assertEqual(requested, [])
+        self.assertNotIn("beam_ip", json.loads(path.read_text(encoding="utf-8")))
+
+
+class CliSpeakerIp(SpeakerIpMixin, unittest.TestCase):
     KIND = "cli"
 
 

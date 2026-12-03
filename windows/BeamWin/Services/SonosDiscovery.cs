@@ -70,6 +70,39 @@ public static class SonosDiscovery
         }
     }
 
+    public const string SpeakerIpFormatProblem =
+        "set_ip must be an IPv4 address such as 192.168.1.20 (host names are not accepted).";
+    public const string SpeakerIpNotLocalProblem =
+        "set_ip must be a speaker on the local network: a private (10/8, 172.16/12, 192.168/16) or link-local address, or one on this computer's LAN subnet.";
+
+    /// <summary>
+    /// Null when <paramref name="ip"/> may be pinned as the speaker by an agent or the CLI, otherwise
+    /// the reason. Accepted: an IPv4 literal (no host names) that is private (RFC 1918) or link-local,
+    /// or inside the subnet of an active LAN interface. Keeps set_ip from pointing SOAP commands and
+    /// media URLs at an arbitrary host. Mirrors speaker_ip_problem in mcp/sonos_beam_mcp.py and
+    /// macos/cli/sonos-beam, and BeamAgentServer.speakerIPProblem in Swift.
+    /// </summary>
+    public static string? SpeakerIpProblem(string? ip) => SpeakerIpProblem(ip,
+        GetActiveLanInterfaces().Select(i => (i.LocalIp, i.Mask)));
+
+    public static string? SpeakerIpProblem(string? ip, IEnumerable<(IPAddress LocalIp, IPAddress Mask)> lanSubnets)
+    {
+        var parts = (ip ?? "").Trim().Split('.');
+        if (parts.Length != 4 || parts.Any(p => p.Length is 0 or > 3 || !p.All(char.IsAsciiDigit) || int.Parse(p) > 255))
+            return SpeakerIpFormatProblem;
+        var b = parts.Select(byte.Parse).ToArray();
+        if (b[0] == 10 || (b[0] == 172 && b[1] >= 16 && b[1] <= 31) || (b[0] == 192 && b[1] == 168) || (b[0] == 169 && b[1] == 254))
+            return null;
+        uint v = ((uint)b[0] << 24) | ((uint)b[1] << 16) | ((uint)b[2] << 8) | b[3];
+        foreach (var (localIp, mask) in lanSubnets)
+        {
+            if (localIp.AddressFamily != AddressFamily.InterNetwork || mask.AddressFamily != AddressFamily.InterNetwork) continue;
+            uint m = IpToUint(mask);
+            if (m != 0 && (IpToUint(localIp) & m) == (v & m)) return null;
+        }
+        return SpeakerIpNotLocalProblem;
+    }
+
     /// <summary>
     /// Which discovered speaker may be written into config.json, or null to leave config alone.
     /// <paramref name="pin"/> true (explicit agent request): the best-ranked speaker. false: none

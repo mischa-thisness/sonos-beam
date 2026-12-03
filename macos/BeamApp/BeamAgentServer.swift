@@ -1,5 +1,6 @@
 import AppKit
 import CryptoKit
+import Darwin
 import Foundation
 
 // MARK: - Embedded AI Agent & Model Context Protocol (MCP) Server for macOS Beam.app (:18420)
@@ -763,6 +764,9 @@ final class BeamAgentServer: @unchecked Sendable {
     private func executeDiscover(_ args: [String: Any]) -> (Bool, [String: Any]) {
         guard let vm = vm else { return (false, ["ok": false, "error": "unavailable"]) }
         if let setIp = (args["set_ip"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !setIp.isEmpty {
+            if let problem = Self.speakerIPProblem(setIp) {
+                return (false, ["ok": false, "error": "invalid_set_ip", "ip": setIp, "hint": problem])
+            }
             let probe = SonosUPnPClient(ip: setIp, iface: "en8", rincon: "")
             guard let zp = try? probe.get(path: "/status/zp") else {
                 return (false, ["ok": false, "error": "no_sonos_at_ip", "ip": setIp, "hint": "Verify Sonos speaker power and port 1400 reachability."])
@@ -1606,7 +1610,7 @@ final class BeamAgentServer: @unchecked Sendable {
                  description: "Scan the local LAN via SSDP and TCP :1400 for Sonos speakers, or pin a speaker manually via set_ip.",
                  properties: [
                      "pin": prop("boolean", "true: pin the best-ranked speaker found, replacing the configured one. false: list only. Omitted: only the configured speaker is followed to a new IP (the best match is pinned on first run)."),
-                     "set_ip": prop("string", "Optional IPv4 address to verify and pin directly."),
+                     "set_ip": prop("string", "IPv4 address of a speaker to verify and pin directly: private (10/8, 172.16/12, 192.168/16), link-local or on this computer's LAN subnet. Host names are refused."),
                  ], openWorld: true),
         makeTool("beam_volume", title: "Control Volume & Mute",
                  description: "Get, set, step (+/- delta), smoothly ramp volume, or mute/unmute/toggle. Supports 'active' (context-aware), 'beam' (Sonos), or 'local' (Headphones/Mac Speakers). Raising the volume is capped at agent_max_volume (and agent_max_local_volume for 'local'); agents cannot override the cap.",
@@ -1749,6 +1753,41 @@ final class BeamAgentServer: @unchecked Sendable {
         else { value = nil }
         guard let v = value, (-argIntLimit...argIntLimit).contains(v) else { return nil }
         return v
+    }
+
+    /// nil when `ip` may be pinned as the speaker by an agent, otherwise the reason. Accepted: an IPv4
+    /// literal (no host names) that is private (RFC 1918) or link-local, or inside the subnet of an
+    /// active non-loopback interface. Keeps set_ip from pointing SOAP commands and media URLs at an
+    /// arbitrary host. Mirrors SonosDiscovery.SpeakerIpProblem (C#) and speaker_ip_problem (Python).
+    static func speakerIPProblem(_ ip: String) -> String? {
+        let formatProblem = "set_ip must be an IPv4 address such as 192.168.1.20 (host names are not accepted)."
+        let parts = ip.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4, parts.allSatisfy({ (1...3).contains($0.count) && $0.allSatisfy({ $0.isASCII && $0.isNumber }) }) else {
+            return formatProblem
+        }
+        let octets = parts.compactMap { UInt32($0) }
+        guard octets.count == 4, octets.allSatisfy({ $0 <= 255 }) else { return formatProblem }
+        let v = (octets[0] << 24) | (octets[1] << 16) | (octets[2] << 8) | octets[3]
+        let a = octets[0], b = octets[1]
+        if a == 10 || (a == 172 && (16...31).contains(b)) || (a == 192 && b == 168) || (a == 169 && b == 254) {
+            return nil
+        }
+        var head: UnsafeMutablePointer<ifaddrs>?
+        if getifaddrs(&head) == 0, let first = head {
+            defer { freeifaddrs(head) }
+            var cur: UnsafeMutablePointer<ifaddrs>? = first
+            while let p = cur {
+                let ifa = p.pointee
+                cur = ifa.ifa_next
+                guard (ifa.ifa_flags & UInt32(IFF_UP)) != 0, (ifa.ifa_flags & UInt32(IFF_LOOPBACK)) == 0,
+                      let addr = ifa.ifa_addr, addr.pointee.sa_family == sa_family_t(AF_INET),
+                      let mask = ifa.ifa_netmask else { continue }
+                let local = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt32(bigEndian: $0.pointee.sin_addr.s_addr) }
+                let m = mask.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt32(bigEndian: $0.pointee.sin_addr.s_addr) }
+                if m != 0 && (local & m) == (v & m) { return nil }
+            }
+        }
+        return "set_ip must be a speaker on the local network: a private (10/8, 172.16/12, 192.168/16) or link-local address, or one on this Mac's LAN subnet."
     }
 
     private static func boolArg(_ args: [String: Any], _ key: String) -> Bool? {

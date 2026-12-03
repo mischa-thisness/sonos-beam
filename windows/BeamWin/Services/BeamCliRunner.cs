@@ -243,6 +243,12 @@ public static class BeamCliRunner
                 Console.Error.WriteLine("Usage: --set-ip <beam_ip>");
                 return 2;
             }
+            var ipProblem = SonosDiscovery.SpeakerIpProblem(arg1.Trim());
+            if (ipProblem != null)
+            {
+                Console.Error.WriteLine(ipProblem.Replace("set_ip", "--set-ip"));
+                return 2;
+            }
             var info = await SonosDiscovery.FetchDeviceInfoAsync(arg1.Trim(), 2000);
             if (info == null)
             {

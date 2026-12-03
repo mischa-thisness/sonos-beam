@@ -854,6 +854,39 @@ def select_speaker(speakers: list[dict], configured_rincon: str | None = None,
     return speakers[0]
 
 
+SPEAKER_IP_FORMAT_PROBLEM = "set-ip must be an IPv4 address such as 192.168.1.20 (host names are not accepted)."
+SPEAKER_IP_NOT_LOCAL_PROBLEM = ("set-ip must be a speaker on the local network: a private (10/8, 172.16/12, 192.168/16) "
+                                "or link-local address, or one on this computer's LAN subnet.")
+
+
+def speaker_ip_problem(ip: str) -> str | None:
+    """
+    None when `ip` may be pinned as the speaker, otherwise the reason: an IPv4 literal (no host names)
+    that is private (RFC 1918) or link-local, or inside a LAN subnet of this computer. Keeps set-ip from
+    pointing SOAP commands and media URLs at an arbitrary host. Mirrors SonosDiscovery.SpeakerIpProblem
+    (C#), BeamAgentServer.speakerIPProblem (Swift) and speaker_ip_problem in mcp/sonos_beam_mcp.py.
+    """
+    text = (ip or "").strip()
+    if not re.fullmatch(r"[0-9]{1,3}(\.[0-9]{1,3}){3}", text):
+        return SPEAKER_IP_FORMAT_PROBLEM
+    try:
+        addr = ipaddress.IPv4Address(".".join(str(int(p)) for p in text.split(".")))
+    except ValueError:
+        return SPEAKER_IP_FORMAT_PROBLEM
+    if any(addr in net for net in _PINNABLE_NETWORKS):
+        return None
+    if any(addr in net for net in _local_ipv4_networks()):
+        return None
+    return SPEAKER_IP_NOT_LOCAL_PROBLEM
+
+
+_PINNABLE_NETWORKS = tuple(ipaddress.IPv4Network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"))
+
+
+def _local_ipv4_networks() -> tuple[ipaddress.IPv4Network, ...]:
+    return tuple(net for _, _, net in _lan_networks())
+
+
 def resolve_beam(explicit_ip: str | None = None, allow_scan: bool = True) -> dict | None:
     cfg = load_config()
     if explicit_ip:
@@ -1483,7 +1516,11 @@ def main():
         return
 
     if cmd == "set-ip":
-        info = resolve_beam(explicit_ip=args.beam_ip)
+        ip_problem = speaker_ip_problem(args.beam_ip)
+        if ip_problem:
+            emit({"ok": False, "error": ip_problem}, [f"✗ {ip_problem}"])
+            sys.exit(2)
+        info = resolve_beam(explicit_ip=args.beam_ip.strip())
         if not info:
             emit({"ok": False, "error": f"No Sonos speaker reachable at {args.beam_ip}:1400"},
                  [f"✗ No Sonos speaker reachable at http://{args.beam_ip}:1400"])

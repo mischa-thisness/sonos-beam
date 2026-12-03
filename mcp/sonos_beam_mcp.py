@@ -655,6 +655,41 @@ def discover_sonos_ssdp(timeout: float = 1.8) -> List[Dict[str, Any]]:
     return results
 
 
+SPEAKER_IP_FORMAT_PROBLEM = "set_ip must be an IPv4 address such as 192.168.1.20 (host names are not accepted)."
+SPEAKER_IP_NOT_LOCAL_PROBLEM = ("set_ip must be a speaker on the local network: a private (10/8, 172.16/12, 192.168/16) "
+                                "or link-local address. Beam.app / BeamWin also accept their own LAN subnet.")
+
+
+def speaker_ip_problem(ip: str) -> Optional[str]:
+    """
+    None when `ip` may be pinned as the speaker, otherwise the reason: an IPv4 literal (no host names)
+    that is private (RFC 1918) or link-local, or inside a LAN subnet of this computer. Keeps set_ip from
+    pointing SOAP commands and media URLs at an arbitrary host. Mirrors SonosDiscovery.SpeakerIpProblem
+    (C#) and BeamAgentServer.speakerIPProblem (Swift); unlike them, this server cannot list interfaces
+    portably, so only private and link-local addresses pass.
+    """
+    text = (ip or "").strip()
+    if not re.fullmatch(r"[0-9]{1,3}(\.[0-9]{1,3}){3}", text):
+        return SPEAKER_IP_FORMAT_PROBLEM
+    try:
+        addr = ipaddress.IPv4Address(".".join(str(int(p)) for p in text.split(".")))
+    except ValueError:
+        return SPEAKER_IP_FORMAT_PROBLEM
+    if any(addr in net for net in _PINNABLE_NETWORKS):
+        return None
+    if any(addr in net for net in _local_ipv4_networks()):
+        return None
+    return SPEAKER_IP_NOT_LOCAL_PROBLEM
+
+
+_PINNABLE_NETWORKS = tuple(ipaddress.IPv4Network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"))
+
+
+def _local_ipv4_networks() -> Tuple[ipaddress.IPv4Network, ...]:
+    """LAN subnets of this computer. The standard library cannot list them portably, so none."""
+    return ()
+
+
 def select_discovered_speaker(found: List[Dict[str, Any]], configured_rincon: str = "",
                               configured_ip: str = "", pin: Optional[bool] = None) -> Optional[Dict[str, Any]]:
     """
@@ -728,7 +763,7 @@ def _tool(name: str, title: str, desc: str, props: Dict[str, Any], required: Opt
 
 TOOLS_SPEC = [
     _tool("beam_status", "Get Unified Audio & Sonos Status", "Fetch live Sonos Beam, desktop audio, BeamLink, Android audio, and safety state.", {"refresh": {"type": "boolean"}}, read_only=True),
-    _tool("beam_discover", "Discover or Pin Sonos Beam", "Scan LAN via SSDP for Sonos speakers or pin set_ip. Without pin, only the already configured speaker is followed to a new IP (or the best match is pinned on first run).", {"pin": {"type": "boolean", "description": "true: pin the best-ranked speaker found, replacing the configured one. false: list only."}, "set_ip": {"type": "string"}}, open_world=True),
+    _tool("beam_discover", "Discover or Pin Sonos Beam", "Scan LAN via SSDP for Sonos speakers or pin set_ip. Without pin, only the already configured speaker is followed to a new IP (or the best match is pinned on first run).", {"pin": {"type": "boolean", "description": "true: pin the best-ranked speaker found, replacing the configured one. false: list only."}, "set_ip": {"type": "string", "description": "IPv4 address of a speaker to verify and pin directly: private (10/8, 172.16/12, 192.168/16) or link-local. Host names are refused."}}, open_world=True),
     _tool("beam_volume", "Control Volume & Mute", "Get, set, step, ramp, or mute/unmute volume. Raising the volume is capped at agent_max_volume; agents cannot override the cap.", {
         "action": {"type": "string", "enum": ["get", "set", "step", "ramp", "mute", "unmute", "toggle_mute"]},
         "target": {"type": "string", "enum": ["active", "beam", "local"]},
@@ -864,6 +899,9 @@ def execute_standalone_tool(name: str, args: Dict[str, Any], cfg: Optional[Dict[
     if name == "beam_discover":
         set_ip = str(args.get("set_ip", "")).strip()
         if set_ip:
+            ip_problem = speaker_ip_problem(set_ip)
+            if ip_problem:
+                return False, {"ok": False, "error": "invalid_set_ip", "ip": set_ip, "hint": ip_problem}
             desc = sonos_get(set_ip, "/xml/device_description.xml")
             if not desc or "sonos" not in desc.lower():
                 return False, {"ok": False, "error": "no_sonos_at_ip", "ip": set_ip}

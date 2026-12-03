@@ -14,7 +14,7 @@
 ## MCP Tools (10)
 Every tool except `beam_status` changes state and is annotated `destructiveHint: true`; `beam_discover`, `beam_link` and `beam_android_audio` also carry `openWorldHint: true`. Agent mix gain (`remote_gain`, `gain`) is capped at 100%.
 - `beam_status` (read-only): Unified Sonos + OS audio + BeamLink + Android + safety snapshot
-- `beam_discover`: SSDP + LAN Sonos discovery or manual `set_ip` (without `pin`, only the configured speaker is re-located; `pin: true` switches to the best match, `pin: false` lists only)
+- `beam_discover`: SSDP + LAN Sonos discovery or manual `set_ip` (a private, link-local or local-subnet IPv4 literal; host names are refused) (without `pin`, only the configured speaker is re-located; `pin: true` switches to the best match, `pin: false` lists only)
 - `beam_volume`: Context-aware (`active`/`beam`/`local`) get/set/step/ramp/mute (raising is capped at `agent_max_volume`, default 50%, and `agent_max_local_volume`, default 35%, for `local`; agents cannot override the cap)
 - `beam_eq_and_dsp`: Presets (`flat`/`music`/`cinema`/`night`/`voice`) or batch Bass/Treble/Height/Dialog/Loudness/Night/Speech
 - `beam_audio_route`: Switch desktop output (`beam`/`headphones`/`speakers`/name), Optical TV, keep-alive, ungroup
