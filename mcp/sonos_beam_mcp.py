@@ -958,7 +958,7 @@ def execute_standalone_tool(name: str, args: Dict[str, Any], cfg: Optional[Dict[
     if name == "beam_audio_route" and (optical_tv or ungroup):
         sonos_soap(ip, "/MediaRenderer/AVTransport/Control", "AVTransport", "BecomeCoordinatorOfStandaloneGroup", "<InstanceID>0</InstanceID>")
         if optical_tv and rincon:
-            uri = f"x-sonos-htastream:{rincon}:spdif"
+            uri = xml_escape(f"x-sonos-htastream:{rincon}:spdif")
             sonos_soap(ip, "/MediaRenderer/AVTransport/Control", "AVTransport", "SetAVTransportURI", f"<InstanceID>0</InstanceID><CurrentURI>{uri}</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>")
             sonos_soap(ip, "/MediaRenderer/AVTransport/Control", "AVTransport", "Play", "<InstanceID>0</InstanceID><Speed>1</Speed>")
         return True, {"ok": True, "standalone": True, "optical_tv": optical_tv}

@@ -941,7 +941,7 @@ def beam_switch_to_tv(beam: dict, zero_delay: bool = True, unmute: bool = True, 
             actions.append("ungrouped")
         except Exception:
             pass
-    uri = f"x-sonos-htastream:{rincon}:spdif"
+    uri = _xml_escape(f"x-sonos-htastream:{rincon}:spdif")
     soap_call(
         ip,
         "/MediaRenderer/AVTransport/Control",
@@ -1143,6 +1143,7 @@ def _xml_escape(s: str) -> str:
          .replace("<", "&lt;")
          .replace(">", "&gt;")
          .replace('"', "&quot;")
+         .replace("'", "&apos;")
     )
 
 
@@ -1678,7 +1679,7 @@ def main():
 
     if cmd == "autoplay":
         room_uuid = beam["rincon"] if args.state == "on" else ""
-        soap_call(ip, "/DeviceProperties/Control", "DeviceProperties", "SetAutoplayRoomUUID", f"<RoomUUID>{room_uuid}</RoomUUID><Source>TV</Source>")
+        soap_call(ip, "/DeviceProperties/Control", "DeviceProperties", "SetAutoplayRoomUUID", f"<RoomUUID>{_xml_escape(room_uuid)}</RoomUUID><Source>TV</Source>")
         emit({"tv_autoplay": args.state == "on"}, [f"Sonos {beam['room']} TV Autoplay -> {args.state.upper()}"])
         return
 
@@ -1691,9 +1692,10 @@ def main():
         za = soap_call(ip, "/DeviceProperties/Control", "DeviceProperties", "GetZoneAttributes")
         icon = za.get("CurrentIcon", "x-rincon-roomicon:living")
         cfg_val = za.get("CurrentConfiguration", "1")
-        safe_name = args.new_name.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        safe_name = _xml_escape(args.new_name)
         soap_call(ip, "/DeviceProperties/Control", "DeviceProperties", "SetZoneAttributes",
-                  f"<DesiredZoneName>{safe_name}</DesiredZoneName><DesiredIcon>{icon}</DesiredIcon><DesiredConfiguration>{cfg_val}</DesiredConfiguration>")
+                  f"<DesiredZoneName>{safe_name}</DesiredZoneName><DesiredIcon>{_xml_escape(icon)}</DesiredIcon>"
+                  f"<DesiredConfiguration>{_xml_escape(cfg_val)}</DesiredConfiguration>")
         update_config({"beam_room": args.new_name})
         emit({"room": args.new_name}, [f"✓ Renamed Sonos Beam -> {args.new_name}"])
         return
@@ -1768,9 +1770,12 @@ def main():
         return
 
     if cmd == "sleep":
-        dur = "" if args.duration.lower() == "off" else args.duration
+        dur = "" if args.duration.strip().lower() == "off" else args.duration.strip()
+        if dur and not re.fullmatch(r"[0-9]{1,2}:[0-5][0-9]:[0-5][0-9]", dur):
+            emit({"ok": False, "error": "duration must be off or HH:MM:SS"}, ["✗ Usage: sonos-beam sleep <off|HH:MM:SS>"])
+            sys.exit(2)
         soap_call(ip, "/MediaRenderer/AVTransport/Control", "AVTransport", "ConfigureSleepTimer",
-                  f"<InstanceID>0</InstanceID><NewSleepTimerDuration>{dur}</NewSleepTimerDuration>")
+                  f"<InstanceID>0</InstanceID><NewSleepTimerDuration>{_xml_escape(dur)}</NewSleepTimerDuration>")
         emit({"sleep_timer": dur or "off"}, [f"Sonos {beam['room']} Sleep Timer -> {dur or 'OFF'}"])
         return
 

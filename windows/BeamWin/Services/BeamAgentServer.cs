@@ -794,7 +794,7 @@ public sealed class BeamAgentServer
             if (!string.IsNullOrWhiteSpace(_vm.Client.Rincon))
             {
                 await _vm.Client.SoapAsync("/MediaRenderer/AVTransport/Control", "AVTransport", "BecomeCoordinatorOfStandaloneGroup", "<InstanceID>0</InstanceID>").ConfigureAwait(false);
-                var uri = $"x-sonos-htastream:{_vm.Client.Rincon}:spdif";
+                var uri = SonosUpnpClient.OpticalUri(_vm.Client.Rincon);
                 await _vm.Client.SoapAsync("/MediaRenderer/AVTransport/Control", "AVTransport", "SetAVTransportURI",
                     $"<InstanceID>0</InstanceID><CurrentURI>{uri}</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>").ConfigureAwait(false);
                 await _vm.Client.SoapAsync("/MediaRenderer/AVTransport/Control", "AVTransport", "Play",
@@ -1025,7 +1025,7 @@ public sealed class BeamAgentServer
         {
             string uuid = autoplay.Value ? _vm.Client.Rincon : "";
             await _vm.Client.SoapAsync("/DeviceProperties/Control", "DeviceProperties", "SetAutoplayRoomUUID",
-                $"<RoomUUID>{uuid}</RoomUUID><Source>TV</Source>").ConfigureAwait(false);
+                $"<RoomUUID>{SonosUpnpClient.XmlEscape(uuid)}</RoomUUID><Source>TV</Source>").ConfigureAwait(false);
             applied["tv_autoplay"] = autoplay.Value;
         }
         var sleep = GetString(args, "sleep_timer");

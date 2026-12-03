@@ -294,11 +294,23 @@ public sealed class SonosUpnpClient
         return snap;
     }
 
-    public static string XmlEscape(string s) =>
-        s.Replace("&", "&amp;")
+    /// <summary>
+    /// Escapes a value for a SOAP or DIDL body. Every value interpolated into a SOAP body goes
+    /// through this, including the speaker's RINCON, which comes from the LAN or config.json.
+    /// </summary>
+    public static string XmlEscape(string? s) =>
+        (s ?? "").Replace("&", "&amp;")
          .Replace("<", "&lt;")
          .Replace(">", "&gt;")
-         .Replace("\"", "&quot;");
+         .Replace("\"", "&quot;")
+         .Replace("'", "&apos;");
+
+    /// <summary>The optical (TV) input URI of the speaker <paramref name="rincon"/>, already XML-escaped for a SOAP body.</summary>
+    public static string OpticalUri(string? rincon) => XmlEscape($"x-sonos-htastream:{rincon}:spdif");
+
+    /// <summary>True for a Sonos sleep-timer duration (H:MM:SS or HH:MM:SS).</summary>
+    public static bool IsSleepDuration(string? s) =>
+        s != null && System.Text.RegularExpressions.Regex.IsMatch(s, "^[0-9]{1,2}:[0-5][0-9]:[0-5][0-9]$");
 
     public static string? XmlTag(string tag, string xml)
     {

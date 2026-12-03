@@ -1054,7 +1054,7 @@ final class BeamAgentServer: @unchecked Sendable {
             }
             if !client.rincon.isEmpty {
                 _ = try? client.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "BecomeCoordinatorOfStandaloneGroup", body: "<InstanceID>0</InstanceID>")
-                let uri = "x-sonos-htastream:\(client.rincon):spdif"
+                let uri = SonosUPnPClient.opticalURI(client.rincon)
                 _ = try? client.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "SetAVTransportURI",
                                      body: "<InstanceID>0</InstanceID><CurrentURI>\(uri)</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>")
                 _ = try? client.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "Play", body: "<InstanceID>0</InstanceID><Speed>1</Speed>")
@@ -1251,7 +1251,7 @@ final class BeamAgentServer: @unchecked Sendable {
         }
         if let ap = Self.boolArg(args, "tv_autoplay"), hasSpeaker {
             let uuid = ap ? client.rincon : ""
-            _ = try? client.soap(path: "/DeviceProperties/Control", service: "DeviceProperties", action: "SetAutoplayRoomUUID", body: "<RoomUUID>\(uuid)</RoomUUID><Source>TV</Source>")
+            _ = try? client.soap(path: "/DeviceProperties/Control", service: "DeviceProperties", action: "SetAutoplayRoomUUID", body: "<RoomUUID>\(SonosUPnPClient.xmlEscape(uuid))</RoomUUID><Source>TV</Source>")
             applied["tv_autoplay"] = ap
         }
         if let sleep = args["sleep_timer"] as? String, hasSpeaker {

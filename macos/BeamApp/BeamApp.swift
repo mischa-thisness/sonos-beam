@@ -151,11 +151,19 @@ final class SonosUPnPClient: @unchecked Sendable {
         try sendHTTP(method: "GET", path: path, headers: [], body: nil)
     }
 
+    /// Escapes a value for a SOAP or DIDL body. Every value interpolated into a SOAP body goes
+    /// through this, including the speaker's RINCON, which comes from the LAN or config.json.
     static func xmlEscape(_ s: String) -> String {
         s.replacingOccurrences(of: "&", with: "&amp;")
          .replacingOccurrences(of: "<", with: "&lt;")
          .replacingOccurrences(of: ">", with: "&gt;")
          .replacingOccurrences(of: "\"", with: "&quot;")
+         .replacingOccurrences(of: "'", with: "&apos;")
+    }
+
+    /// The optical (TV) input URI of the speaker `rincon`, already XML-escaped for a SOAP body.
+    static func opticalURI(_ rincon: String) -> String {
+        xmlEscape("x-sonos-htastream:\(rincon):spdif")
     }
 
     static func xmlTag(_ tag: String, in xml: String) -> String? {
@@ -2561,7 +2569,7 @@ final class BeamViewModel: ObservableObject {
         isPushActive = false
         pushStatusNote = "Returned to Optical TV"
         sendAsync { [weak self] c in
-            let uri = "x-sonos-htastream:\(c.rincon):spdif"
+            let uri = SonosUPnPClient.opticalURI(c.rincon)
             _ = try? c.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "SetAVTransportURI",
                             body: "<InstanceID>0</InstanceID><CurrentURI>\(uri)</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>")
             _ = try? c.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "Play",
@@ -2616,7 +2624,7 @@ final class BeamViewModel: ObservableObject {
         sendAsync { c in
             let uuid = on ? c.rincon : ""
             _ = try? c.soap(path: "/DeviceProperties/Control", service: "DeviceProperties", action: "SetAutoplayRoomUUID",
-                            body: "<RoomUUID>\(uuid)</RoomUUID><Source>TV</Source>")
+                            body: "<RoomUUID>\(SonosUPnPClient.xmlEscape(uuid))</RoomUUID><Source>TV</Source>")
         }
     }
 
@@ -2625,7 +2633,7 @@ final class BeamViewModel: ObservableObject {
         lastUserAdjust = Date()
         sendAsync { c in
             _ = try? c.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "ConfigureSleepTimer",
-                            body: "<InstanceID>0</InstanceID><NewSleepTimerDuration>\(duration)</NewSleepTimerDuration>")
+                            body: "<InstanceID>0</InstanceID><NewSleepTimerDuration>\(SonosUPnPClient.xmlEscape(duration))</NewSleepTimerDuration>")
         }
     }
 

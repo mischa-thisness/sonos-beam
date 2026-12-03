@@ -46,6 +46,7 @@ object SonosXmlParser {
         .replace("<", "&lt;")
         .replace(">", "&gt;")
         .replace("\"", "&quot;")
+        .replace("'", "&apos;")
 
     fun decodeHTAudioIn(code: Int): String = when (code) {
         0 -> "No Signal"

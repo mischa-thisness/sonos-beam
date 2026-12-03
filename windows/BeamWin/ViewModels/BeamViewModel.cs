@@ -2129,7 +2129,7 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
         StreamServer.RevokeAllMedia();
         IsPushActive = false;
         PushStatusNote = "Returned to Optical TV";
-        var uri = $"x-sonos-htastream:{Client.Rincon}:spdif";
+        var uri = SonosUpnpClient.OpticalUri(Client.Rincon);
         _ = Task.Run(async () =>
         {
             await SendSoapSafe("/MediaRenderer/AVTransport/Control", "AVTransport", "SetAVTransportURI",
@@ -2169,7 +2169,7 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
     private void SendTvAutoplay(bool on)
     {
         _lastUserAdjustUtc = DateTime.UtcNow;
-        _ = SendSoapSafe("/DeviceProperties/Control", "DeviceProperties", "SetAutoplayRoomUUID", $"<RoomUUID>{(on ? Client.Rincon : "")}</RoomUUID><Source>TV</Source>");
+        _ = SendSoapSafe("/DeviceProperties/Control", "DeviceProperties", "SetAutoplayRoomUUID", $"<RoomUUID>{SonosUpnpClient.XmlEscape(on ? Client.Rincon : "")}</RoomUUID><Source>TV</Source>");
     }
 
     public void SetSleepTimer(string duration)
@@ -2177,7 +2177,7 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
         _lastUserAdjustUtc = DateTime.UtcNow;
         SleepTimer = duration;
         _ = SendSoapSafe("/MediaRenderer/AVTransport/Control", "AVTransport", "ConfigureSleepTimer",
-            $"<InstanceID>0</InstanceID><NewSleepTimerDuration>{duration}</NewSleepTimerDuration>");
+            $"<InstanceID>0</InstanceID><NewSleepTimerDuration>{SonosUpnpClient.XmlEscape(duration)}</NewSleepTimerDuration>");
     }
 
     public void CommitRename()
@@ -2223,7 +2223,7 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
             }
             if (mode == "tv" && Online)
             {
-                var uri = $"x-sonos-htastream:{Client.Rincon}:spdif";
+                var uri = SonosUpnpClient.OpticalUri(Client.Rincon);
                 await SendSoapSafe("/MediaRenderer/AVTransport/Control", "AVTransport", "SetAVTransportURI",
                     $"<InstanceID>0</InstanceID><CurrentURI>{uri}</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>").ConfigureAwait(false);
                 await SendSoapSafe("/MediaRenderer/AVTransport/Control", "AVTransport", "Play",
@@ -2247,7 +2247,7 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
             LinkEngine.NotifyDefaultOutputChanged();
             if (isSpdif && Online)
             {
-                var uri = $"x-sonos-htastream:{Client.Rincon}:spdif";
+                var uri = SonosUpnpClient.OpticalUri(Client.Rincon);
                 await SendSoapSafe("/MediaRenderer/AVTransport/Control", "AVTransport", "SetAVTransportURI",
                     $"<InstanceID>0</InstanceID><CurrentURI>{uri}</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>").ConfigureAwait(false);
                 await SendSoapSafe("/MediaRenderer/AVTransport/Control", "AVTransport", "Play",

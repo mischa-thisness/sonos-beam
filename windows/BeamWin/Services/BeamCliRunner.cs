@@ -477,7 +477,7 @@ public static class BeamCliRunner
             case "--optical":
             case "--tv":
             {
-                var uri = $"x-sonos-htastream:{client.Rincon}:spdif";
+                var uri = SonosUpnpClient.OpticalUri(client.Rincon);
                 await client.SoapAsync("/MediaRenderer/AVTransport/Control", "AVTransport", "SetAVTransportURI",
                     $"<InstanceID>0</InstanceID><CurrentURI>{uri}</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>");
                 await client.SoapAsync("/MediaRenderer/AVTransport/Control", "AVTransport", "Play",
@@ -509,7 +509,7 @@ public static class BeamCliRunner
                 WindowsAudioHelper.SetDefaultOutputDevice(targetId, unmuteIfSafe: isPhones, pinNonBtMicIfBt: true);
                 if (lower is "beam" or "tv" or "spdif")
                 {
-                    var uri = $"x-sonos-htastream:{client.Rincon}:spdif";
+                    var uri = SonosUpnpClient.OpticalUri(client.Rincon);
                     await client.SoapAsync("/MediaRenderer/AVTransport/Control", "AVTransport", "SetAVTransportURI",
                         $"<InstanceID>0</InstanceID><CurrentURI>{uri}</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>");
                     await client.SoapAsync("/MediaRenderer/AVTransport/Control", "AVTransport", "Play",
@@ -567,7 +567,7 @@ public static class BeamCliRunner
 
                 if (cfg.AutoReturnOptical)
                 {
-                    var tvUri = $"x-sonos-htastream:{client.Rincon}:spdif";
+                    var tvUri = SonosUpnpClient.OpticalUri(client.Rincon);
                     await client.SoapAsync("/MediaRenderer/AVTransport/Control", "AVTransport", "SetAVTransportURI",
                         $"<InstanceID>0</InstanceID><CurrentURI>{tvUri}</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>");
                     await client.SoapAsync("/MediaRenderer/AVTransport/Control", "AVTransport", "Play",
@@ -626,7 +626,7 @@ public static class BeamCliRunner
                 }
                 if (cfg.AutoReturnOptical)
                 {
-                    var tvUri = $"x-sonos-htastream:{client.Rincon}:spdif";
+                    var tvUri = SonosUpnpClient.OpticalUri(client.Rincon);
                     await client.SoapAsync("/MediaRenderer/AVTransport/Control", "AVTransport", "SetAVTransportURI",
                         $"<InstanceID>0</InstanceID><CurrentURI>{tvUri}</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>");
                     await client.SoapAsync("/MediaRenderer/AVTransport/Control", "AVTransport", "Play",
@@ -681,7 +681,7 @@ public static class BeamCliRunner
                 }
                 string uuid = mode == "on" ? client.Rincon : "";
                 await client.SoapAsync("/DeviceProperties/Control", "DeviceProperties", "SetAutoplayRoomUUID",
-                    $"<RoomUUID>{uuid}</RoomUUID><Source>TV</Source>");
+                    $"<RoomUUID>{SonosUpnpClient.XmlEscape(uuid)}</RoomUUID><Source>TV</Source>");
                 Console.WriteLine($"Beam TV Autoplay: {mode.ToUpperInvariant()}");
                 mutated = true;
                 break;
@@ -749,8 +749,13 @@ public static class BeamCliRunner
                     return 2;
                 }
                 string dur = arg1.Equals("off", StringComparison.OrdinalIgnoreCase) ? "" : arg1.Trim();
+                if (dur.Length > 0 && !SonosUpnpClient.IsSleepDuration(dur))
+                {
+                    Console.Error.WriteLine("Usage: --sleep <off|HH:MM:SS>");
+                    return 2;
+                }
                 await client.SoapAsync("/MediaRenderer/AVTransport/Control", "AVTransport", "ConfigureSleepTimer",
-                    $"<InstanceID>0</InstanceID><NewSleepTimerDuration>{dur}</NewSleepTimerDuration>");
+                    $"<InstanceID>0</InstanceID><NewSleepTimerDuration>{SonosUpnpClient.XmlEscape(dur)}</NewSleepTimerDuration>");
                 Console.WriteLine($"Beam Sleep Timer: {(string.IsNullOrEmpty(dur) ? "OFF" : dur)}");
                 mutated = true;
                 break;

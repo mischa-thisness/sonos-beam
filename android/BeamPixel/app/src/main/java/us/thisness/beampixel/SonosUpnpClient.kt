@@ -142,7 +142,7 @@ object SonosUpnpClient {
         }
         if (effectiveRincon.isBlank()) return@withContext false
         soap(ip, "/MediaRenderer/AVTransport/Control", "AVTransport", "BecomeCoordinatorOfStandaloneGroup", "<InstanceID>0</InstanceID>")
-        val uri = "x-sonos-htastream:$effectiveRincon:spdif"
+        val uri = SonosXmlParser.xmlEscape("x-sonos-htastream:$effectiveRincon:spdif")
         val ok = soap(
             ip,
             "/MediaRenderer/AVTransport/Control",
