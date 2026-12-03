@@ -1,5 +1,5 @@
 """
-MCP and media-server protocol correctness (COR-9, COR-25, COR-21).
+MCP and media-server protocol correctness (COR-9, COR-25, COR-21, COR-24).
 
 - The stdio proxies (mcp/sonos_beam_mcp.py and BeamWin.exe --mcp) turn a desktop /mcp answer that is
   not JSON-RPC (503 agent_mcp_disabled, 401/403 refused credentials) into a JSON-RPC error carrying
@@ -8,6 +8,8 @@ MCP and media-server protocol correctness (COR-9, COR-25, COR-21).
 - BeamWin.exe --mcp runs only when BEAMWIN_EXE is set.
 - GET /mcp is 405 with an Allow header on both desktop servers (source-level check).
 - Agent volume 'set'/'ramp' send the level before SetMute(0) (fake speaker for Python, source for C#/Swift).
+- Media servers resolve RFC 9110 byte ranges (suffix, open-ended, 416 for unsatisfiable, 200 for
+  multi-range); the macOS CLI resolver runs here, C# and Swift are checked in source.
 
 Run with:  python -m unittest discover -s tests
 """
@@ -228,6 +230,66 @@ class VolumeBeforeUnmute(unittest.TestCase):
     def test_swift_agent(self):
         self.assert_level_then_unmute(SWIFT_AGENT.read_text(encoding="utf-8"),
                                       "checkVolumeCeiling(desired, current: current)", "triggerRefresh()")
+
+
+CS_STREAM = bt.ROOT / "windows" / "BeamWin" / "Services" / "LocalLosslessStreamServer.cs"
+SWIFT_APP = bt.ROOT / "macos" / "BeamApp" / "BeamApp.swift"
+
+# (Range header, expected (kind, start, end)) for a 1000-byte body.
+RANGE_CASES = [
+    (None, ("full", 0, 999)),
+    ("bytes=0-99", ("partial", 0, 99)),
+    ("bytes=900-", ("partial", 900, 999)),
+    ("bytes=-500", ("partial", 500, 999)),
+    ("bytes=-5000", ("partial", 0, 999)),
+    ("bytes=990-5000", ("partial", 990, 999)),
+    (" BYTES=5-5 ", ("partial", 5, 5)),
+    ("bytes=1000-", ("unsatisfiable", 0, 0)),
+    ("bytes=5000-6000", ("unsatisfiable", 0, 0)),
+    ("bytes=-0", ("unsatisfiable", 0, 0)),
+    ("bytes=50-10", ("full", 0, 999)),
+    ("bytes=0-9,20-29", ("full", 0, 999)),
+    ("items=0-9", ("full", 0, 999)),
+    ("bytes=abc-", ("full", 0, 999)),
+    ("bytes=-", ("full", 0, 999)),
+    ("bytes=+5-9", ("full", 0, 999)),
+]
+
+
+class ByteRanges(unittest.TestCase):
+    """COR-24: suffix, open-ended and unsatisfiable Range requests on the media servers. The macOS
+    Python CLI's resolver runs here; BeamWin's and Beam.app's are checked in source (BeamWin's was
+    also exercised over loopback by a local harness)."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.cli = bt.load_script("cli", Path(self._tmp.name) / "config.json")
+
+    def test_cli_resolver(self):
+        for header, expected in RANGE_CASES:
+            with self.subTest(header=header):
+                self.assertEqual(self.cli.resolve_byte_range(header, 1000), expected)
+
+    def test_cli_empty_body(self):
+        self.assertEqual(self.cli.resolve_byte_range("bytes=-10", 0)[0], "unsatisfiable")
+        self.assertEqual(self.cli.resolve_byte_range("bytes=0-", 0)[0], "unsatisfiable")
+        self.assertEqual(self.cli.resolve_byte_range(None, 0), ("full", 0, -1))
+
+    def check_source(self, text, resolver, uses):
+        self.assertIn(resolver, text)
+        self.assertGreaterEqual(text.count(uses), 2)  # memory and file items
+        self.assertIn("416 Range Not Satisfiable", text)
+        self.assertIn("bytes */", text)
+        self.assertNotIn("rangeStart", text)
+
+    def test_csharp_source(self):
+        self.check_source(CS_STREAM.read_text(encoding="utf-8"), "ResolveByteRange(string? header, long total)",
+                          "ResolveByteRange(rangeHeader, total)")
+
+    def test_swift_source(self):
+        self.check_source(SWIFT_APP.read_text(encoding="utf-8"), "func resolveByteRange(_ header: String?, total: Int)",
+                          "Self.resolveByteRange(rangeHeader, total: total)")
 
 
 if __name__ == "__main__":

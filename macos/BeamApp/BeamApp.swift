@@ -1010,21 +1010,11 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
             }
         }
 
-        // Parse optional Range header (Sonos uses Range requests for FLAC/WAV/M4A seeking)
-        var rangeStart: Int = 0
-        var rangeEnd: Int? = nil
-        var isRange = false
-        for line in lines.dropFirst() {
+        // Range header (Sonos uses Range requests for FLAC/WAV/M4A seeking); resolved per item below.
+        var rangeHeader: String? = nil
+        for line in lines.dropFirst() where rangeHeader == nil {
             if line.lowercased().hasPrefix("range:") {
-                let val = line.dropFirst(6).trimmingCharacters(in: .whitespaces)
-                if val.hasPrefix("bytes=") {
-                    let spec = val.dropFirst(6).components(separatedBy: "-")
-                    if spec.count == 2 {
-                        rangeStart = Int(spec[0]) ?? 0
-                        if !spec[1].isEmpty { rangeEnd = Int(spec[1]) }
-                        isRange = true
-                    }
-                }
+                rangeHeader = String(line.dropFirst(6))
             }
         }
 
@@ -1038,8 +1028,13 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
 
         if let mem = memEntry {
             let total = mem.data.count
-            let start = max(0, min(rangeStart, max(0, total - 1)))
-            let end = min(rangeEnd ?? (total - 1), max(0, total - 1))
+            let range = Self.resolveByteRange(rangeHeader, total: total)
+            if range == .unsatisfiable {
+                _ = sendAll(fd, Data(Self.rangeNotSatisfiableHeader(total: total).utf8))
+                return
+            }
+            var start = 0, end = total - 1, isRange = false
+            if case let .partial(s, e) = range { start = s; end = e; isRange = true }
             let len = max(0, end - start + 1)
             let statusLine = isRange ? "HTTP/1.1 206 Partial Content" : "HTTP/1.1 200 OK"
             var hdr = "\(statusLine)\r\nContent-Type: \(mem.mime)\r\nAccept-Ranges: bytes\r\nContent-Length: \(len)\r\n"
@@ -1056,8 +1051,13 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
             defer { try? fh.close() }
             let attrs = try? FileManager.default.attributesOfItem(atPath: f.url.path)
             let total = (attrs?[.size] as? NSNumber)?.intValue ?? 0
-            let start = max(0, min(rangeStart, max(0, total - 1)))
-            let end = min(rangeEnd ?? (total - 1), max(0, total - 1))
+            let range = Self.resolveByteRange(rangeHeader, total: total)
+            if range == .unsatisfiable {
+                _ = sendAll(fd, Data(Self.rangeNotSatisfiableHeader(total: total).utf8))
+                return
+            }
+            var start = 0, end = total - 1, isRange = false
+            if case let .partial(s, e) = range { start = s; end = e; isRange = true }
             let len = max(0, end - start + 1)
             let statusLine = isRange ? "HTTP/1.1 206 Partial Content" : "HTTP/1.1 200 OK"
             var hdr = "\(statusLine)\r\nContent-Type: \(f.mime)\r\nAccept-Ranges: bytes\r\nContent-Length: \(len)\r\n"
@@ -1078,6 +1078,48 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
         }
 
         _ = sendAll(fd, Data("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
+    }
+
+    enum ByteRange: Equatable {
+        case full
+        case partial(start: Int, end: Int)
+        case unsatisfiable
+    }
+
+    /// Resolves a Range header value (after "Range:") against a body of `total` bytes, per RFC 9110
+    /// section 14: "N-M", open-ended "N-" and suffix "-N" byte ranges. A first byte at or past the end
+    /// (or a zero-length suffix) is unsatisfiable (416). A missing, malformed or non-bytes header and
+    /// multi-range requests get the full body (200); RFC 9110 lets a server ignore Range.
+    /// Mirrors LocalLosslessStreamServer.ResolveByteRange in BeamWin.
+    static func resolveByteRange(_ header: String?, total: Int) -> ByteRange {
+        let value = (header ?? "").trimmingCharacters(in: .whitespaces)
+        guard value.lowercased().hasPrefix("bytes=") else { return .full }
+        let set = String(value.dropFirst(6)).trimmingCharacters(in: .whitespaces)
+        if set.firstIndex(of: ",") != nil { return .full }
+        guard let dash = set.firstIndex(of: "-") else { return .full }
+        let first = String(set[..<dash]).trimmingCharacters(in: .whitespaces)
+        let last = String(set[set.index(after: dash)...]).trimmingCharacters(in: .whitespaces)
+        func digits(_ s: String) -> Int? {
+            guard !s.isEmpty, s.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 }) else { return nil }
+            return Int(s) // nil on overflow
+        }
+        if first.isEmpty {
+            guard let suffix = digits(last) else { return .full }
+            if suffix == 0 || total == 0 { return .unsatisfiable }
+            return .partial(start: max(0, total - suffix), end: total - 1)
+        }
+        guard let start = digits(first) else { return .full }
+        var end = total - 1
+        if !last.isEmpty {
+            guard let e = digits(last), e >= start else { return .full }
+            end = e
+        }
+        if start >= total { return .unsatisfiable }
+        return .partial(start: start, end: min(end, total - 1))
+    }
+
+    static func rangeNotSatisfiableHeader(total: Int) -> String {
+        return "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(total)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     }
 
     static func synthesizeChimeWAV() -> Data {

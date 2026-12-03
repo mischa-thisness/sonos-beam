@@ -808,27 +808,9 @@ public sealed class LocalLosslessStreamServer : IDisposable
                     }
                 }
 
-                long rangeStart = 0;
-                long? rangeEnd = null;
-                bool isRange = false;
-                foreach (var ln in lines.Skip(1))
-                {
-                    if (ln.StartsWith("range:", StringComparison.OrdinalIgnoreCase))
-                    {
-                        var val = ln[6..].Trim();
-                        if (val.StartsWith("bytes=", StringComparison.OrdinalIgnoreCase))
-                        {
-                            var spec = val[6..].Split('-');
-                            if (spec.Length == 2)
-                            {
-                                long.TryParse(spec[0], out rangeStart);
-                                if (!string.IsNullOrWhiteSpace(spec[1]) && long.TryParse(spec[1], out var re))
-                                    rangeEnd = re;
-                                isRange = true;
-                            }
-                        }
-                    }
-                }
+                // Range header (Sonos uses Range requests for FLAC/WAV/M4A seeking); resolved per item below.
+                string? rangeHeader = lines.Skip(1)
+                    .FirstOrDefault(ln => ln.StartsWith("range:", StringComparison.OrdinalIgnoreCase))?[6..];
 
                 var media = LookupMedia(key, remoteIp);
                 // Media writes may pause while the speaker's buffer is full, so they get a long idle timeout.
@@ -837,11 +819,16 @@ public sealed class LocalLosslessStreamServer : IDisposable
                 if (media?.Data is { } memData)
                 {
                     long total = memData.Length;
-                    long start = Math.Clamp(rangeStart, 0, Math.Max(0, total - 1));
-                    long end = Math.Min(rangeEnd ?? (total - 1), Math.Max(0, total - 1));
+                    var (kind, start, end) = ResolveByteRange(rangeHeader, total);
+                    if (kind == ByteRangeKind.Unsatisfiable)
+                    {
+                        await stream.WriteAsync(BuildRangeNotSatisfiable(total), ct).ConfigureAwait(false);
+                        await stream.FlushAsync(ct).ConfigureAwait(false);
+                        return;
+                    }
                     long len = Math.Max(0, end - start + 1);
 
-                    var hdr = BuildHeaders(isRange, media.Mime, start, end, total, len);
+                    var hdr = BuildHeaders(kind == ByteRangeKind.Partial, media.Mime, start, end, total, len);
                     await stream.WriteAsync(hdr, ct).ConfigureAwait(false);
                     if (method != "HEAD" && len > 0)
                     {
@@ -855,11 +842,16 @@ public sealed class LocalLosslessStreamServer : IDisposable
                 {
                     await using var fs = new FileStream(mediaPath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, useAsync: true);
                     long total = fs.Length;
-                    long start = Math.Clamp(rangeStart, 0, Math.Max(0, total - 1));
-                    long end = Math.Min(rangeEnd ?? (total - 1), Math.Max(0, total - 1));
+                    var (kind, start, end) = ResolveByteRange(rangeHeader, total);
+                    if (kind == ByteRangeKind.Unsatisfiable)
+                    {
+                        await stream.WriteAsync(BuildRangeNotSatisfiable(total), ct).ConfigureAwait(false);
+                        await stream.FlushAsync(ct).ConfigureAwait(false);
+                        return;
+                    }
                     long len = Math.Max(0, end - start + 1);
 
-                    var hdr = BuildHeaders(isRange, media.Mime, start, end, total, len);
+                    var hdr = BuildHeaders(kind == ByteRangeKind.Partial, media.Mime, start, end, total, len);
                     await stream.WriteAsync(hdr, ct).ConfigureAwait(false);
                     if (method != "HEAD" && len > 0)
                     {
@@ -889,6 +881,52 @@ public sealed class LocalLosslessStreamServer : IDisposable
             }
         }
     }
+
+    internal enum ByteRangeKind { Full, Partial, Unsatisfiable }
+
+    /// <summary>
+    /// Resolves a Range header value (after "Range:") against a representation of <paramref name="total"/>
+    /// bytes, per RFC 9110 section 14: "N-M", open-ended "N-" and suffix "-N" byte ranges. A first byte at
+    /// or past the end (or a zero-length suffix) is unsatisfiable (416). A missing, malformed or
+    /// non-bytes header and multi-range requests get the full representation (200); RFC 9110 lets a
+    /// server ignore Range. For Full, Start/End cover the whole body (End = total - 1).
+    /// </summary>
+    internal static (ByteRangeKind Kind, long Start, long End) ResolveByteRange(string? header, long total)
+    {
+        var full = (ByteRangeKind.Full, 0L, total - 1);
+        var value = header?.Trim() ?? "";
+        if (!value.StartsWith("bytes=", StringComparison.OrdinalIgnoreCase)) return full;
+        var set = value[6..].Trim();
+        if (set.Contains(',')) return full;
+        int dash = set.IndexOf('-');
+        if (dash < 0) return full;
+        string first = set[..dash].Trim(), last = set[(dash + 1)..].Trim();
+
+        static bool Digits(string s, out long v)
+        {
+            v = 0;
+            return s.Length > 0 && s.All(char.IsAsciiDigit)
+                && long.TryParse(s, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out v);
+        }
+
+        if (first.Length == 0)
+        {
+            if (!Digits(last, out long suffix)) return full;
+            if (suffix == 0 || total == 0) return (ByteRangeKind.Unsatisfiable, 0, 0);
+            return (ByteRangeKind.Partial, Math.Max(0, total - suffix), total - 1);
+        }
+        if (!Digits(first, out long start)) return full;
+        long end = total - 1;
+        if (last.Length > 0)
+        {
+            if (!Digits(last, out end) || end < start) return full;
+        }
+        if (start >= total) return (ByteRangeKind.Unsatisfiable, 0, 0);
+        return (ByteRangeKind.Partial, start, Math.Min(end, total - 1));
+    }
+
+    private static byte[] BuildRangeNotSatisfiable(long total) => Encoding.ASCII.GetBytes(
+        $"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
 
     private static byte[] BuildHeaders(bool isRange, string mime, long start, long end, long total, long len)
     {
