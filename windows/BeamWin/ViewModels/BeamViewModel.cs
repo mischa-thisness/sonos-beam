@@ -1083,9 +1083,13 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
             TrayNeedsUpdate?.Invoke();
             BroadcastSseStatus();
         });
+        // The keep-alive ends by itself when its device stops taking buffers (unplug, sleep);
+        // the refresh shows that and Reconcile starts it again once the adapter is back.
+        KeepAlive.Stopped += () => _ = RefreshAsync();
         LinkEngine.AudioDevicesChanged += () =>
         {
             var fresh = WindowsAudioHelper.Inspect(KeepAlive.IsRunning);
+            ReconcileKeepAlive(fresh);
             _dispatcher.BeginInvoke(() =>
             {
                 PcAudio = fresh;
@@ -1704,6 +1708,7 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
 
             var audio = audioTask.Result;
             var snap = snapTask.Result;
+            ReconcileKeepAlive(audio);
             LinkEngine.NotifyLocalHardware(audio.SpdifConnected, audio.HasVirtualCable, audio.DefaultOutputName);
 
             await _dispatcher.InvokeAsync(() =>
@@ -2415,9 +2420,33 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
 
     public void ToggleKeepAlive()
     {
-        KeepAlive.Toggle();
+        if (KeepAlive.IsWanted || KeepAlive.IsRunning)
+        {
+            KeepAlive.Disable();
+        }
+        else
+        {
+            var audio = PcAudio;
+            var problem = KeepAlive.Enable(audio.SpdifConnected ? audio.SpdifDeviceId : "", audio.SpdifDeviceName);
+            if (problem != null) PushStatusNote = "Optical keep-alive did not start: " + problem;
+        }
         OnPropertyChanged(nameof(KeepAliveRunning));
         _ = RefreshAsync();
+    }
+
+    /// <summary>
+    /// Keeps the optical keep-alive on the adapter this audio state found: stops it when the
+    /// adapter is gone or replaced, starts it again when it is wanted and the adapter is back.
+    /// Sets <see cref="WindowsAudioState.KeepAliveRunning"/> to the result.
+    /// </summary>
+    private void ReconcileKeepAlive(WindowsAudioState audio)
+    {
+        try
+        {
+            KeepAlive.Reconcile(audio.SpdifConnected ? audio.SpdifDeviceId : "", audio.SpdifDeviceName);
+            audio.KeepAliveRunning = KeepAlive.IsRunning;
+        }
+        catch { }
     }
 
     /// <summary>

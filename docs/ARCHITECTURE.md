@@ -102,7 +102,8 @@ Identical binary + JSON protocol implemented in `macos/BeamApp/BeamLinkEngine.sw
    - Stock `new WasapiLoopbackCapture(dev)` hardcodes `audioBufferMillisecondsLength = 100` (`Thread.Sleep(50)`), causing 50 ms bursts and receiver underruns.
    - Fixed by subclassing `WasapiCapture` (`LowLatencyLoopbackCapture`) with `audioBufferMillisecondsLength: 8` + `winmm.dll` `timeBeginPeriod(1)` → **4 ms** capture cadence.
 3. **Windows `OpticalKeepAlive` & `VB-Cable` Unity Volume:**
-   - Never fall back to `WAVE_MAPPER` in `OpticalKeepAlive` (would accidentally open Headphones/Speakers when USB SPDIF is detached).
+   - Never fall back to `WAVE_MAPPER` in `OpticalKeepAlive` (would accidentally open Headphones/Speakers when USB SPDIF is detached). The waveOut device is the one whose driver-reported instance ID equals the S/PDIF endpoint ID from `WindowsAudioHelper.Inspect` (name prefix only as a fallback; never a loose word such as "digital").
+   - Same lifecycle as macOS: switching it on with no adapter fails (`keepalive_unavailable` for agents, a status note in the window) and nothing is remembered; while it is wanted, every audio-state refresh calls `Reconcile`, which stops it when the adapter is gone or replaced and starts it again when the adapter is back (at most every 10 s after a failure). A waveOut error or no buffer finishing for 3 s ends the worker, so it never shows as running while playing nowhere. The CLI helper `spdif_keepalive.c` exits with status 3 when its device stops being alive.
    - `WindowsAudioHelper.SetDeviceUnityVolume` forces `CABLE Input` to 100% unmuted on Client start (1:1 with macOS BlackHole unity volume).
 4. **Windows WPF Stability & Bindings:**
    - `RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly` prevents silent UI freezes after GPU driver TDR resets.

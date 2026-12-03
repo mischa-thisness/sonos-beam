@@ -3,88 +3,240 @@ using System.Runtime.InteropServices;
 namespace BeamWin.Services;
 
 /// <summary>
-/// Streams pure zero-amplitude 48kHz/16-bit stereo PCM to the USB SPDIF / Optical device
-/// (or default device) so the optical link stays clock-locked with zero wake pops or latency.
+/// Streams 48 kHz / 16-bit stereo digital silence to the S/PDIF (optical) adapter so the optical
+/// link stays clock-locked and the Beam does not cut the start of sounds after a pause. It plays
+/// only to the adapter that WindowsAudioHelper.Inspect found (by endpoint ID), never to speakers,
+/// headphones or WAVE_MAPPER. Same lifecycle as macos/BeamApp/OpticalKeepAlive.swift:
+/// <see cref="Enable"/> remembers that the user wants it, <see cref="Reconcile"/> (called with each
+/// audio-state refresh) stops it when the adapter is gone or replaced and starts it again when it
+/// is back, and a device that stops taking buffers (unplug, sleep) ends the worker instead of
+/// leaving it spinning.
 /// </summary>
 public sealed class OpticalKeepAlive : IDisposable
 {
-    private const uint WHDR_DONE = 0x00000001;
+    public const string NoAdapterProblem = "no USB S/PDIF (optical) adapter is connected to this PC.";
 
+    private const uint WHDR_DONE = 0x00000001;
+    private const uint MMSYSERR_NOERROR = 0;
+    private const uint DRV_QUERYFUNCTIONINSTANCEIDSIZE = 0x0811;
+    private const uint DRV_QUERYFUNCTIONINSTANCEID = 0x0812;
+    private static readonly TimeSpan RetryAfterFailure = TimeSpan.FromSeconds(10);
+    /// <summary>Buffers are 0.5 s; none finishing for this long means the device is gone.</summary>
+    private static readonly TimeSpan StalledAfter = TimeSpan.FromSeconds(3);
+
+    private readonly object _lock = new();
     private CancellationTokenSource? _cts;
     private Thread? _worker;
+    private string _deviceId = "";
+    private bool _wanted;
+    private DateTime? _lastFailureUtc;
 
-    public bool IsRunning => _worker is { IsAlive: true };
-    public static bool HasSpdifDevice => FindSpdifWaveOutDevice().HasValue;
-
-    public void Toggle()
+    /// <summary>True while silence is being played to the adapter.</summary>
+    public bool IsRunning
     {
-        if (IsRunning) Stop();
-        else Start();
+        get { lock (_lock) return _worker is { IsAlive: true }; }
     }
 
-    public void Start()
+    /// <summary>True while the user wants it on (it may be waiting for the adapter).</summary>
+    public bool IsWanted
     {
-        if (IsRunning) return;
-        _cts = new CancellationTokenSource();
-        var token = _cts.Token;
-        _worker = new Thread(() => RunLoop(token))
+        get { lock (_lock) return _wanted; }
+    }
+
+    /// <summary>Raised (on the worker thread) when playback ends by itself, e.g. after an unplug.</summary>
+    public event Action? Stopped;
+
+    /// <summary>
+    /// Switches the keep-alive on for the adapter <paramref name="spdifDeviceId"/> (empty: none
+    /// connected). Returns null when it is playing, otherwise the reason it is not; with no adapter
+    /// nothing is remembered.
+    /// </summary>
+    public string? Enable(string? spdifDeviceId, string? spdifDeviceName = null)
+    {
+        if (string.IsNullOrWhiteSpace(spdifDeviceId)) return NoAdapterProblem;
+        lock (_lock)
         {
-            IsBackground = true,
-            Name = "OpticalKeepAlive"
-        };
-        _worker.Start();
+            _wanted = true;
+            _lastFailureUtc = null;
+        }
+        return Start(spdifDeviceId, spdifDeviceName ?? "");
     }
 
-    public void Stop()
+    /// <summary>Switches the keep-alive off.</summary>
+    public void Disable()
     {
-        try { _cts?.Cancel(); } catch { }
-        try { _worker?.Join(800); } catch { }
-        _cts?.Dispose();
-        _cts = null;
-        _worker = null;
+        lock (_lock) _wanted = false;
+        Stop();
     }
 
-    private static uint? FindSpdifWaveOutDevice()
+    /// <summary>
+    /// Called with the adapter found by each audio-state refresh (empty: none). Stops playback when
+    /// the adapter is gone or replaced, and starts it again when it is wanted and an adapter is back
+    /// (at most once every 10 s after a failure).
+    /// </summary>
+    public void Reconcile(string? spdifDeviceId, string? spdifDeviceName = null)
+    {
+        string? playingId;
+        bool shouldPlay, coolingDown;
+        lock (_lock)
+        {
+            playingId = _worker is { IsAlive: true } ? _deviceId : null;
+            shouldPlay = _wanted;
+            coolingDown = _lastFailureUtc is { } f && DateTime.UtcNow - f < RetryAfterFailure;
+        }
+        if (playingId != null)
+        {
+            if (string.Equals(playingId, spdifDeviceId ?? "", StringComparison.OrdinalIgnoreCase)) return;
+            Stop();
+        }
+        if (shouldPlay && !string.IsNullOrWhiteSpace(spdifDeviceId) && !coolingDown)
+            Start(spdifDeviceId, spdifDeviceName ?? "");
+    }
+
+    private string? Start(string deviceId, string deviceName)
+    {
+        lock (_lock)
+        {
+            // A refresh racing with Disable() must not start it again.
+            if (!_wanted || _worker is { IsAlive: true }) return null;
+
+            uint? index = FindWaveOutDevice(deviceId, deviceName);
+            if (!index.HasValue)
+            {
+                _lastFailureUtc = DateTime.UtcNow;
+                return "the S/PDIF adapter has no waveOut device.";
+            }
+            var fmt = SilenceFormat();
+            uint rc = waveOutOpen(out var hWaveOut, index.Value, ref fmt, IntPtr.Zero, IntPtr.Zero, 0);
+            if (rc != MMSYSERR_NOERROR)
+            {
+                _lastFailureUtc = DateTime.UtcNow;
+                return $"the S/PDIF adapter could not be opened (MMRESULT {rc}).";
+            }
+
+            var cts = new CancellationTokenSource();
+            var token = cts.Token;
+            Thread? self = null;
+            self = new Thread(() =>
+            {
+                bool failed = RunLoop(hWaveOut, token);
+                lock (_lock)
+                {
+                    if (failed) _lastFailureUtc = DateTime.UtcNow;
+                    if (ReferenceEquals(_worker, self))
+                    {
+                        _worker = null;
+                        _deviceId = "";
+                        _cts?.Dispose();
+                        _cts = null;
+                    }
+                }
+                if (failed) { try { Stopped?.Invoke(); } catch { } }
+            })
+            {
+                IsBackground = true,
+                Name = "OpticalKeepAlive"
+            };
+            _cts = cts;
+            _worker = self;
+            _deviceId = deviceId;
+            self.Start();
+            return null;
+        }
+    }
+
+    private void Stop()
+    {
+        Thread? worker;
+        CancellationTokenSource? cts;
+        lock (_lock)
+        {
+            worker = _worker;
+            cts = _cts;
+            _worker = null;
+            _cts = null;
+            _deviceId = "";
+        }
+        try { cts?.Cancel(); } catch { }
+        try { worker?.Join(1500); } catch { }
+        try { cts?.Dispose(); } catch { }
+    }
+
+    private static WAVEFORMATEX SilenceFormat() => new()
+    {
+        wFormatTag = 1, // PCM
+        nChannels = 2,
+        nSamplesPerSec = 48000,
+        wBitsPerSample = 16,
+        nBlockAlign = 4,
+        nAvgBytesPerSec = 48000 * 4,
+        cbSize = 0
+    };
+
+    /// <summary>
+    /// The waveOut index of the endpoint <paramref name="endpointId"/>: matched by the function
+    /// instance ID the driver reports (the MMDevice endpoint ID), else by the (31-character) waveOut
+    /// name being the start of the endpoint's name. Never a loose word such as "digital", which
+    /// also names HDMI and Realtek outputs.
+    /// </summary>
+    private static uint? FindWaveOutDevice(string endpointId, string endpointName)
     {
         try
         {
             uint count = waveOutGetNumDevs();
+            uint? byName = null;
             for (uint i = 0; i < count; i++)
             {
-                if (waveOutGetDevCapsW(i, out var caps, (uint)Marshal.SizeOf<WAVEOUTCAPSW>()) == 0)
+                var id = WaveOutEndpointId(i);
+                if (id.Length > 0 && string.Equals(id, endpointId, StringComparison.OrdinalIgnoreCase))
+                    return i;
+                if (byName == null && id.Length == 0 && endpointName.Length > 0 &&
+                    waveOutGetDevCapsW(i, out var caps, (uint)Marshal.SizeOf<WAVEOUTCAPSW>()) == MMSYSERR_NOERROR)
                 {
-                    var name = (caps.szPname ?? "").ToLowerInvariant();
-                    if (name.Contains("spdif") || name.Contains("s/pdif") || name.Contains("optical") || name.Contains("toslink") || name.Contains("digital"))
-                        return i;
+                    var pname = (caps.szPname ?? "").Trim();
+                    if (pname.Length > 0 && endpointName.StartsWith(pname, StringComparison.OrdinalIgnoreCase))
+                        byName = i;
                 }
             }
+            return byName;
         }
         catch { }
         return null;
     }
 
-    private static void RunLoop(CancellationToken ct)
+    private static string WaveOutEndpointId(uint index)
     {
-        var fmt = new WAVEFORMATEX
+        try
         {
-            wFormatTag = 1, // PCM
-            nChannels = 2,
-            nSamplesPerSec = 48000,
-            wBitsPerSample = 16,
-            nBlockAlign = 4,
-            nAvgBytesPerSec = 48000 * 4,
-            cbSize = 0
-        };
+            var sizePtr = Marshal.AllocHGlobal(sizeof(uint));
+            try
+            {
+                Marshal.WriteInt32(sizePtr, 0);
+                if (waveOutMessage((IntPtr)index, DRV_QUERYFUNCTIONINSTANCEIDSIZE, sizePtr, IntPtr.Zero) != MMSYSERR_NOERROR)
+                    return "";
+                int size = Marshal.ReadInt32(sizePtr);
+                if (size <= 2 || size > 4096) return "";
+                var buf = Marshal.AllocHGlobal(size);
+                try
+                {
+                    if (waveOutMessage((IntPtr)index, DRV_QUERYFUNCTIONINSTANCEID, buf, (IntPtr)size) != MMSYSERR_NOERROR)
+                        return "";
+                    return Marshal.PtrToStringUni(buf) ?? "";
+                }
+                finally { Marshal.FreeHGlobal(buf); }
+            }
+            finally { Marshal.FreeHGlobal(sizePtr); }
+        }
+        catch { return ""; }
+    }
 
-        // Target ONLY an actual USB SPDIF / Optical device (1:1 parity with macOS spdif_keepalive.c);
-        // never fall back to WAVE_MAPPER which would hold Headphones or Speakers awake.
-        uint? devId = FindSpdifWaveOutDevice();
-        if (!devId.HasValue)
-            return;
-
-        if (waveOutOpen(out var hWaveOut, devId.Value, ref fmt, IntPtr.Zero, IntPtr.Zero, 0) != 0)
-            return;
-
+    /// <summary>
+    /// Keeps two silent 0.5 s buffers queued on <paramref name="hWaveOut"/> until cancelled.
+    /// Returns true when it stopped because the device failed (an MMRESULT error, or no buffer
+    /// finishing for <see cref="StalledAfter"/>), false when cancelled. Closes the handle.
+    /// </summary>
+    private static bool RunLoop(IntPtr hWaveOut, CancellationToken ct)
+    {
         // 2 silent 500ms buffers (48000 * 4 * 0.5 = 96,000 bytes each)
         const int bufLen = 48000 * 2;
         var b0 = new byte[bufLen];
@@ -96,42 +248,59 @@ public sealed class OpticalKeepAlive : IDisposable
         var hdrSize = (uint)Marshal.SizeOf<WAVEHDR>();
         var pH0 = Marshal.AllocHGlobal((int)hdrSize);
         var pH1 = Marshal.AllocHGlobal((int)hdrSize);
+        bool prepared0 = false, prepared1 = false;
 
         try
         {
             Marshal.StructureToPtr(h0, pH0, false);
             Marshal.StructureToPtr(h1, pH1, false);
-            waveOutPrepareHeader(hWaveOut, pH0, hdrSize);
-            waveOutPrepareHeader(hWaveOut, pH1, hdrSize);
-            waveOutWrite(hWaveOut, pH0, hdrSize);
-            waveOutWrite(hWaveOut, pH1, hdrSize);
+            prepared0 = waveOutPrepareHeader(hWaveOut, pH0, hdrSize) == MMSYSERR_NOERROR;
+            prepared1 = prepared0 && waveOutPrepareHeader(hWaveOut, pH1, hdrSize) == MMSYSERR_NOERROR;
+            if (!prepared1 ||
+                waveOutWrite(hWaveOut, pH0, hdrSize) != MMSYSERR_NOERROR ||
+                waveOutWrite(hWaveOut, pH1, hdrSize) != MMSYSERR_NOERROR)
+            {
+                return true;
+            }
 
+            var lastProgress = DateTime.UtcNow;
             while (!ct.IsCancellationRequested)
             {
                 Thread.Sleep(150);
-                var cur0 = Marshal.PtrToStructure<WAVEHDR>(pH0);
-                if ((cur0.dwFlags & WHDR_DONE) != 0 && !ct.IsCancellationRequested)
-                    waveOutWrite(hWaveOut, pH0, hdrSize);
-
-                var cur1 = Marshal.PtrToStructure<WAVEHDR>(pH1);
-                if ((cur1.dwFlags & WHDR_DONE) != 0 && !ct.IsCancellationRequested)
-                    waveOutWrite(hWaveOut, pH1, hdrSize);
+                if (ct.IsCancellationRequested) break;
+                foreach (var pH in new[] { pH0, pH1 })
+                {
+                    var cur = Marshal.PtrToStructure<WAVEHDR>(pH);
+                    if ((cur.dwFlags & WHDR_DONE) == 0) continue;
+                    lastProgress = DateTime.UtcNow;
+                    if (waveOutWrite(hWaveOut, pH, hdrSize) != MMSYSERR_NOERROR)
+                        return true;
+                }
+                if (DateTime.UtcNow - lastProgress > StalledAfter)
+                    return true;
             }
+            return false;
         }
         finally
         {
             try { waveOutReset(hWaveOut); } catch { }
-            try { waveOutUnprepareHeader(hWaveOut, pH0, hdrSize); } catch { }
-            try { waveOutUnprepareHeader(hWaveOut, pH1, hdrSize); } catch { }
-            try { waveOutClose(hWaveOut); } catch { }
-            Marshal.FreeHGlobal(pH0);
-            Marshal.FreeHGlobal(pH1);
-            pin0.Free();
-            pin1.Free();
+            if (prepared0) { try { waveOutUnprepareHeader(hWaveOut, pH0, hdrSize); } catch { } }
+            if (prepared1) { try { waveOutUnprepareHeader(hWaveOut, pH1, hdrSize); } catch { } }
+            uint closeRc = 1;
+            try { closeRc = waveOutClose(hWaveOut); } catch { }
+            // waveOutClose fails while the driver still holds queued buffers; leaking them then is
+            // safer than freeing memory it could still write to.
+            if (closeRc == MMSYSERR_NOERROR)
+            {
+                Marshal.FreeHGlobal(pH0);
+                Marshal.FreeHGlobal(pH1);
+                pin0.Free();
+                pin1.Free();
+            }
         }
     }
 
-    public void Dispose() => Stop();
+    public void Dispose() => Disable();
 
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
     private struct WAVEFORMATEX
@@ -180,4 +349,5 @@ public sealed class OpticalKeepAlive : IDisposable
     [DllImport("winmm.dll")] private static extern uint waveOutUnprepareHeader(IntPtr hwo, IntPtr pwh, uint cbwh);
     [DllImport("winmm.dll")] private static extern uint waveOutReset(IntPtr hwo);
     [DllImport("winmm.dll")] private static extern uint waveOutClose(IntPtr hwo);
+    [DllImport("winmm.dll")] private static extern uint waveOutMessage(IntPtr hwo, uint uMsg, IntPtr dw1, IntPtr dw2);
 }

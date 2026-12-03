@@ -841,12 +841,20 @@ public sealed class BeamAgentServer
         var ka = GetString(args, "keepalive")?.ToLowerInvariant();
         if (ka == "on")
         {
-            _vm.KeepAlive.Start();
+            // Same answer as Beam.app: with no adapter (or one that cannot be opened) nothing is
+            // switched on and the agent is told so, instead of reporting keepalive=true.
+            var audio = WindowsAudioHelper.Inspect(_vm.KeepAlive.IsRunning);
+            var problem = _vm.KeepAlive.Enable(audio.SpdifConnected ? audio.SpdifDeviceId : "", audio.SpdifDeviceName);
+            if (problem != null)
+            {
+                _ = _vm.RefreshAsync(fullOverride: true);
+                return (false, new { ok = false, error = "keepalive_unavailable", applied, hint = "Optical keep-alive did not start: " + problem });
+            }
             applied["keepalive"] = true;
         }
         else if (ka == "off")
         {
-            _vm.KeepAlive.Stop();
+            _vm.KeepAlive.Disable();
             applied["keepalive"] = false;
         }
 
