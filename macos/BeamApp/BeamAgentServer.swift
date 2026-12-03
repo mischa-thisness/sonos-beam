@@ -549,24 +549,16 @@ final class BeamAgentServer: @unchecked Sendable {
             ])
         }
 
+        // Streamable HTTP MCP endpoint: POST /mcp, DELETE /mcp. This server pushes nothing to clients,
+        // so GET (the optional server-to-client SSE stream) is 405 as the transport spec requires;
+        // endpoint metadata lives in /.well-known/agent.json.
         if routeKey == "mcp" {
-            let extra = ["Mcp-Session-Id": sessionId]
+            var extra = ["Mcp-Session-Id": sessionId]
             if method == "DELETE" {
                 return (204, "", Data(), extra)
             }
-            if method == "GET" {
-                let info: [String: Any] = [
-                    "name": "sonos-beam",
-                    "version": Self.serverVersion,
-                    "transport": "streamable-http",
-                    "endpoint": "http://127.0.0.1:\(port)/mcp",
-                    "events_sse": "http://127.0.0.1:\(port)/api/v1/events",
-                    "openapi": "http://127.0.0.1:\(port)/openapi.json",
-                    "agent_max_volume": Self.agentMaxVolume(cfg: cfg),
-                ]
-                return (200, "application/json", Self.encodeJSON(info, pretty: false), extra)
-            }
             guard method == "POST" else {
+                extra["Allow"] = "POST, DELETE"
                 return (405, "application/json", Data("{\"ok\":false,\"error\":\"method_not_allowed\"}".utf8), extra)
             }
             return handleMcpRpcHTTP(body: body, extraHeaders: extra)
@@ -1593,6 +1585,7 @@ final class BeamAgentServer: @unchecked Sendable {
             "license": "MIT",
             "mcp": [
                 "streamable_http": "http://127.0.0.1:\(port)/mcp",
+                "transport": "streamable-http",
                 "stdio_command": ["python3", "mcp/sonos_beam_mcp.py"],
                 "enabled": Self.isAgentMcpEnabled(cfg: cfg),
                 "protocols": Array(Self.supportedProtocols).sorted(),
@@ -1621,7 +1614,7 @@ final class BeamAgentServer: @unchecked Sendable {
             ],
             "servers": [["url": "http://127.0.0.1:\(port)"]],
             "paths": [
-                "/mcp": ["post": ["summary": "MCP Streamable HTTP JSON-RPC 2.0 endpoint"], "get": ["summary": "MCP endpoint metadata"]],
+                "/mcp": ["post": ["summary": "MCP Streamable HTTP JSON-RPC 2.0 endpoint"], "delete": ["summary": "End the MCP session"]],
                 "/api/v1/status": ["get": ["summary": "Unified live JSON status (Sonos + Host Audio + BeamLink + Android + Safety)"]],
                 "/api/v1/devices": ["get": ["summary": "Local macOS audio outputs and pinned Sonos speaker"]],
                 "/api/v1/config": ["get": ["summary": "Sanitized ~/.config/sonos-beam/config.json (tokens redacted)"]],

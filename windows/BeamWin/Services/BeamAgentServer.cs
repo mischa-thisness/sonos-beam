@@ -165,27 +165,19 @@ public sealed class BeamAgentServer
             });
         }
 
-        // Streamable HTTP MCP endpoint: POST /mcp, GET /mcp, DELETE /mcp
+        // Streamable HTTP MCP endpoint: POST /mcp, DELETE /mcp. This server pushes nothing to clients,
+        // so GET (the optional server-to-client SSE stream) is 405 as the transport spec requires;
+        // endpoint metadata lives in /.well-known/agent.json.
         if (routeKey == "mcp")
         {
             var extra = new Dictionary<string, string> { ["Mcp-Session-Id"] = _sessionId };
             if (method == "DELETE")
                 return (204, "", Array.Empty<byte>(), extra);
-            if (method == "GET")
-            {
-                return (200, "application/json", JsonSerializer.SerializeToUtf8Bytes(new
-                {
-                    name = "sonos-beam",
-                    version = ServerVersion,
-                    transport = "streamable-http",
-                    endpoint = $"http://127.0.0.1:{_vm.StreamServer.Port}/mcp",
-                    events_sse = $"http://127.0.0.1:{_vm.StreamServer.Port}/api/v1/events",
-                    openapi = $"http://127.0.0.1:{_vm.StreamServer.Port}/openapi.json",
-                    agent_max_volume = Math.Clamp(cfg.AgentMaxVolume, 10, 100)
-                }, CompactJson), extra);
-            }
             if (method != "POST")
+            {
+                extra["Allow"] = "POST, DELETE";
                 return (405, "application/json", Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"method_not_allowed\"}"), extra);
+            }
 
             return await HandleMcpRpcHttpAsync(body, extra).ConfigureAwait(false);
         }
@@ -1376,6 +1368,7 @@ public sealed class BeamAgentServer
         mcp = new
         {
             streamable_http = $"http://127.0.0.1:{_vm.StreamServer.Port}/mcp",
+            transport = "streamable-http",
             stdio_command = new[] { Environment.ProcessPath ?? "BeamWin.exe", "--mcp" },
             enabled = cfg.AgentMcpEnabled,
             protocols = SupportedProtocols.ToArray()
@@ -1624,7 +1617,7 @@ public sealed class BeamAgentServer
         servers = new[] { new { url = $"http://127.0.0.1:{_vm.StreamServer.Port}" } },
         paths = new Dictionary<string, object>
         {
-            ["/mcp"] = new { post = new { summary = "MCP Streamable HTTP JSON-RPC 2.0 endpoint (tools, resources, prompts)" }, get = new { summary = "MCP endpoint metadata" } },
+            ["/mcp"] = new { post = new { summary = "MCP Streamable HTTP JSON-RPC 2.0 endpoint (tools, resources, prompts)" }, delete = new { summary = "End the MCP session" } },
             ["/api/v1/status"] = new { get = new { summary = "Unified live JSON status (Sonos + Host Audio + BeamLink + Android + Safety)" } },
             ["/api/v1/devices"] = new { get = new { summary = "Local desktop audio outputs and pinned Sonos speaker" } },
             ["/api/v1/config"] = new { get = new { summary = "Sanitized ~/.config/sonos-beam/config.json (tokens redacted)" } },

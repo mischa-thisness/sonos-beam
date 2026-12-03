@@ -1,11 +1,12 @@
 """
-MCP protocol correctness (COR-9).
+MCP and media-server protocol correctness (COR-9, COR-25).
 
 - The stdio proxies (mcp/sonos_beam_mcp.py and BeamWin.exe --mcp) turn a desktop /mcp answer that is
   not JSON-RPC (503 agent_mcp_disabled, 401/403 refused credentials) into a JSON-RPC error carrying
   the request's id, and send nothing for notifications. A fake desktop server on an ephemeral
   loopback port stands in for :18420; SONOS_BEAM_TOKEN is a placeholder.
 - BeamWin.exe --mcp runs only when BEAMWIN_EXE is set.
+- GET /mcp is 405 with an Allow header on both desktop servers (source-level check).
 
 Run with:  python -m unittest discover -s tests
 """
@@ -141,6 +142,36 @@ class StdioProxyEndToEnd(unittest.TestCase):
     @unittest.skipUnless(bt.beamwin_exe(), "set BEAMWIN_EXE to a built BeamWin.exe to run the C# stdio test")
     def test_beamwin_proxy(self):
         self.check([str(bt.beamwin_exe()), "--mcp"])
+
+
+CS_AGENT = bt.ROOT / "windows" / "BeamWin" / "Services" / "BeamAgentServer.cs"
+SWIFT_AGENT = bt.ROOT / "macos" / "BeamApp" / "BeamAgentServer.swift"
+
+
+def mcp_route_block(text, start, end):
+    a = text.index(start)
+    return text[a:text.index(end, a)]
+
+
+class GetMcpIs405Source(unittest.TestCase):
+    """COR-25: GET /mcp is 405 with Allow (no JSON metadata document); source-level, since the
+    desktop servers need the running app (C#) or cannot be compiled here (Swift)."""
+
+    def test_csharp(self):
+        text = CS_AGENT.read_text(encoding="utf-8")
+        block = mcp_route_block(text, 'if (routeKey == "mcp")', "HandleMcpRpcHttpAsync(body, extra)")
+        self.assertNotIn('method == "GET"', block)
+        self.assertIn('extra["Allow"] = "POST, DELETE"', block)
+        self.assertIn("(405,", block)
+        self.assertNotIn("MCP endpoint metadata", text)
+
+    def test_swift(self):
+        text = SWIFT_AGENT.read_text(encoding="utf-8")
+        block = mcp_route_block(text, 'if routeKey == "mcp" {', "handleMcpRpcHTTP(body: body")
+        self.assertNotIn('method == "GET"', block)
+        self.assertIn('extra["Allow"] = "POST, DELETE"', block)
+        self.assertIn("(405,", block)
+        self.assertNotIn("MCP endpoint metadata", text)
 
 
 if __name__ == "__main__":
