@@ -1710,6 +1710,18 @@ public sealed class BeamAgentServer
     private static async Task<(bool, object)> ExecuteStandaloneToolAsync(string name, JsonObject args)
     {
         var cfg = BeamConfig.Load();
+        // Same kill switch as the tray app's /mcp (503 agent_mcp_disabled): nothing reaches the
+        // speaker or config.json while agents are switched off. A corrupt config loads as off.
+        if (!cfg.AgentMcpEnabled)
+        {
+            return (false, new
+            {
+                ok = false,
+                error = "agent_mcp_disabled",
+                tool = name,
+                hint = "AI agent access is switched off (agent_mcp_enabled=false). Turn on 'AI Agent / MCP' in the BeamWin Hardware tab or set agent_mcp_enabled=true in ~/.config/sonos-beam/config.json."
+            });
+        }
         var client = new SonosUpnpClient(cfg.BeamIp, cfg.BeamRincon);
         if (name == "beam_discover")
         {

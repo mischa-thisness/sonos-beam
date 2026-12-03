@@ -117,7 +117,14 @@ class McpScriptSafety(PythonWriterSafety, unittest.TestCase):
         self.mod.sonos_get = lambda ip, path, *a, **k: (
             "<root><device><manufacturer>Sonos</manufacturer><roomName>Den</roomName>"
             "<modelName>Sonos Beam</modelName><UDN>uuid:RINCON_000E58A1B2C301400</UDN></device></root>")
+        # A corrupt config reads as agents off, so the stdio fallback refuses outright (COR-11) ...
         ok, result = self.mod.execute_standalone_tool("beam_discover", {"set_ip": "192.0.2.10"})
+        self.assertFalse(ok)
+        self.assertEqual(result.get("error"), "agent_mcp_disabled")
+        self.assertEqual(self.path.read_text(encoding="utf-8"), BROKEN)
+        # ... and a file that breaks after the kill switch was read is still never overwritten.
+        ok, result = self.mod.execute_standalone_tool("beam_discover", {"set_ip": "192.0.2.10"},
+                                                      cfg={"agent_mcp_enabled": True})
         self.assertFalse(ok)
         self.assertEqual(result.get("error"), "config_not_saved")
         self.assertEqual(self.path.read_text(encoding="utf-8"), BROKEN)

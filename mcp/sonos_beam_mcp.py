@@ -364,6 +364,20 @@ def agent_max_volume(cfg: Optional[Dict[str, Any]] = None) -> int:
         return 50
 
 
+def agent_mcp_enabled(cfg: Optional[Dict[str, Any]] = None) -> bool:
+    """The agent kill switch. Only a literal true (or no key, the default) leaves it on; a corrupt config reads as off."""
+    c = cfg if cfg is not None else load_config()
+    return c.get("agent_mcp_enabled", True) is True
+
+
+AGENT_DISABLED = {
+    "ok": False,
+    "error": "agent_mcp_disabled",
+    "hint": "AI agent access is switched off (agent_mcp_enabled=false). Turn on 'AI Agent / MCP' in the Hardware tab "
+            "or set agent_mcp_enabled=true in ~/.config/sonos-beam/config.json.",
+}
+
+
 def _is_loopback_url(url: str) -> bool:
     host = (urllib.parse.urlsplit(url).hostname or "").lower()
     return host == "localhost" or host == "::1" or host.startswith("127.")
@@ -727,8 +741,11 @@ def arg_bool(args: Dict[str, Any], key: str) -> Optional[bool]:
     return None
 
 
-def execute_standalone_tool(name: str, args: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
-    cfg = load_config()
+def execute_standalone_tool(name: str, args: Dict[str, Any], cfg: Optional[Dict[str, Any]] = None) -> Tuple[bool, Dict[str, Any]]:
+    cfg = load_config() if cfg is None else cfg
+    # Same kill switch as the desktop apps' /mcp (503 agent_mcp_disabled): nothing reaches the speaker or config.
+    if not agent_mcp_enabled(cfg):
+        return False, dict(AGENT_DISABLED, tool=name)
     ip = str(cfg.get("beam_ip", "")).strip()
     rincon = str(cfg.get("beam_rincon", "")).strip()
 
@@ -901,6 +918,8 @@ def handle_standalone_rpc(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if method == "resources/list":
         return {"jsonrpc": "2.0", "id": rid, "result": {"resources": RESOURCES_SPEC}}
     if method == "resources/read":
+        if not agent_mcp_enabled():
+            return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": f"agent_mcp_disabled: {AGENT_DISABLED['hint']}"}}
         uri = str(params.get("uri", ""))
         if uri == "beam://status":
             txt = json.dumps(standalone_status(), indent=2)
@@ -969,6 +988,14 @@ def run_self_test() -> int:
         if not ok:
             print(json.dumps(parsed, indent=2))
             return 1
+    # Kill switch in the standalone fallback: refused before any speaker or config access (no network).
+    ok, payload = execute_standalone_tool("beam_volume", {"action": "mute"},
+                                          cfg={"agent_mcp_enabled": False, "beam_ip": "192.0.2.1"})
+    ok = not ok and payload.get("error") == "agent_mcp_disabled"
+    print(f"[{'PASS' if ok else 'FAIL'}] standalone kill switch (agent_mcp_enabled=false)")
+    if not ok:
+        print(json.dumps(payload, indent=2))
+        return 1
     return 0
 
 
