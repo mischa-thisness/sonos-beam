@@ -17,8 +17,8 @@ Use this skill whenever the user wants to inspect or control a local Sonos Beam 
    - Inspect live schema at `GET http://127.0.0.1:18420/openapi.json`.
    - Read state via `GET http://127.0.0.1:18420/api/v1/status`, subscribe to real-time changes via `GET http://127.0.0.1:18420/api/v1/events`, or invoke tools via `POST http://127.0.0.1:18420/api/v1/tool/<tool_name>`.
 3. **CLI Fallback:**
-   - macOS: `sonos-beam --json status` (and `vol`, `preset`, `night`, `speech`, `output`, `link`, `pixel`, `chime`, `tts`, `mcp-config`).
-   - Windows: `BeamWin.exe --status --json` (and `--vol`, `--preset`, `--output`, `--beamlink`, `--pixel-audio`, `--chime`, `--tts`, `--mcp`, `--mcp-config`).
+   - macOS: `sonos-beam --json status` (and `vol`, `preset`, `night`, `speech`, `output`, `link`, `pixel`, `chime`, `tts`, `scene`, `keepalive`, `doctor`, `mcp-config`).
+   - Windows: `BeamWin.exe --status --json` (and `--vol`, `--preset`, `--output`, `--beamlink`, `--pixel-audio`, `--chime`, `--tts`, `--scene`, `--keepalive`, `--doctor`, `--mcp`, `--mcp-config`; use `BeamCli.exe` with the same arguments when you need the exit code).
 
 ## High-Signal Tool Selection
 

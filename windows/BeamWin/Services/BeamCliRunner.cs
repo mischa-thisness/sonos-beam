@@ -31,7 +31,8 @@ public static class BeamCliRunner
         string first = args[0].ToLowerInvariant();
         return first is "--status" or "--mute" or "--vol" or "--volume" or "--ramp" or "--preset"
             or "--night" or "--speech" or "--loudness" or "--optical" or "--tv"
-            or "--output" or "--chime" or "--tts" or "--push"
+            or "--output" or "--toggle" or "--keepalive" or "--scene" or "--doctor"
+            or "--chime" or "--tts" or "--push"
             or "--bass" or "--treble" or "--height" or "--dialog" or "--autoplay" or "--ungroup"
             or "--led" or "--buttons" or "--ir" or "--sleep" or "--rename" or "--discover" or "--set-ip"
             or "--pixel-audio" or "--pixel"
@@ -252,7 +253,9 @@ public static class BeamCliRunner
                 "--preset <flat|music|cinema|night|voice> | --bass <-10..10> | --treble <-10..10> | --height <-10..10> | " +
                 "--dialog <0..5> | --night [on|off|toggle] | --speech [on|off|toggle] | --loudness [on|off|toggle] | " +
                 "--led <on|off> | --buttons <lock|unlock> | --ir <on|off> | --autoplay <on|off> | --ungroup | --sleep <off|HH:MM:SS> | " +
-                "--optical | --output <beam|speakers|headphones|<name>> | --chime | --tts <text> | --push <file> | " +
+                "--optical | --output <beam|speakers|headphones|<name>> | --toggle (Beam <-> speakers) | " +
+                "--keepalive [status|on|off|toggle] [--json] | --scene <name> [--volume N] [--json] | --doctor [--json] | " +
+                "--chime | --tts <text> | --push <file> | " +
                 "--beamlink [status|mode <auto|host|client|off>|swap|output <follow|spdif>] [--json] | " +
                 "--pixel-audio [status|on|off|start|beam|stop|toggle|gain <0..150>|mute [on|off|toggle]|buffer <35|50|80>|dup [on|off|toggle]] [--json] | " +
                 "--mcp (stdio MCP server) | --mcp-config [http|claude|stdio|vscode|python] | " +
@@ -290,6 +293,31 @@ public static class BeamCliRunner
         if (cmd is "--beamlink" or "--link")
         {
             return await RunBeamLinkCliAsync(filtered.Skip(1).ToList(), asJson);
+        }
+
+        if (cmd == "--keepalive")
+        {
+            return await RunKeepAliveCliAsync(filtered.Skip(1).ToList(), asJson);
+        }
+
+        if (cmd == "--scene")
+        {
+            return await RunSceneCliAsync(filtered.Skip(1).ToList(), asJson);
+        }
+
+        if (cmd == "--doctor")
+        {
+            return await RunDoctorAsync(asJson);
+        }
+
+        // --toggle: Beam (S/PDIF) when it is not the Windows default output, else back to the speakers
+        // (same rule as `sonos-beam toggle` on macOS). Runs as --output with the chosen target.
+        string? outputTarget = null;
+        if (cmd == "--toggle")
+        {
+            var now = WindowsAudioHelper.Inspect(false);
+            outputTarget = now.IsBeamSelected ? "speakers" : "beam";
+            cmd = "--output";
         }
 
         if (cmd == "--discover")
@@ -585,7 +613,7 @@ public static class BeamCliRunner
 
             case "--output":
             {
-                string mode = string.Join(" ", filtered.Skip(1)).Trim();
+                string mode = outputTarget ?? string.Join(" ", filtered.Skip(1)).Trim();
                 string lower = mode.ToLowerInvariant();
                 var audio = WindowsAudioHelper.Inspect(false);
                 string? targetId = lower switch
@@ -1148,5 +1176,248 @@ public static class BeamCliRunner
             else Console.Error.WriteLine("BeamLink unavailable: BeamWin tray instance is not running on 127.0.0.1:18420.");
             return 2;
         }
+    }
+
+    private static readonly string[] SceneNames =
+        { "cinema", "music", "late_night", "focus_headphones", "meeting_mute", "stealth_hardware", "tv_reset" };
+
+    /// <summary>
+    /// One request to the running tray on 127.0.0.1:18420 with the local secret (after the server proves
+    /// it holds it). Returns null when the tray is not reachable; prints and returns status 0 when the
+    /// proof fails.
+    /// </summary>
+    private static async Task<(int Status, string Body)?> TrayRequestAsync(string method, string route, string? jsonBody, bool asJson)
+    {
+        using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(method == "POST" && route.StartsWith("api/v1/scene", StringComparison.Ordinal) ? 30 : 6) };
+        const string baseUrl = "http://127.0.0.1:18420/";
+        try
+        {
+            if (!await VerifyAndAuthorizeAsync(http, baseUrl, LocalControlGuard.LocalAuthorizationHeader(), asJson).ConfigureAwait(false))
+                return (0, "");
+            using var req = new System.Net.Http.HttpRequestMessage(new System.Net.Http.HttpMethod(method), baseUrl + route);
+            if (jsonBody != null)
+                req.Content = new System.Net.Http.StringContent(jsonBody, System.Text.Encoding.UTF8, "application/json");
+            using var resp = await http.SendAsync(req).ConfigureAwait(false);
+            return ((int)resp.StatusCode, await resp.Content.ReadAsStringAsync().ConfigureAwait(false));
+        }
+        catch (Exception ex) when (ex is System.Net.Http.HttpRequestException or TaskCanceledException or System.IO.IOException)
+        {
+            return null;
+        }
+    }
+
+    private static string JsonString(string body, string name)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            return doc.RootElement.TryGetProperty(name, out var el) && el.ValueKind == JsonValueKind.String ? el.GetString() ?? "" : "";
+        }
+        catch (JsonException) { return ""; }
+    }
+
+    private static void PrintJson(string body)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            Console.WriteLine(JsonSerializer.Serialize(doc.RootElement, new JsonSerializerOptions { WriteIndented = true }));
+        }
+        catch (JsonException) { Console.WriteLine(body); }
+    }
+
+    /// <summary>
+    /// --keepalive [status|on|off|toggle]: the tray's optical keep-alive (48 kHz silence to the S/PDIF
+    /// adapter), through the loopback /keepalive routes. The keep-alive lives in the tray process, so the
+    /// tray must be running. Exit codes: 0 ok, 1 could not start (no adapter), 2 usage / tray not running.
+    /// </summary>
+    private static async Task<int> RunKeepAliveCliAsync(List<string> subArgs, bool asJson)
+    {
+        string action = subArgs.Count > 0 ? subArgs[0].ToLowerInvariant() : "status";
+        action = action switch { "start" => "on", "stop" => "off", _ => action };
+        if (action is not ("status" or "on" or "off" or "toggle"))
+        {
+            Console.Error.WriteLine("Usage: --keepalive [status|on|off|toggle] [--json]");
+            return 2;
+        }
+
+        var result = action == "status"
+            ? await TrayRequestAsync("GET", "keepalive", null, asJson).ConfigureAwait(false)
+            : await TrayRequestAsync("POST", "keepalive/" + action, null, asJson).ConfigureAwait(false);
+        if (result is not { } r)
+        {
+            if (asJson) Console.WriteLine("{\"ok\":false,\"error\":\"BeamWin tray not running on 127.0.0.1:18420\"}");
+            else Console.Error.WriteLine("Optical keep-alive unavailable: it runs inside the BeamWin tray, which is not running on 127.0.0.1:18420.");
+            return 2;
+        }
+        if (r.Status == 0) return 2; // server proof failed, already reported
+        if (asJson) PrintJson(r.Body);
+
+        bool running = false, wanted = false;
+        try
+        {
+            using var doc = JsonDocument.Parse(r.Body);
+            running = doc.RootElement.TryGetProperty("running", out var runEl) && runEl.ValueKind == JsonValueKind.True;
+            wanted = doc.RootElement.TryGetProperty("wanted", out var wEl) && wEl.ValueKind == JsonValueKind.True;
+        }
+        catch (JsonException) { }
+
+        if (r.Status == 409)
+        {
+            if (!asJson) Console.Error.WriteLine(JsonString(r.Body, "hint") is { Length: > 0 } hint ? hint : "Optical keep-alive did not start.");
+            return 1;
+        }
+        if (r.Status != 200)
+        {
+            if (!asJson) Console.Error.WriteLine($"Keep-alive request failed ({r.Status}): {r.Body}");
+            return 2;
+        }
+        if (!asJson)
+            Console.WriteLine("Optical keep-alive: " + (running ? "running" : wanted ? "on, waiting for the S/PDIF adapter" : "off"));
+        return 0;
+    }
+
+    /// <summary>
+    /// --scene &lt;name&gt; [--volume N]: runs one of the tray's scene macros (the same ones as the
+    /// beam_scene MCP tool) through POST /api/v1/scene, so the tray must be running with the AI Agent /
+    /// MCP API enabled. Exit codes: 0 every step applied, 1 a step failed, 2 usage / tray unavailable.
+    /// </summary>
+    private static async Task<int> RunSceneCliAsync(List<string> subArgs, bool asJson)
+    {
+        string? scene = subArgs.Count > 0 ? subArgs[0].ToLowerInvariant().Replace('-', '_') : null;
+        int? volume = null;
+        for (int i = 1; i < subArgs.Count; i++)
+        {
+            string raw = subArgs[i].Equals("--volume", StringComparison.OrdinalIgnoreCase) && i + 1 < subArgs.Count ? subArgs[++i] : subArgs[i];
+            if (int.TryParse(raw.TrimEnd('%'), out var v)) volume = Math.Clamp(v, 0, 100);
+            else scene = null;
+        }
+        if (scene == null || !SceneNames.Contains(scene))
+        {
+            Console.Error.WriteLine($"Usage: --scene <{string.Join("|", SceneNames)}> [--volume N] [--json]");
+            return 2;
+        }
+
+        var body = volume is int vol
+            ? JsonSerializer.Serialize(new { scene, volume = vol })
+            : JsonSerializer.Serialize(new { scene });
+        var result = await TrayRequestAsync("POST", "api/v1/scene", body, asJson).ConfigureAwait(false);
+        if (result is not { } r)
+        {
+            if (asJson) Console.WriteLine("{\"ok\":false,\"error\":\"BeamWin tray not running on 127.0.0.1:18420\"}");
+            else Console.Error.WriteLine("Scenes run inside the BeamWin tray, which is not running on 127.0.0.1:18420.");
+            return 2;
+        }
+        if (r.Status == 0) return 2;
+        if (asJson) PrintJson(r.Body);
+        if (r.Status == 503)
+        {
+            if (!asJson) Console.Error.WriteLine("Scenes use the tray's AI Agent / MCP API, which is switched off (agent_mcp_enabled=false). Switch it on in the Hardware tab.");
+            return 2;
+        }
+
+        bool ok = false;
+        try
+        {
+            using var doc = JsonDocument.Parse(r.Body);
+            ok = doc.RootElement.TryGetProperty("ok", out var okEl) && okEl.ValueKind == JsonValueKind.True;
+        }
+        catch (JsonException) { }
+        if (!asJson)
+        {
+            string summary = JsonString(r.Body, "summary");
+            if (ok) Console.WriteLine($"Scene {scene}: {summary}");
+            else Console.Error.WriteLine($"Scene {scene} not fully applied ({r.Status}): {(JsonString(r.Body, "hint") is { Length: > 0 } h ? h : r.Body)}");
+        }
+        return ok ? 0 : r.Status == 400 ? 2 : 1;
+    }
+
+    /// <summary>
+    /// --doctor: read-only health check of everything the CLI and tray depend on. Changes nothing (no
+    /// discovery, no config write). Exit code 0 when nothing failed (warnings allowed), else 1.
+    /// </summary>
+    private static async Task<int> RunDoctorAsync(bool asJson)
+    {
+        var checks = new List<(string Name, string Level, string Detail)>();
+
+        var cfg = BeamConfig.Load();
+        var state = BeamConfig.State;
+        bool cfgUsable = state is BeamConfig.ConfigFileState.Ok or BeamConfig.ConfigFileState.Missing;
+        checks.Add(("config", cfgUsable ? (state == BeamConfig.ConfigFileState.Ok ? "ok" : "warn") : "fail",
+            cfgUsable
+                ? (state == BeamConfig.ConfigFileState.Ok ? BeamConfig.ConfigPath : $"no config yet, defaults apply ({BeamConfig.ConfigPath})")
+                : $"{state.ToString().ToLowerInvariant()}: {BeamConfig.Problem ?? BeamConfig.ConfigPath}"));
+
+        string ip = cfg.BeamIp?.Trim() ?? "";
+        if (string.IsNullOrEmpty(ip))
+        {
+            checks.Add(("speaker", "warn", "no speaker configured; run --discover or --set-ip <ip>"));
+        }
+        else
+        {
+            var info = await SonosDiscovery.FetchDeviceInfoAsync(ip, 2000).ConfigureAwait(false);
+            checks.Add(info != null
+                ? ("speaker", "ok", $"{info.Room} ({info.Model}) answers at {ip}")
+                : ("speaker", "fail", $"no Sonos speaker answers at {ip}:1400; run --discover if its address changed"));
+        }
+
+        try
+        {
+            var audio = WindowsAudioHelper.Inspect(false);
+            checks.Add(audio.SpdifConnected
+                ? ("spdif_adapter", "ok", audio.SpdifDeviceName + (audio.IsBeamSelected ? " (default output)" : ""))
+                : ("spdif_adapter", "warn", "no USB S/PDIF (optical) adapter found; see --devices"));
+            checks.Add(("default_output", "ok", string.IsNullOrEmpty(audio.DefaultOutputName) ? "none" : audio.DefaultOutputName));
+        }
+        catch (Exception ex)
+        {
+            checks.Add(("spdif_adapter", "fail", "could not read audio devices: " + ex.Message));
+        }
+
+        bool hasToken = LocalControlGuard.LocalAuthorizationHeader() != null;
+        checks.Add(("local_token", hasToken ? "ok" : "warn",
+            hasToken ? LocalControlGuard.LocalTokenPath : $"missing ({LocalControlGuard.LocalTokenPath}); start the BeamWin tray once to create it"));
+
+        string trayDetail;
+        string trayLevel;
+        try
+        {
+            using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(3) };
+            if (hasToken)
+            {
+                bool proven = await LocalControlGuard.VerifyLocalServerAsync(http, "http://127.0.0.1:18420/").ConfigureAwait(false);
+                (trayLevel, trayDetail) = proven
+                    ? ("ok", "running on 127.0.0.1:18420")
+                    : ("warn", LocalControlGuard.ServerProofFailedMessage);
+            }
+            else
+            {
+                // Throws when nothing listens; any answer means something holds the port.
+                using var resp = await http.GetAsync("http://127.0.0.1:18420/openapi.json").ConfigureAwait(false);
+                (trayLevel, trayDetail) = ("warn", "something answers on 127.0.0.1:18420, but there is no local secret to check that it is BeamWin");
+            }
+        }
+        catch (Exception ex) when (ex is System.Net.Http.HttpRequestException or TaskCanceledException or System.IO.IOException)
+        {
+            (trayLevel, trayDetail) = ("warn", "not running (keep-alive, BeamLink, Pixel Audio and scenes need it)");
+        }
+        checks.Add(("tray", trayLevel, trayDetail));
+        checks.Add(("agent_api", "ok", cfg.AgentMcpEnabled ? "enabled (agent_mcp_enabled)" : "disabled (agent_mcp_enabled=false)"));
+
+        bool failed = checks.Any(c => c.Level == "fail");
+        if (asJson)
+        {
+            Console.WriteLine(JsonSerializer.Serialize(new
+            {
+                ok = !failed,
+                checks = checks.Select(c => new { name = c.Name, level = c.Level, detail = c.Detail })
+            }, new JsonSerializerOptions { WriteIndented = true }));
+        }
+        else
+        {
+            foreach (var c in checks)
+                Console.WriteLine($"{c.Level.ToUpperInvariant(),-4}  {c.Name,-14} {c.Detail}");
+        }
+        return failed ? 1 : 0;
     }
 }

@@ -14,6 +14,7 @@ public sealed class LocalLosslessStreamServer : IDisposable
     public Func<byte[]>? StatusProvider { get; set; }
     public Func<string, string, (int StatusCode, byte[] Body)>? BeamLinkHandler { get; set; }
     public Func<string, string, (int StatusCode, byte[] Body)>? PixelAudioHandler { get; set; }
+    public Func<string, string, (int StatusCode, byte[] Body)>? KeepAliveHandler { get; set; }
     public Func<IPAddress, string?, bool>? PixelControlAuthorizer { get; set; }
     public Func<IPAddress, string?, bool>? AgentControlAuthorizer { get; set; }
     public Func<string, string, string, byte[], Dictionary<string, string>, Task<(int StatusCode, string ContentType, byte[] Body, Dictionary<string, string>? ExtraHeaders)>>? AgentHttpHandler { get; set; }
@@ -763,6 +764,46 @@ public sealed class LocalLosslessStreamServer : IDisposable
                         };
                         var bhdr = Encoding.ASCII.GetBytes($"HTTP/1.1 {statusText}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n");
                         await stream.WriteAsync(bhdr, ct).ConfigureAwait(false);
+                        if (method != "HEAD" && body.Length > 0)
+                            await stream.WriteAsync(body, ct).ConfigureAwait(false);
+                        await stream.FlushAsync(ct).ConfigureAwait(false);
+                        return;
+                    }
+                }
+
+                if (string.Equals(key, "keepalive", StringComparison.OrdinalIgnoreCase) ||
+                    key.StartsWith("keepalive/", StringComparison.OrdinalIgnoreCase))
+                {
+                    // Optical keep-alive for the CLI and Raycast (BeamWin.exe --keepalive): loopback callers
+                    // holding the local secret only, like /beamlink/*. Not an agent route (agents use
+                    // beam_audio_route), so the agent kill switch does not apply.
+                    if (!localAuthorized || hasOriginHeader)
+                    {
+                        bool needLocal = !hasOriginHeader && isLoopback;
+                        var forbidden = Encoding.UTF8.GetBytes(needLocal ? LocalTokenRequiredJson : "{\"ok\":false,\"error\":\"loopback_only\"}");
+                        var fhdr = Encoding.ASCII.GetBytes($"HTTP/1.1 {(needLocal ? "401 Unauthorized" : "403 Forbidden")}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {forbidden.Length}\r\nConnection: close\r\n\r\n");
+                        await stream.WriteAsync(fhdr, ct).ConfigureAwait(false);
+                        if (method != "HEAD")
+                            await stream.WriteAsync(forbidden, ct).ConfigureAwait(false);
+                        await stream.FlushAsync(ct).ConfigureAwait(false);
+                        return;
+                    }
+
+                    if (KeepAliveHandler != null)
+                    {
+                        connCts.CancelAfter(Timeout.Infinite);
+                        var (code, body) = KeepAliveHandler(method, key.ToLowerInvariant());
+                        connCts.CancelAfter(SendIdleTimeoutMs);
+                        string statusText = code switch
+                        {
+                            200 => "200 OK",
+                            405 => "405 Method Not Allowed",
+                            409 => "409 Conflict",
+                            500 => "500 Internal Server Error",
+                            _ => "400 Bad Request"
+                        };
+                        var khdr = Encoding.ASCII.GetBytes($"HTTP/1.1 {statusText}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n");
+                        await stream.WriteAsync(khdr, ct).ConfigureAwait(false);
                         if (method != "HEAD" && body.Length > 0)
                             await stream.WriteAsync(body, ct).ConfigureAwait(false);
                         await stream.FlushAsync(ct).ConfigureAwait(false);

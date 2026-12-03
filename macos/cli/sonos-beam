@@ -1314,7 +1314,79 @@ def _verify_beam_app(secret: str, timeout: float = 3.0) -> bool:
     return isinstance(proof, str) and hmac.compare_digest(proof.strip().lower(), want)
 
 
-def _beam_app_api(method: str, path: str, timeout: float = 3.0) -> tuple[int, dict]:
+# Scene macros served by Beam.app / BeamWin at POST /api/v1/scene (the beam_scene MCP tool).
+SCENE_NAMES = ("cinema", "music", "late_night", "focus_headphones", "meeting_mute", "stealth_hardware", "tv_reset")
+
+
+def run_doctor() -> Tuple[bool, list]:
+    """Read-only health check. Returns (no check failed, [{name, level, detail}]). Writes nothing."""
+    checks = []
+
+    def add(name: str, level: str, detail: str) -> None:
+        checks.append({"name": name, "level": level, "detail": detail})
+
+    cfg = load_config()
+    state = config_state()
+    if state == "ok":
+        add("config", "ok", str(CONFIG_FILE))
+    elif state == "missing":
+        add("config", "warn", f"no config yet, defaults apply ({CONFIG_FILE})")
+    else:
+        add("config", "fail", f"{state}: {config_problem() or CONFIG_FILE}")
+
+    ip = str(cfg.get("beam_ip") or "").strip()
+    if not ip:
+        add("speaker", "warn", "no speaker configured; run `sonos-beam discover` or `sonos-beam set-ip <ip>`")
+    else:
+        info = fetch_sonos_device_info(ip, timeout=2.0)
+        if info:
+            add("speaker", "ok", f"{info.get('room')} ({info.get('model')}) answers at {ip}")
+        else:
+            add("speaker", "fail", f"no Sonos speaker answers at {ip}:1400; run `sonos-beam discover` if its address changed")
+
+    try:
+        spdif = find_spdif_device()
+        if spdif:
+            add("spdif_adapter", "ok", spdif["name"] + (" (default output)" if spdif.get("is_default") else ""))
+        else:
+            add("spdif_adapter", "warn", "no USB S/PDIF (optical) adapter found; see `sonos-beam devices`")
+    except Exception as e:
+        add("spdif_adapter", "fail", f"could not read audio devices ({type(e).__name__})")
+
+    add("switchaudiosource", "ok" if Path(SWITCH_AUDIO).exists() else "warn",
+        SWITCH_AUDIO if Path(SWITCH_AUDIO).exists() else "not installed (brew install switchaudio-osx); used to switch the macOS output")
+    ka = keepalive_status()
+    add("keepalive_helper", "ok" if KEEPALIVE_BIN.exists() else "warn",
+        (f"{KEEPALIVE_BIN} ({'running' if ka['running'] else 'stopped'})") if KEEPALIVE_BIN.exists()
+        else f"not built at {KEEPALIVE_BIN} (only `sonos-beam keepalive` needs it; Beam.app has its own)")
+
+    tok = read_local_token()
+    add("local_token", "ok" if tok else "warn",
+        str(LOCAL_TOKEN_FILE) if tok else f"missing ({LOCAL_TOKEN_FILE}); start Beam.app once to create it")
+    try:
+        if tok:
+            if _verify_beam_app(tok, timeout=2.0):
+                add("beam_app", "ok", "running on 127.0.0.1:18420")
+            else:
+                add("beam_app", "warn", SERVER_PROOF_FAILED)
+        else:
+            conn = http.client.HTTPConnection("127.0.0.1", 18420, timeout=2.0)
+            conn.request("GET", "/openapi.json")
+            conn.getresponse().read()
+            conn.close()
+            add("beam_app", "warn", "something answers on 127.0.0.1:18420, but there is no local secret to check that it is Beam.app")
+    except OSError:
+        add("beam_app", "warn", "not running (link, pixel and scene need it)")
+
+    script = find_mcp_script()
+    add("mcp_script", "ok" if script else "warn",
+        str(script) if script else f"sonos_beam_mcp.py not found; set {MCP_SCRIPT_ENV} for `mcp-config claude|stdio`")
+    add("agent_api", "ok", "enabled (agent_mcp_enabled)" if cfg.get("agent_mcp_enabled", True) is not False
+        else "disabled (agent_mcp_enabled=false)")
+    return not any(c["level"] == "fail" for c in checks), checks
+
+
+def _beam_app_api(method: str, path: str, timeout: float = 3.0, body: dict | None = None) -> tuple[int, dict]:
     try:
         headers = {}
         tok = read_local_token()
@@ -1322,8 +1394,12 @@ def _beam_app_api(method: str, path: str, timeout: float = 3.0) -> tuple[int, di
             if not _verify_beam_app(tok, timeout=timeout):
                 return 0, {"ok": False, "error": "server_proof_failed", "hint": SERVER_PROOF_FAILED}
             headers["Authorization"] = f"Bearer {tok}"
+        payload = None
+        if body is not None:
+            payload = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
         conn = http.client.HTTPConnection("127.0.0.1", 18420, timeout=timeout)
-        conn.request(method, path, headers=headers)
+        conn.request(method, path, body=payload, headers=headers)
         resp = conn.getresponse()
         raw = resp.read().decode("utf-8", errors="replace")
         conn.close()
@@ -1686,6 +1762,16 @@ def main():
     p_mcp = sub.add_parser("mcp-config", help="Print ready-to-paste MCP client JSON config")
     p_mcp.add_argument("client", nargs="?", choices=["http", "claude", "cursor", "antigravity", "codex", "vscode", "stdio"], default="http")
 
+    p_scene = sub.add_parser("scene", help="Run a Beam.app scene macro (needs Beam.app with the AI Agent / MCP API on)")
+    p_scene.add_argument("name", choices=list(SCENE_NAMES))
+    p_scene.add_argument("--volume", type=int, help="Optional target volume (0-100)")
+
+    sub.add_parser("doctor", help="Read-only health check: config, speaker, S/PDIF adapter, Beam.app, helpers")
+
+    p_cfg = sub.add_parser("config", help="Inspect config.json (check | path | get <key>); edit settings in Beam.app")
+    p_cfg.add_argument("action", nargs="?", choices=["check", "path", "get"], default="check")
+    p_cfg.add_argument("key", nargs="?", help="Key for `config get`")
+
     args = parser.parse_args()
     cmd = args.cmd or "status"
 
@@ -1717,6 +1803,52 @@ def main():
         else:
             cfg_out = {"mcpServers": {"sonos-beam": {"url": "http://127.0.0.1:18420/mcp", "headers": headers}}}
         print(json.dumps(cfg_out, indent=2))
+        return
+
+    if cmd == "config":
+        # Read-only: settings are changed in Beam.app (or BeamWin.exe --config set on Windows).
+        cfg_now = load_config()
+        state = config_state()
+        usable = state in ("ok", "missing")
+        if args.action == "path":
+            print(CONFIG_FILE)
+            return
+        if args.action == "get":
+            if not args.key:
+                print("Usage: sonos-beam config get <key>", file=sys.stderr)
+                sys.exit(2)
+            if args.key not in cfg_now:
+                print(f"{args.key} is not set in {CONFIG_FILE}; the app default applies.", file=sys.stderr)
+            print(json.dumps(cfg_now.get(args.key)))
+            sys.exit(0 if usable else 3)
+        problem = config_problem()
+        emit({"ok": usable, "path": str(CONFIG_FILE), "state": state, "problem": problem},
+             [f"OK: {CONFIG_FILE}" if state == "ok" else
+              f"No config yet (defaults apply): {CONFIG_FILE}" if state == "missing" else
+              f"NOT USABLE ({state}): {CONFIG_FILE}"])
+        sys.exit(0 if usable else 3)
+
+    if cmd == "doctor":
+        healthy, checks = run_doctor()
+        emit({"ok": healthy, "checks": checks},
+             [f"{c['level'].upper():<4}  {c['name']:<18} {c['detail']}" for c in checks])
+        sys.exit(0 if healthy else 1)
+
+    if cmd == "scene":
+        payload = {"scene": args.name}
+        if args.volume is not None:
+            payload["volume"] = max(0, min(100, args.volume))
+        code, data = _beam_app_api("POST", "/api/v1/scene", timeout=30.0, body=payload)
+        if code == 503:
+            emit(data, ["✗ Scenes use Beam.app's AI Agent / MCP API, which is switched off (agent_mcp_enabled=false)."])
+            sys.exit(2)
+        if code == 0:
+            emit(data, [f"✗ Scene {args.name}: {data.get('hint') or data.get('error')}"])
+            sys.exit(2)
+        if code != 200 or not data.get("ok"):
+            emit(data, [f"✗ Scene {args.name} not fully applied: {data.get('hint') or data.get('error', f'HTTP {code}')}"])
+            sys.exit(2 if code == 400 else 1)
+        emit(data, [f"✓ Scene {args.name}: {data.get('summary', '')}"])
         return
 
     if cmd == "discover":

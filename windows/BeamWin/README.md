@@ -35,6 +35,10 @@ Native `.NET 10` WPF + Win32 system-tray control center for Sonos Beam Gen 2 (an
   BeamWin.exe --sleep <off|HH:MM:SS>
   BeamWin.exe --optical
   BeamWin.exe --output <beam|speakers|headphones|<device>>
+  BeamWin.exe --toggle                                     # Beam (S/PDIF) <-> speakers, like `sonos-beam toggle`
+  BeamWin.exe --keepalive [status|on|off|toggle] [--json]  # optical keep-alive in the running tray
+  BeamWin.exe --scene <cinema|music|late_night|focus_headphones|meeting_mute|stealth_hardware|tv_reset> [--volume N] [--json]
+  BeamWin.exe --doctor [--json]                            # read-only health check; exit 1 when a check fails
   BeamWin.exe --chime
   BeamWin.exe --tts "Dinner is ready"
   BeamWin.exe --push "C:\Music\track.flac"
@@ -44,6 +48,7 @@ Native `.NET 10` WPF + Win32 system-tray control center for Sonos Beam Gen 2 (an
   BeamWin.exe --mcp-config [http|claude|stdio|vscode|python]
   BeamWin.exe --config [check|path|get <key>|set <key> <value>] [--json]   # config.json only; exit 3 = file broken, nothing written
   ```
+  `--keepalive` and `--scene` act on the running tray (the keep-alive lives in the tray process; `--keepalive` uses the local-secret-only `/keepalive` routes). `--scene` runs the tray's `beam_scene` macros through `POST /api/v1/scene`, so it needs the **AI Agent / MCP** switch on and the agent volume ceiling applies to its `--volume`. `--doctor` checks config.json, the configured speaker, the S/PDIF adapter, the local secret and the tray, and changes nothing. The same commands exist in the macOS CLI (`sonos-beam toggle | keepalive | scene | doctor | config`); `tests/test_cli_parity.py` fails when one CLI gains a command the other lacks.
   **Scripts and exit codes:** `BeamWin.exe` is a GUI-subsystem program, so `cmd.exe` and PowerShell do not wait for it and do not see its exit code unless its output is piped or redirected. For scripting use **`BeamCli.exe`** (published next to `BeamWin.exe` by `build.ps1`): it takes the same arguments, runs `BeamWin.exe`, relays stdin/stdout/stderr, waits and exits with BeamWin's exit code (`0` ok, `1` error, `2` usage error, bad value or, for `--status`, speaker offline, `3` config file unusable), so `%ERRORLEVEL%` and `$LASTEXITCODE` work. Ctrl+C or closing the console also ends the command (e.g. a running `--push`). Without `BeamCli.exe`, pipe the output instead: `BeamWin.exe --status | Out-String` waits and sets `$LASTEXITCODE`.
 
 ## Build & Publish

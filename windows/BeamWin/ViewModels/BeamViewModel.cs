@@ -1064,6 +1064,7 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
         StreamServer.StatusProvider = () => LinkEngine.GetStatusJsonBytes();
         StreamServer.BeamLinkHandler = HandleBeamLinkHttp;
         StreamServer.PixelAudioHandler = HandlePixelAudioHttp;
+        StreamServer.KeepAliveHandler = HandleKeepAliveHttp;
         StreamServer.PixelControlAuthorizer = AuthorizePixelRemoteControl;
         StreamServer.AgentControlAuthorizer = BeamAgentServer.AuthorizeAgentRequest;
         StreamServer.AgentHttpHandler = AgentServer.HandleHttpAsync;
@@ -1431,6 +1432,48 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
         }
         return (400, "{\"ok\":false,\"error\":\"unknown_route\"}"u8.ToArray());
     }
+
+    /// <summary>
+    /// Loopback /keepalive (GET: state) and /keepalive/{on|off|toggle} (POST) for the CLI and Raycast
+    /// (BeamWin.exe --keepalive). Same rules as the tray toggle: "on" without a connected S/PDIF adapter
+    /// switches nothing on and answers 409 with the reason.
+    /// </summary>
+    private (int StatusCode, byte[] Body) HandleKeepAliveHttp(string method, string key)
+    {
+        if (key == "keepalive")
+        {
+            if (method is not ("GET" or "HEAD")) return (405, "{\"ok\":false,\"error\":\"method_not_allowed\"}"u8.ToArray());
+            return (200, KeepAliveStatusJson(null));
+        }
+        if (method != "POST") return (405, "{\"ok\":false,\"error\":\"method_not_allowed\"}"u8.ToArray());
+
+        string action = key.StartsWith("keepalive/", StringComparison.Ordinal) ? key["keepalive/".Length..] : "";
+        if (action == "toggle") action = KeepAlive.IsWanted || KeepAlive.IsRunning ? "off" : "on";
+        string? problem = null;
+        switch (action)
+        {
+            case "on":
+                var audio = WindowsAudioHelper.Inspect(KeepAlive.IsRunning);
+                problem = KeepAlive.Enable(audio.SpdifConnected ? audio.SpdifDeviceId : "", audio.SpdifDeviceName);
+                break;
+            case "off":
+                KeepAlive.Disable();
+                break;
+            default:
+                return (400, "{\"ok\":false,\"error\":\"invalid_action\"}"u8.ToArray());
+        }
+        _ = RefreshAsync(fullOverride: true);
+        return (problem == null ? 200 : 409, KeepAliveStatusJson(problem));
+    }
+
+    private byte[] KeepAliveStatusJson(string? problem) => System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new
+    {
+        ok = problem == null,
+        running = KeepAlive.IsRunning,
+        wanted = KeepAlive.IsWanted,
+        error = problem == null ? null : "keepalive_unavailable",
+        hint = problem == null ? null : "Optical keep-alive did not start: " + problem
+    });
 
     public void SetLinkBufferMs(int ms)
     {

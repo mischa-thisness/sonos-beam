@@ -56,7 +56,7 @@ Licensed under the [MIT License](LICENSE).
   - **Host Bridge Mode (All Apps, Zero Popups):** Triggers desktop `Beam.app` / `BeamWin` over `:18420` to pull raw `48 kHz` stereo PCM via `scrcpy-server` over USB or Wireless ADB.
   - **Direct BeamLink UDP Mode (No ADB Required):** Captures audio on-device via `MediaProjection` + `AudioPlaybackCapture` and streams `4 ms` `BLNK` (`flags=1`) packets directly to `UDP :18422`.
   - **Direct Sonos LAN Control:** Control Sonos volume, mute, Optical TV, EQ presets, Night Sound, Speech, and Loudness directly from Android even when both computers are asleep.
-- **Full CLI & Raycast Parity:** Identical CLI capabilities (`sonos-beam` on macOS, `BeamWin.exe` on Windows) and matching 11-script Raycast packs (`macos/raycast/` and `windows/raycast/`).
+- **Full CLI & Raycast Parity:** The same CLI commands (`sonos-beam` on macOS, `BeamWin.exe` / `BeamCli.exe` on Windows), including `toggle`, `keepalive`, `scene`, `doctor` and `config`, checked by `tests/test_cli_parity.py`, and matching 11-script Raycast packs (`macos/raycast/` and `windows/raycast/`) that work from any clone location.
 
 ---
 
