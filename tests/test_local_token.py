@@ -217,7 +217,7 @@ class CliLocalTokenTests(unittest.TestCase):
                 sent["host"] = host
                 self._resp = None
 
-            def request(self, method, path, headers=None):
+            def request(self, method, path, body=None, headers=None):
                 headers = dict(headers or {})
                 if path == "/local-proof":
                     sent["proof_headers"] = headers
