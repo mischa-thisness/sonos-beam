@@ -15,6 +15,8 @@ import concurrent.futures
 import contextlib
 import ctypes
 import functools
+import hashlib
+import hmac
 import http.client
 import http.server
 import ipaddress
@@ -1041,13 +1043,44 @@ def read_local_token():
     return text.lower()
 
 
+# Server proof: before sending the local secret, check that whatever answers on 127.0.0.1:18420 holds it
+# too (another process could have taken the port while Beam.app was not running). Mirrors
+# mcp/sonos_beam_mcp.py, windows/BeamWin/Services/LocalControlGuard.cs and BeamAgentServer.swift.
+SERVER_PROOF_CONTEXT = "sonos-beam-server-proof:"
+SERVER_PROOF_FAILED = ("Whatever answers on 127.0.0.1:18420 could not prove it holds the local secret, so the secret "
+                       "was not sent. Another program may hold the port, or Beam.app is older than this CLI: "
+                       "update and restart it.")
+
+
+def _verify_beam_app(secret: str, timeout: float = 3.0) -> bool:
+    """True when the server on 127.0.0.1:18420 proves it holds `secret`. Raises OSError when nothing answers."""
+    challenge = secrets.token_hex(16)
+    conn = http.client.HTTPConnection("127.0.0.1", 18420, timeout=timeout)
+    try:
+        conn.request("GET", "/local-proof", headers={"X-Beam-Challenge": challenge})
+        resp = conn.getresponse()
+        body = resp.read(4096)
+        if resp.status != 200:
+            return False
+    finally:
+        conn.close()
+    try:
+        proof = json.loads(body.decode("utf-8")).get("proof")
+    except Exception:
+        return False
+    want = hmac.new(secret.encode("ascii"), (SERVER_PROOF_CONTEXT + challenge).encode("ascii"), hashlib.sha256).hexdigest()
+    return isinstance(proof, str) and hmac.compare_digest(proof.strip().lower(), want)
+
+
 def _beam_app_api(method: str, path: str, timeout: float = 3.0) -> tuple[int, dict]:
     try:
-        conn = http.client.HTTPConnection("127.0.0.1", 18420, timeout=timeout)
         headers = {}
         tok = read_local_token()
         if tok:
+            if not _verify_beam_app(tok, timeout=timeout):
+                return 0, {"ok": False, "error": "server_proof_failed", "hint": SERVER_PROOF_FAILED}
             headers["Authorization"] = f"Bearer {tok}"
+        conn = http.client.HTTPConnection("127.0.0.1", 18420, timeout=timeout)
         conn.request(method, path, headers=headers)
         resp = conn.getresponse()
         raw = resp.read().decode("utf-8", errors="replace")

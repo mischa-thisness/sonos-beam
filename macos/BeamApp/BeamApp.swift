@@ -628,10 +628,13 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
         // Bearer the local secret or agent_remote_token.
         var authToken: String? = nil
         var bearerToken: String? = nil
+        var challenge: String? = nil
         for line in lines.dropFirst() {
             if line.isEmpty { break }
             let low = line.lowercased()
-            if low.hasPrefix("origin:") {
+            if low.hasPrefix("x-beam-challenge:") {
+                challenge = line.dropFirst("x-beam-challenge:".count).trimmingCharacters(in: .whitespaces)
+            } else if low.hasPrefix("origin:") {
                 hasOrigin = true
             } else if low.hasPrefix("host:") {
                 hostHeader = line.dropFirst("host:".count).trimmingCharacters(in: .whitespaces)
@@ -657,6 +660,26 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
         }
         if BeamHTTPGuard.isCrossSiteBrowserRequest(fetchSite) {
             sendJSON(fd, status: "403 Forbidden", body: Data("{\"ok\":false,\"error\":\"cross_site_forbidden\"}".utf8), method: method)
+            return
+        }
+
+        // Server proof for local clients (see BeamHTTPGuard.computeServerProof). Answered only on a
+        // loopback-to-loopback connection, so a socket on a LAN address cannot be used to relay it.
+        if routeKey == BeamHTTPGuard.serverProofRoute {
+            var local = sockaddr_in()
+            var localLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let gotLocal = withUnsafeMutablePointer(to: &local) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &localLen) }
+            } == 0
+            let localIsLoopback = gotLocal && UInt32(bigEndian: local.sin_addr.s_addr) >> 24 == 127
+            let allowed = isLoopback && localIsLoopback && !hasOrigin && (method == "GET" || method == "HEAD")
+            if allowed, let proof = BeamHTTPGuard.computeServerProof(challenge) {
+                sendJSON(fd, status: "200 OK", body: Data("{\"ok\":true,\"proof\":\"\(proof)\"}".utf8), method: method)
+            } else if allowed {
+                sendJSON(fd, status: "400 Bad Request", body: Data("{\"ok\":false,\"error\":\"bad_challenge\"}".utf8), method: method)
+            } else {
+                sendJSON(fd, status: "403 Forbidden", body: Data("{\"ok\":false,\"error\":\"loopback_only\"}".utf8), method: method)
+            }
             return
         }
 
@@ -4395,6 +4418,7 @@ private func renderMacPreview(to outDir: String) {
     // Pull live BeamLink snapshot from already-running Beam.app (:18420) if active
     if let url = URL(string: "http://127.0.0.1:18420/beamlink"),
        let auth = BeamHTTPGuard.localAuthorizationHeader(),
+       BeamHTTPGuard.verifyLocalServer(),
        let data = { () -> Data? in
            var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2)
            req.setValue(auth, forHTTPHeaderField: "Authorization")

@@ -1646,9 +1646,11 @@ public sealed class BeamAgentServer
             Console.Error.WriteLine($"sonos-beam: not sending SONOS_BEAM_TOKEN over plain HTTP to {baseUrl}; use Tailscale or HTTPS, or set SONOS_BEAM_ALLOW_LAN_TOKEN=1");
             remoteToken = null;
         }
-        string? authHeader = !string.IsNullOrEmpty(remoteToken) ? "Bearer " + remoteToken
-            : baseIsLoopback ? LocalControlGuard.LocalAuthorizationHeader() : null;
-        if (authHeader != null) http.DefaultRequestHeaders.TryAddWithoutValidation("Authorization", authHeader);
+        if (!string.IsNullOrEmpty(remoteToken)) http.DefaultRequestHeaders.TryAddWithoutValidation("Authorization", "Bearer " + remoteToken);
+        // The local secret goes only to a loopback server that first proves it holds the same secret
+        // (another program could own the port while BeamWin is not running).
+        string? localAuth = string.IsNullOrEmpty(remoteToken) && baseIsLoopback ? LocalControlGuard.LocalAuthorizationHeader() : null;
+        bool proofWarned = false;
         string? line;
         while ((line = await stdin.ReadLineAsync().ConfigureAwait(false)) != null)
         {
@@ -1665,8 +1667,19 @@ public sealed class BeamAgentServer
             // Fast-path: proxy to live BeamWin tray server (:18420/mcp)
             try
             {
+                if (localAuth != null && !await LocalControlGuard.VerifyLocalServerAsync(http, baseUrl).ConfigureAwait(false))
+                {
+                    if (!proofWarned)
+                    {
+                        proofWarned = true;
+                        Console.Error.WriteLine("sonos-beam: " + LocalControlGuard.ServerProofFailedMessage + " Using the standalone fallback.");
+                    }
+                    throw new InvalidOperationException("server proof failed");
+                }
                 using var content = new StringContent(line, Encoding.UTF8, "application/json");
-                using var resp = await http.PostAsync($"{baseUrl}/mcp", content).ConfigureAwait(false);
+                using var postReq = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/mcp") { Content = content };
+                if (localAuth != null) postReq.Headers.TryAddWithoutValidation("Authorization", localAuth);
+                using var resp = await http.SendAsync(postReq).ConfigureAwait(false);
                 if (resp.StatusCode == HttpStatusCode.Accepted) continue;
                 var respText = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
                 if (!string.IsNullOrWhiteSpace(respText))

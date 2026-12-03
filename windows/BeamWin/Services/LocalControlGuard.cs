@@ -214,6 +214,74 @@ public static class LocalControlGuard
         return token == null ? null : "Bearer " + token;
     }
 
+    // -----------------------------------------------------------------------
+    // Server proof: local clients check that whatever answers on 127.0.0.1:18420 holds the local secret
+    // before they send it (another process could have taken the port while the app was not running).
+    // GET /local-proof with X-Beam-Challenge: <32..128 hex> returns {"ok":true,"proof":"<hex>"} where
+    // proof = HMAC-SHA256(key: local secret as ASCII hex, message: ServerProofContext + challenge).
+    // Mirrored in macos/BeamApp/BeamAgentServer.swift, mcp/sonos_beam_mcp.py and macos/cli/sonos-beam.
+    // -----------------------------------------------------------------------
+
+    public const string ServerProofRoute = "local-proof";
+    public const string ServerChallengeHeader = "X-Beam-Challenge";
+    public const string ServerProofContext = "sonos-beam-server-proof:";
+
+    public static bool IsWellFormedChallenge(string? s) =>
+        s != null && s.Length is >= 32 and <= 128 && s.All(char.IsAsciiHexDigit);
+
+    /// <summary>Server side: the proof for <paramref name="challenge"/>, or null when it is malformed or there is no secret.</summary>
+    public static string? ComputeServerProof(string? challenge)
+    {
+        if (!IsWellFormedChallenge(challenge)) return null;
+        string? secret;
+        lock (TokenLock)
+        {
+            secret = _cachedToken ??= TryReadLocalToken();
+        }
+        return secret == null ? null : ServerProofFor(secret, challenge!);
+    }
+
+    private static string ServerProofFor(string secret, string challenge)
+    {
+        var mac = System.Security.Cryptography.HMACSHA256.HashData(
+            System.Text.Encoding.ASCII.GetBytes(secret),
+            System.Text.Encoding.ASCII.GetBytes(ServerProofContext + challenge.ToLowerInvariant()));
+        return Convert.ToHexString(mac).ToLowerInvariant();
+    }
+
+    /// <summary>
+    /// Client side: asks the server at loopback <paramref name="baseUrl"/> to prove it holds the local
+    /// secret. Call it before adding the secret to <paramref name="http"/> (no Authorization header is
+    /// sent). False when there is no secret or the answer is missing or wrong; connection failures throw.
+    /// </summary>
+    public static async Task<bool> VerifyLocalServerAsync(System.Net.Http.HttpClient http, string baseUrl)
+    {
+        var secret = TryReadLocalToken();
+        if (secret == null) return false;
+        var challenge = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
+        using var req = new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Get, baseUrl.TrimEnd('/') + "/" + ServerProofRoute);
+        req.Headers.TryAddWithoutValidation(ServerChallengeHeader, challenge);
+        using var resp = await http.SendAsync(req).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode) return false;
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(await resp.Content.ReadAsStringAsync().ConfigureAwait(false));
+            if (!doc.RootElement.TryGetProperty("proof", out var p) || p.ValueKind != System.Text.Json.JsonValueKind.String) return false;
+            var got = System.Text.Encoding.ASCII.GetBytes((p.GetString() ?? "").Trim().ToLowerInvariant());
+            var want = System.Text.Encoding.ASCII.GetBytes(ServerProofFor(secret, challenge));
+            return got.Length == want.Length && System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(got, want);
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Shown when the loopback server could not prove it holds the local secret.</summary>
+    public const string ServerProofFailedMessage =
+        "Whatever answers on 127.0.0.1:18420 could not prove it holds the local secret, so the secret was not sent. " +
+        "Another program may hold the port, or BeamWin / Beam.app is older than this client: update and restart it.";
+
     private static bool IsWellFormedToken(string s) =>
         s.Length == 64 && s.All(char.IsAsciiHexDigit);
 

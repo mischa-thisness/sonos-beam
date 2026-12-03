@@ -378,6 +378,8 @@ final class BeamLinkEngine: @unchecked Sendable {
     private var txSeq: UInt32 = 0
     private var txRms: Float = 0
     private var statusDetail: String = "Standby"
+    // Set when :18422/:18423 could not be bound (another program holds them); shown instead of statusDetail.
+    private var udpBindError: String?
 
     private var audioSock: Int32 = -1
     private var ctrlSock: Int32 = -1
@@ -549,6 +551,13 @@ final class BeamLinkEngine: @unchecked Sendable {
 
         audioSock = makeUDPSocket(port: Self.audioPort)
         ctrlSock = makeUDPSocket(port: Self.ctrlPort)
+        if audioSock < 0 || ctrlSock < 0 {
+            let msg = "BeamLink off · UDP :\(Self.audioPort)/:\(Self.ctrlPort) is in use by another program (restart Beam once it is free)"
+            NSLog("BeamLinkEngine: %@", msg)
+            stateLock.lock()
+            udpBindError = msg
+            stateLock.unlock()
+        }
         installCoreAudioListeners()
 
         DispatchQueue.global(qos: .userInteractive).async { [weak self] in self?.audioRecvLoop() }
@@ -825,7 +834,7 @@ final class BeamLinkEngine: @unchecked Sendable {
             packetsTx: packetsTx,
             underruns: ring.underrunCount,
             blackHoleReady: cachedBlackHoleReady,
-            statusDetail: statusDetail
+            statusDetail: udpBindError ?? statusDetail
         )
     }
 
@@ -1606,9 +1615,8 @@ final class BeamLinkEngine: @unchecked Sendable {
     private func makeUDPSocket(port: UInt16) -> Int32 {
         let fd = Darwin.socket(AF_INET, SOCK_DGRAM, 0)
         guard fd >= 0 else { return -1 }
-        var yes: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
-        setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &yes, socklen_t(MemoryLayout<Int32>.size))
+        // No SO_REUSEADDR/SO_REUSEPORT: either would let another process co-bind the BeamLink ports
+        // (on BSD sockets both permit duplicate UDP binds) and receive or race for datagrams.
         var rcvBuf: Int32 = 262144
         setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, socklen_t(MemoryLayout<Int32>.size))
         var tv = timeval(tv_sec: 1, tv_usec: 0)

@@ -522,6 +522,25 @@ public sealed class LocalLosslessStreamServer : IDisposable
                     return;
                 }
 
+                // Server proof for local clients (see LocalControlGuard.ComputeServerProof). Answered only on a
+                // loopback-to-loopback connection, so a socket on a LAN address cannot be used to relay it.
+                if (string.Equals(key, LocalControlGuard.ServerProofRoute, StringComparison.OrdinalIgnoreCase))
+                {
+                    var localIp = (client.Client.LocalEndPoint as IPEndPoint)?.Address;
+                    reqHeaders.TryGetValue(LocalControlGuard.ServerChallengeHeader, out var challenge);
+                    bool proofAllowed = isLoopback && localIp != null && IPAddress.IsLoopback(localIp) &&
+                                        !hasOriginHeader && (method is "GET" or "HEAD");
+                    var proof = proofAllowed ? LocalControlGuard.ComputeServerProof(challenge) : null;
+                    var pbody = Encoding.UTF8.GetBytes(proof != null
+                        ? $"{{\"ok\":true,\"proof\":\"{proof}\"}}"
+                        : proofAllowed ? "{\"ok\":false,\"error\":\"bad_challenge\"}" : "{\"ok\":false,\"error\":\"loopback_only\"}");
+                    var phdr = Encoding.ASCII.GetBytes($"HTTP/1.1 {(proof != null ? "200 OK" : proofAllowed ? "400 Bad Request" : "403 Forbidden")}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {pbody.Length}\r\nConnection: close\r\n\r\n");
+                    await stream.WriteAsync(phdr, ct).ConfigureAwait(false);
+                    if (method != "HEAD") await stream.WriteAsync(pbody, ct).ConfigureAwait(false);
+                    await stream.FlushAsync(ct).ConfigureAwait(false);
+                    return;
+                }
+
                 // Embedded AI Agent & MCP routes: /mcp, /api/v1/*, /openapi.json, /.well-known/agent.json
                 bool isAgentRoute =
                     string.Equals(key, "mcp", StringComparison.OrdinalIgnoreCase) ||

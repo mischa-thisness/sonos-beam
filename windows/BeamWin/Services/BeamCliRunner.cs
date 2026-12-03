@@ -787,6 +787,24 @@ public static class BeamCliRunner
         return 0;
     }
 
+    /// <summary>
+    /// Adds the local secret to <paramref name="http"/> only after the loopback server proves it holds it.
+    /// Returns false (after printing why) when the proof fails; connection failures throw to the caller's
+    /// "tray not running" path.
+    /// </summary>
+    private static async Task<bool> VerifyAndAuthorizeAsync(System.Net.Http.HttpClient http, string baseUrl, string? localAuth, bool asJson)
+    {
+        if (localAuth == null) return true; // no secret yet: the server answers 401 local_token_required
+        if (!await LocalControlGuard.VerifyLocalServerAsync(http, baseUrl).ConfigureAwait(false))
+        {
+            if (asJson) Console.WriteLine(JsonSerializer.Serialize(new { ok = false, error = "server_proof_failed", hint = LocalControlGuard.ServerProofFailedMessage }));
+            else Console.Error.WriteLine(LocalControlGuard.ServerProofFailedMessage);
+            return false;
+        }
+        http.DefaultRequestHeaders.TryAddWithoutValidation("Authorization", localAuth);
+        return true;
+    }
+
     private static async Task<int> RunPixelAudioCliAsync(List<string> subArgs, bool asJson)
     {
         string action = subArgs.Count > 0 ? subArgs[0].ToLowerInvariant() : "status";
@@ -854,12 +872,12 @@ public static class BeamCliRunner
         }
 
         using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(4) };
-        if (LocalControlGuard.LocalAuthorizationHeader() is { } localAuth)
-            http.DefaultRequestHeaders.TryAddWithoutValidation("Authorization", localAuth);
         string baseUrl = "http://127.0.0.1:18420/";
+        string? localAuth = LocalControlGuard.LocalAuthorizationHeader();
         string jsonText;
         try
         {
+            if (!await VerifyAndAuthorizeAsync(http, baseUrl, localAuth, asJson).ConfigureAwait(false)) return 2;
             using var req = new System.Net.Http.HttpRequestMessage(
                 isPost ? System.Net.Http.HttpMethod.Post : System.Net.Http.HttpMethod.Get,
                 baseUrl + route);
@@ -981,11 +999,11 @@ public static class BeamCliRunner
         }
 
         using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(4) };
-        if (LocalControlGuard.LocalAuthorizationHeader() is { } localAuth)
-            http.DefaultRequestHeaders.TryAddWithoutValidation("Authorization", localAuth);
         string baseUrl = "http://127.0.0.1:18420/";
+        string? localAuth = LocalControlGuard.LocalAuthorizationHeader();
         try
         {
+            if (!await VerifyAndAuthorizeAsync(http, baseUrl, localAuth, asJson).ConfigureAwait(false)) return 2;
             using var req = new System.Net.Http.HttpRequestMessage(
                 isPost ? System.Net.Http.HttpMethod.Post : System.Net.Http.HttpMethod.Get,
                 baseUrl + route);

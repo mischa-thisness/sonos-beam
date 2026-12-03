@@ -444,6 +444,8 @@ public sealed class BeamLinkEngine : IDisposable
     private uint _txSeq;
     private volatile float _txRms;
     private string _statusDetail = "Standby";
+    // Set when :18422/:18423 could not be bound exclusively (another program holds them); shown instead of _statusDetail.
+    private volatile string? _udpBindError;
 
     // Native Android / Pixel raw PCM mixer state (1:1 parity with BeamLinkEngine.swift)
     // Supports BOTH ADB scrcpy-server PCM and Direct BeamLink UDP (flags == 1 on UDP :18422)
@@ -677,8 +679,11 @@ public sealed class BeamLinkEngine : IDisposable
             _running = true;
         }
         _cts = new CancellationTokenSource();
-        _audioSock = MakeUdpSocket(AudioPort);
-        _ctrlSock = MakeUdpSocket(CtrlPort);
+        _audioSock = TryMakeUdpSocket(AudioPort);
+        _ctrlSock = TryMakeUdpSocket(CtrlPort);
+        _udpBindError = _audioSock == null || _ctrlSock == null
+            ? $"BeamLink off · UDP :{AudioPort}/:{CtrlPort} is in use by another program (restart BeamWin once it is free)"
+            : null;
 
         _deviceWatcher = new AudioDeviceWatcher();
         _deviceWatcher.DefaultRenderDeviceChanged += _ => OnAudioSystemChanged();
@@ -994,7 +999,7 @@ public sealed class BeamLinkEngine : IDisposable
                 PacketsTx = (ulong)Interlocked.Read(ref _packetsTx),
                 Underruns = _ring.UnderrunCount,
                 VirtualCableReady = _virtualCableReady,
-                StatusDetail = _statusDetail
+                StatusDetail = _udpBindError ?? _statusDetail
             };
         }
     }
@@ -1772,10 +1777,21 @@ public sealed class BeamLinkEngine : IDisposable
         }
     }
 
+    private static Socket? TryMakeUdpSocket(int port)
+    {
+        try { return MakeUdpSocket(port); }
+        catch (SocketException ex)
+        {
+            System.Diagnostics.Trace.WriteLine($"BeamLinkEngine: cannot bind UDP :{port} ({ex.SocketErrorCode})");
+            return null;
+        }
+    }
+
     private static Socket MakeUdpSocket(int port)
     {
         var s = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
-        s.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+        // Exclusive use: no other socket may co-bind the BeamLink ports and receive or race for datagrams.
+        s.ExclusiveAddressUse = true;
         s.ReceiveBufferSize = 262144;
         s.ReceiveTimeout = 1000;
         // Prevent ICMP Port Unreachable from throwing WSAECONNRESET on UDP sockets on Windows
@@ -1785,7 +1801,8 @@ public sealed class BeamLinkEngine : IDisposable
             s.IOControl((IOControlCode)SIO_UDP_CONNRESET, new byte[] { 0, 0, 0, 0 }, null);
         }
         catch { }
-        s.Bind(new IPEndPoint(IPAddress.Any, port));
+        try { s.Bind(new IPEndPoint(IPAddress.Any, port)); }
+        catch { s.Dispose(); throw; }
         return s;
     }
 

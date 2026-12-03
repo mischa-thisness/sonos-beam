@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Foundation
 
 // MARK: - Embedded AI Agent & Model Context Protocol (MCP) Server for macOS Beam.app (:18420)
@@ -193,6 +194,63 @@ enum BeamHTTPGuard {
     /// Value for an Authorization header carrying the local secret, or nil when there is none.
     static func localAuthorizationHeader() -> String? {
         tryReadLocalToken().map { "Bearer \($0)" }
+    }
+
+    // MARK: Server proof
+    // Local clients check that whatever answers on 127.0.0.1:18420 holds the local secret before they
+    // send it (another process could have taken the port while the app was not running).
+    // GET /local-proof with X-Beam-Challenge: <32..128 hex> returns {"ok":true,"proof":"<hex>"} where
+    // proof = HMAC-SHA256(key: local secret as ASCII hex, message: serverProofContext + challenge).
+    // Mirrored in windows/BeamWin/Services/LocalControlGuard.cs, mcp/sonos_beam_mcp.py and macos/cli/sonos-beam.
+
+    static let serverProofRoute = "local-proof"
+    static let serverChallengeHeader = "X-Beam-Challenge"
+    static let serverProofContext = "sonos-beam-server-proof:"
+    static let serverProofFailedMessage = "Whatever answers on 127.0.0.1:18420 could not prove it holds the local secret, so the secret was not sent. Another program may hold the port, or Beam.app / BeamWin is older than this client: update and restart it."
+
+    static func isWellFormedChallenge(_ s: String?) -> Bool {
+        guard let s = s, (32...128).contains(s.count) else { return false }
+        return s.allSatisfy { $0.isASCII && $0.isHexDigit }
+    }
+
+    private static func serverProof(secret: String, challenge: String) -> String {
+        let key = SymmetricKey(data: Data(secret.utf8))
+        let mac = HMAC<SHA256>.authenticationCode(for: Data((serverProofContext + challenge.lowercased()).utf8), using: key)
+        return mac.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Server side: the proof for `challenge`, or nil when it is malformed or there is no secret.
+    static func computeServerProof(_ challenge: String?) -> String? {
+        guard isWellFormedChallenge(challenge), let challenge = challenge else { return nil }
+        tokenLock.lock()
+        if cachedToken == nil { cachedToken = tryReadLocalToken() }
+        let secret = cachedToken
+        tokenLock.unlock()
+        guard let s = secret else { return nil }
+        return serverProof(secret: s, challenge: challenge)
+    }
+
+    /// Client side (blocking): asks the loopback server at `baseURL` to prove it holds the local secret.
+    /// Sends no Authorization header. False when there is no secret, no answer, or a wrong proof.
+    static func verifyLocalServer(baseURL: String = "http://127.0.0.1:18420", timeout: TimeInterval = 2) -> Bool {
+        guard let secret = tryReadLocalToken(),
+              let url = URL(string: baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/" + serverProofRoute) else { return false }
+        var rng = SystemRandomNumberGenerator()
+        let challenge = (0..<16).map { _ in String(format: "%02x", Int(UInt8.random(in: UInt8.min...UInt8.max, using: &rng))) }.joined()
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+        req.setValue(challenge, forHTTPHeaderField: serverChallengeHeader)
+        final class Box: @unchecked Sendable { var data: Data? }
+        let box = Box()
+        let done = DispatchSemaphore(value: 0)
+        URLSession.shared.dataTask(with: req) { d, r, _ in
+            if (r as? HTTPURLResponse)?.statusCode == 200 { box.data = d }
+            done.signal()
+        }.resume()
+        _ = done.wait(timeout: .now() + timeout + 1)
+        guard let data = box.data,
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let proof = obj["proof"] as? String else { return false }
+        return BeamAgentServer.constantTimeEquals(proof.lowercased(), serverProof(secret: secret, challenge: challenge))
     }
 
     private static func isPortSuffix(_ s: String) -> Bool {

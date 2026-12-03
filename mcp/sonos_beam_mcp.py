@@ -19,11 +19,14 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
+import hmac
 import http.client
 import ipaddress
 import json
 import os
 import re
+import secrets
 import shutil
 import socket
 import stat
@@ -95,6 +98,44 @@ def read_local_token() -> Optional[str]:
     if len(text) != 64 or any(ch not in "0123456789abcdefABCDEF" for ch in text):
         return None
     return text.lower()
+
+
+# Server proof: before sending the local secret, check that whatever answers on loopback :18420 holds it
+# too (another process could have taken the port while the desktop app was not running).
+# GET /local-proof with X-Beam-Challenge: <hex> returns {"ok":true,"proof":"<hex>"} where
+# proof = HMAC-SHA256(key: local secret as ASCII hex, message: SERVER_PROOF_CONTEXT + challenge).
+# Mirrored in windows/BeamWin/Services/LocalControlGuard.cs and macos/BeamApp/BeamAgentServer.swift.
+SERVER_PROOF_ROUTE = "local-proof"
+SERVER_CHALLENGE_HEADER = "X-Beam-Challenge"
+SERVER_PROOF_CONTEXT = "sonos-beam-server-proof:"
+SERVER_PROOF_FAILED = ("Whatever answers on 127.0.0.1:18420 could not prove it holds the local secret, so the secret "
+                       "was not sent. Another program may hold the port, or Beam.app / BeamWin is older than this "
+                       "client: update and restart it.")
+
+
+def server_proof(secret: str, challenge: str) -> str:
+    msg = (SERVER_PROOF_CONTEXT + challenge.lower()).encode("ascii")
+    return hmac.new(secret.encode("ascii"), msg, hashlib.sha256).hexdigest()
+
+
+def verify_local_server(base_url: str, secret: str, timeout: float = 3.0) -> Optional[bool]:
+    """True when the server at `base_url` proves it holds `secret`, False when it answers without a valid
+    proof, None when nothing answers. Sends no credentials."""
+    challenge = secrets.token_hex(16)
+    req = urllib.request.Request(f"{base_url.rstrip('/')}/{SERVER_PROOF_ROUTE}",
+                                 headers={SERVER_CHALLENGE_HEADER: challenge, "Accept": "application/json"}, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read(4096)
+    except urllib.error.HTTPError:
+        return False
+    except Exception:
+        return None
+    try:
+        proof = json.loads(body.decode("utf-8")).get("proof")
+    except Exception:
+        return False
+    return isinstance(proof, str) and hmac.compare_digest(proof.strip().lower(), server_proof(secret, challenge))
 
 
 def local_auth_header_value() -> str:
@@ -404,6 +445,7 @@ def _is_tailscale_host(host: str) -> bool:
 
 
 _lan_token_warned = False
+_server_proof_warned = False
 
 
 def remote_token_allowed(url: str) -> bool:
@@ -430,6 +472,14 @@ def proxy_to_desktop_mcp(raw_line: str) -> Optional[Tuple[int, str]]:
         token = ""
     if not token and _is_loopback_url(base_url):
         token = read_local_token() or ""
+        if token:
+            verified = verify_local_server(base_url, token)
+            if not verified:
+                global _server_proof_warned
+                if verified is False and not _server_proof_warned:
+                    _server_proof_warned = True
+                    print(f"sonos-beam: {SERVER_PROOF_FAILED} Using the standalone fallback.", file=sys.stderr)
+                return None
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
