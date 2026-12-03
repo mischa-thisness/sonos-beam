@@ -18,6 +18,7 @@
   "link_allow_remote_capture": false,
   "link_key": "",
   "link_allow_unauthenticated": false,
+  "link_restore_output": "",
   "pixel_gain": 1.0,
   "pixel_muted": false,
   "pixel_buffer_ms": 50,

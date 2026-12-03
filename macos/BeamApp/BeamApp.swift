@@ -1467,6 +1467,13 @@ enum MacAudioHelper {
                 }
             }
         }
+        // No output named like speakers (other models, other system languages): use the built-in device.
+        if st.speakersDeviceName == "MacBook Pro Speakers",
+           !devList.contains(where: { $0.name == st.speakersDeviceName }),
+           let builtIn = BeamLinkEngine.builtInOutputDevice(),
+           let builtInName = BeamLinkEngine.deviceName(builtIn), !builtInName.isEmpty {
+            st.speakersDeviceName = builtInName
+        }
         st.outputDevices = devList.sorted { a, b in
             let ra = a.isSpdif ? 0 : (a.isHeadphones ? 1 : (a.isSpeakers ? 2 : (a.isVirtual ? 4 : 3)))
             let rb = b.isSpdif ? 0 : (b.isHeadphones ? 1 : (b.isSpeakers ? 2 : (b.isVirtual ? 4 : 3)))
@@ -1763,6 +1770,8 @@ final class BeamViewModel: ObservableObject {
         self.agentMaxVolume = Double(BeamAgentServer.agentMaxVolume(cfg: cfg))
         self.configProblem = BeamConfigStore.problem ?? ""
 
+        // An earlier run that was killed or crashed while Secondary may have left the Mac on BlackHole.
+        BeamLinkEngine.restoreOutputLeftByPreviousRun()
         let initialMac = MacAudioHelper.inspect()
         self.macAudio = initialMac
         self.wasHeadphonesSelected = initialMac.isHeadphonesSelected
@@ -4644,9 +4653,21 @@ final class BeamAppDelegate: NSObject, NSApplicationDelegate {
     private var suppressDismiss = false
     private var lastStatusBarKey: String = ""
     private var wasSendingAudio = false
+    private var signalSources: [DispatchSourceSignal] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+
+        // SIGTERM (pkill, kill, launchctl) and SIGINT/SIGHUP end the process without
+        // applicationWillTerminate. Route them through NSApp.terminate so shutdown() still runs and
+        // the output Beam switched to BlackHole while Secondary is restored.
+        for sig in [SIGTERM, SIGINT, SIGHUP] {
+            signal(sig, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            source.setEventHandler { NSApp.terminate(nil) }
+            source.resume()
+            signalSources.append(source)
+        }
 
         vm = BeamViewModel()
         vm.onStatusBarNeedsUpdate = { [weak self] in self?.updateStatusButton() }

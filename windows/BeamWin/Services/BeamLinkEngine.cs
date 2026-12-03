@@ -1519,7 +1519,7 @@ public sealed class BeamLinkEngine : IDisposable
             if (audio.HasVirtualCable && !string.IsNullOrEmpty(audio.VirtualCableDeviceId))
             {
                 if (!audio.IsVirtualCableSelected && !string.IsNullOrEmpty(audio.DefaultOutputId))
-                    _previousOutputBeforeClient = audio.DefaultOutputId;
+                    RememberRestoreOutput(audio.DefaultOutputId);
 
                 WindowsAudioHelper.SetDefaultOutputDevice(audio.VirtualCableDeviceId, unmuteIfSafe: false, pinNonBtMicIfBt: false);
                 WindowsAudioHelper.SetDeviceUnityVolume(audio.VirtualCableDeviceId);
@@ -1762,19 +1762,82 @@ public sealed class BeamLinkEngine : IDisposable
         if (_timerPeriodActive) { try { timeEndPeriod(1); } catch { } _timerPeriodActive = false; }
         _ring.Reset();
 
-        if (restoreOutput && !string.IsNullOrEmpty(_previousOutputBeforeClient))
+        if (restoreOutput)
         {
-            var audio = WindowsAudioHelper.Inspect(false);
             // Only restore previous output if Windows is STILL on VB-Cable (never clobber newly plugged-in Headphones!)
-            if (audio.IsVirtualCableSelected)
-            {
-                string target = audio.SpdifConnected && !string.IsNullOrEmpty(audio.SpdifDeviceId)
-                    ? audio.SpdifDeviceId
-                    : _previousOutputBeforeClient;
-                WindowsAudioHelper.SetDefaultOutputDevice(target, unmuteIfSafe: false, pinNonBtMicIfBt: false);
-            }
+            RestoreOutputIfStillOnVirtualCable(_previousOutputBeforeClient);
             _previousOutputBeforeClient = null;
         }
+    }
+
+    /// <summary>
+    /// Remembers the default output before the switch to VB-Cable, in memory and in config.json
+    /// (link_restore_output), so a kill or crash while Secondary is undone at the next launch.
+    /// </summary>
+    private void RememberRestoreOutput(string deviceId)
+    {
+        _previousOutputBeforeClient = deviceId;
+        try
+        {
+            if (!string.Equals(BeamConfig.Load().LinkRestoreOutput, deviceId, StringComparison.Ordinal))
+                BeamConfig.Update(c => c.LinkRestoreOutput = deviceId);
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// Leaves VB-Cable when it is still the default output and a restore target is known (in memory
+    /// or persisted). The persisted target is cleared afterwards either way.
+    /// </summary>
+    internal static void RestoreOutputIfStillOnVirtualCable(string? rememberedId)
+    {
+        string persisted = "";
+        try { persisted = BeamConfig.Load().LinkRestoreOutput ?? ""; } catch { }
+        string previous = string.IsNullOrEmpty(rememberedId) ? persisted : rememberedId;
+        if (!string.IsNullOrEmpty(previous))
+        {
+            var audio = WindowsAudioHelper.Inspect(false);
+            if (audio.IsVirtualCableSelected)
+            {
+                string? target = PickRestoreTarget(audio, previous);
+                if (target != null)
+                    WindowsAudioHelper.SetDefaultOutputDevice(target, unmuteIfSafe: false, pinNonBtMicIfBt: false);
+            }
+        }
+        if (!string.IsNullOrEmpty(persisted))
+        {
+            try { BeamConfig.Update(c => c.LinkRestoreOutput = ""); } catch { }
+        }
+    }
+
+    /// <summary>Call once at start-up, before the engine runs. No-op when nothing was saved.</summary>
+    public static void RestoreOutputLeftByPreviousRun()
+    {
+        if (string.IsNullOrEmpty(BeamConfig.Load().LinkRestoreOutput)) return;
+        RestoreOutputIfStillOnVirtualCable(null);
+    }
+
+    /// <summary>
+    /// Output to return to when Secondary ends: the S/PDIF adapter (the Beam), else the remembered
+    /// endpoint if it is still present, else the PC speakers, else the first real (non-virtual,
+    /// non-hands-free) output. Null when there is nothing better than the virtual cable.
+    /// </summary>
+    internal static string? PickRestoreTarget(WindowsAudioState audio, string? previousId)
+    {
+        if (audio.SpdifConnected && !string.IsNullOrEmpty(audio.SpdifDeviceId)) return audio.SpdifDeviceId;
+        bool Usable(AudioRenderDeviceInfo d) =>
+            !d.IsVirtual && !d.IsHfpHandsFree &&
+            !string.Equals(d.Id, audio.VirtualCableDeviceId, StringComparison.OrdinalIgnoreCase);
+        if (!string.IsNullOrEmpty(previousId))
+        {
+            var prev = audio.RenderDevices.FirstOrDefault(d => string.Equals(d.Id, previousId, StringComparison.OrdinalIgnoreCase));
+            if (prev != null && !prev.IsVirtual && !string.Equals(prev.Id, audio.VirtualCableDeviceId, StringComparison.OrdinalIgnoreCase))
+                return prev.Id;
+        }
+        if (!string.IsNullOrEmpty(audio.SpeakersDeviceId) &&
+            !string.Equals(audio.SpeakersDeviceId, audio.VirtualCableDeviceId, StringComparison.OrdinalIgnoreCase))
+            return audio.SpeakersDeviceId;
+        return audio.RenderDevices.FirstOrDefault(Usable)?.Id;
     }
 
     private static Socket? TryMakeUdpSocket(int port)

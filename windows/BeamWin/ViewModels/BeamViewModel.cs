@@ -1107,6 +1107,11 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
                 ReturnToOpticalTv();
             }
         });
+        // A run that was killed or crashed while Secondary may have left Windows on VB-Cable.
+        if (startLinkEngine)
+        {
+            try { BeamLinkEngine.RestoreOutputLeftByPreviousRun(); } catch { }
+        }
         var initAudio = WindowsAudioHelper.Inspect(KeepAlive.IsRunning);
         _pcAudio = initAudio;
         _wasHeadphonesSelected = initAudio.IsHeadphonesSelected;

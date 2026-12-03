@@ -417,6 +417,7 @@ final class BeamLinkEngine: @unchecked Sendable {
     private var clientBlackHoleListener: AudioObjectPropertyListenerBlock?
     private var clientCaptureBufFrames: UInt32 = 192
     private var clientSilenceProbeAfter: Date = .distantPast
+    /// CoreAudio UID of the default output before the switch to BlackHole (also saved as link_restore_output).
     private var previousOutputBeforeClient: String?
     private var lastAudioRxTime: Date = .distantPast
     private var cachedBlackHoleReady: Bool = false
@@ -1337,12 +1338,17 @@ final class BeamLinkEngine: @unchecked Sendable {
             return
         }
 
-        // Remember current macOS default output & switch to silent BlackHole 2ch
-        let curOut = MacAudioHelper.inspect().defaultOutputName
-        if !curOut.lowercased().contains("blackhole") {
-            previousOutputBeforeClient = curOut
+        // Remember the current default output by UID (in memory and in config.json, so a crash or kill
+        // while Secondary can be undone at the next launch), then switch to silent BlackHole 2ch.
+        let curDev = Self.defaultOutputDevice()
+        if curDev != 0, !(Self.deviceName(curDev) ?? "").lowercased().contains("blackhole"),
+           let uid = Self.deviceUID(curDev) {
+            previousOutputBeforeClient = uid
+            Self.persistRestoreOutput(uid)
         }
-        Self.switchMacOutput("BlackHole 2ch")
+        if !Self.setDefaultOutput(deviceId: bhIn) {
+            Self.switchMacOutput("BlackHole 2ch")
+        }
 
         // Ensure BlackHole 2ch is at 48 kHz and unity 0 dB (100%, unmuted) so macOS doesn't attenuate by -28+ dB
         var sr: Double = Self.sampleRate
@@ -1595,17 +1601,7 @@ final class BeamLinkEngine: @unchecked Sendable {
         if restoreOutput {
             removeBlackHoleActivityListener()
             // Only restore previous output if macOS is STILL on BlackHole (never clobber newly plugged-in Headphones!)
-            if MacAudioHelper.inspect().isBlackHoleSelected {
-                let target: String
-                if Self.findDevice(matching: "spdif", isInput: false) != nil {
-                    target = "USB SPDIF Adapter"
-                } else if let prev = previousOutputBeforeClient, !prev.lowercased().contains("blackhole") {
-                    target = prev
-                } else {
-                    target = "MacBook Pro Speakers"
-                }
-                Self.switchMacOutput(target)
-            }
+            Self.restoreOutputIfStillOnBlackHole(rememberedUID: previousOutputBeforeClient)
             previousOutputBeforeClient = nil
         }
     }
@@ -1996,36 +1992,138 @@ final class BeamLinkEngine: @unchecked Sendable {
         return partialMatch
     }
 
+    /// CoreAudio UID of a device: stable across reboots and replugs, unlike AudioDeviceID or the name.
+    static func deviceUID(_ dev: AudioDeviceID) -> String? {
+        var uaddr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDeviceUID, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var cfStr: Unmanaged<CFString>?
+        var usz = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(dev, &uaddr, 0, nil, &usz, &cfStr) == noErr,
+              let uid = cfStr?.takeRetainedValue() as String?, !uid.isEmpty else { return nil }
+        return uid
+    }
+
+    /// Every device that has output streams, in CoreAudio order.
+    static func outputDeviceIds() -> [AudioDeviceID] {
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var sz: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &sz) == noErr else { return [] }
+        var devs = [AudioDeviceID](repeating: 0, count: Int(sz) / 4)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &sz, &devs) == noErr else { return [] }
+        return devs.filter { d in
+            var saddr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams, mScope: kAudioDevicePropertyScopeOutput, mElement: kAudioObjectPropertyElementMain)
+            var ssz: UInt32 = 0
+            return AudioObjectGetPropertyDataSize(d, &saddr, 0, nil, &ssz) == noErr && ssz > 0
+        }
+    }
+
+    static func findOutputDevice(uid: String) -> AudioDeviceID? {
+        guard !uid.isEmpty else { return nil }
+        return outputDeviceIds().first { deviceUID($0) == uid }
+    }
+
+    /// The Mac's own speakers (or line out), found by transport type so it works on every model and language.
+    static func builtInOutputDevice() -> AudioDeviceID? {
+        return outputDeviceIds().first { d in
+            var taddr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyTransportType, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+            var transport: UInt32 = 0
+            var tsz = UInt32(MemoryLayout<UInt32>.size)
+            guard AudioObjectGetPropertyData(d, &taddr, 0, nil, &tsz, &transport) == noErr else { return false }
+            return transport == UInt32(kAudioDeviceTransportTypeBuiltIn)
+        }
+    }
+
+    static func defaultOutputDevice() -> AudioDeviceID {
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var dev: AudioDeviceID = 0
+        var sz = UInt32(MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &sz, &dev) == noErr else { return 0 }
+        return dev
+    }
+
+    /// Makes `dev` the default output and the system (alert) output. True when the default output changed.
+    @discardableResult
+    static func setDefaultOutput(deviceId: AudioDeviceID) -> Bool {
+        guard deviceId != 0 else { return false }
+        var devId = deviceId
+        var outAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let ok = AudioObjectSetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &outAddr,
+            0,
+            nil,
+            UInt32(MemoryLayout<AudioDeviceID>.size),
+            &devId
+        ) == noErr
+        var sysAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultSystemOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        _ = AudioObjectSetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &sysAddr,
+            0,
+            nil,
+            UInt32(MemoryLayout<AudioDeviceID>.size),
+            &devId
+        )
+        return ok
+    }
+
+    // MARK: Output restore after Secondary (client) role
+
+    /// config.json key holding the CoreAudio UID of the output that was the default before Beam
+    /// switched to BlackHole. It is written before the switch, so a crash, kill or forced quit while
+    /// Secondary can still be undone at the next launch.
+    static let restoreOutputConfigKey = "link_restore_output"
+
+    static func persistRestoreOutput(_ uid: String) {
+        let stored = (MacAudioHelper.loadConfig()[restoreOutputConfigKey] as? String) ?? ""
+        guard stored != uid else { return }
+        MacAudioHelper.updateConfig { $0[restoreOutputConfigKey] = uid }
+    }
+
+    /// Leaves BlackHole if it is still the default output (never clobbers an output the user picked
+    /// meanwhile). Target order: the S/PDIF adapter (the Beam), the output that was the default before
+    /// the switch (by UID, falling back to the persisted UID), the built-in output, then any real output.
+    /// The persisted UID is cleared afterwards either way.
+    static func restoreOutputIfStillOnBlackHole(rememberedUID: String?) {
+        let persisted = (MacAudioHelper.loadConfig()[restoreOutputConfigKey] as? String) ?? ""
+        let cur = defaultOutputDevice()
+        if cur != 0, (deviceName(cur) ?? "").lowercased().contains("blackhole") {
+            let outputs = outputDeviceIds()
+            let uid = (rememberedUID?.isEmpty == false) ? rememberedUID! : persisted
+            var target: AudioDeviceID? = outputs.first { isSpdifName(deviceName($0) ?? "") }
+            if target == nil, let prev = findOutputDevice(uid: uid), !(deviceName(prev) ?? "").lowercased().contains("blackhole") {
+                target = prev
+            }
+            if target == nil { target = builtInOutputDevice() }
+            if target == nil {
+                target = outputs.first { !MacAudioState.isVirtualName(deviceName($0) ?? "") }
+            }
+            if let t = target { setDefaultOutput(deviceId: t) }
+        }
+        if !persisted.isEmpty {
+            MacAudioHelper.updateConfig { $0[restoreOutputConfigKey] = "" }
+        }
+    }
+
+    /// Call once at launch, before the engine starts: undoes a BlackHole switch that an earlier run
+    /// could not undo (crash, kill -9, forced quit). Does nothing when no restore target was saved.
+    static func restoreOutputLeftByPreviousRun() {
+        let persisted = (MacAudioHelper.loadConfig()[restoreOutputConfigKey] as? String) ?? ""
+        guard !persisted.isEmpty else { return }
+        restoreOutputIfStillOnBlackHole(rememberedUID: persisted)
+    }
+
     static func switchMacOutput(_ name: String) {
         // Fast zero-subprocess native CoreAudio default output switching (matches Windows COM IPolicyConfig)
-        if var devId = findDevice(matching: name, isInput: false) {
-            var outAddr = AudioObjectPropertyAddress(
-                mSelector: kAudioHardwarePropertyDefaultOutputDevice,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            let ok = AudioObjectSetPropertyData(
-                AudioObjectID(kAudioObjectSystemObject),
-                &outAddr,
-                0,
-                nil,
-                UInt32(MemoryLayout<AudioDeviceID>.size),
-                &devId
-            ) == noErr
-            var sysAddr = AudioObjectPropertyAddress(
-                mSelector: kAudioHardwarePropertyDefaultSystemOutputDevice,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            _ = AudioObjectSetPropertyData(
-                AudioObjectID(kAudioObjectSystemObject),
-                &sysAddr,
-                0,
-                nil,
-                UInt32(MemoryLayout<AudioDeviceID>.size),
-                &devId
-            )
-            if ok { return }
+        if let devId = findDevice(matching: name, isInput: false) {
+            if setDefaultOutput(deviceId: devId) { return }
         }
         // Fallback to SwitchAudioSource if installed
         let swPath = "/opt/homebrew/bin/SwitchAudioSource"

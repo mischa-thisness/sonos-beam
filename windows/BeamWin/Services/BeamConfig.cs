@@ -71,6 +71,13 @@ public sealed class BeamConfigData
     [JsonPropertyName("link_allow_unauthenticated")]
     public bool LinkAllowUnauthenticated { get; set; } = false;
 
+    /// <summary>
+    /// Endpoint ID of the default output before Secondary mode switched to VB-Cable. Written before
+    /// the switch so a kill or crash while Secondary is undone at the next launch; cleared on restore.
+    /// </summary>
+    [JsonPropertyName("link_restore_output")]
+    public string LinkRestoreOutput { get; set; } = "";
+
     [JsonPropertyName("pixel_gain")]
     public double PixelGain { get; set; } = 1.0;
 
@@ -581,6 +588,7 @@ public static class BeamConfig
         d.LinkLocalName ??= defaults.LinkLocalName;
         d.LinkPeerName ??= defaults.LinkPeerName;
         d.LinkPeerIp ??= defaults.LinkPeerIp;
+        d.LinkRestoreOutput ??= defaults.LinkRestoreOutput;
         d.PixelUsbSerial ??= defaults.PixelUsbSerial;
         d.PixelLanIp ??= defaults.PixelLanIp;
         d.PixelTailscaleIp ??= defaults.PixelTailscaleIp;

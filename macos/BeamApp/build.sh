@@ -39,7 +39,15 @@ if [[ "$INSTALL" -eq 0 ]]; then
 fi
 
 echo "==> 2. Installing & signing ${APP_BUNDLE}..."
-pkill -x Beam 2>/dev/null || true
+# SIGTERM is a graceful quit: Beam.app turns it into NSApp.terminate, which restores the output it
+# switched to BlackHole while Secondary. Wait for that before replacing the binary; force only on a hang.
+if pkill -TERM -x Beam 2>/dev/null; then
+  for _ in $(seq 1 50); do
+    pgrep -x Beam >/dev/null || break
+    sleep 0.1
+  done
+  pkill -KILL -x Beam 2>/dev/null || true
+fi
 sleep 0.3
 mkdir -p "${APP_BUNDLE}/Contents/MacOS"
 cp "$OUT_BIN" "${APP_BUNDLE}/Contents/MacOS/Beam"

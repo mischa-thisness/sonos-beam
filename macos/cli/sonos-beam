@@ -451,6 +451,7 @@ def list_output_devices() -> list[dict]:
             "stream_id": int(stms[0]),
             "name": _ca_get_cfstr(d, "lnam", "glob") or "",
             "uid": _ca_get_cfstr(d, "uid ", "glob") or "",
+            "transport": _ca_get_u32(d, "tran", "glob") or 0,
             "is_default": (d == def_out),
             "running": bool(_ca_get_u32(d, "gone", "glob")),
             "muted": bool(_ca_get_u32(d, "mute", "outp", 0) or 0),
@@ -521,6 +522,20 @@ def configure_spdif_device(dev_name: str = DEFAULT_SPDIF_NAME, sample_rate: floa
 
     updated = find_spdif_device(dev["name"]) or dev
     return {"ok": True, "device": updated}
+
+
+def builtin_speakers_name() -> str:
+    """Name of the Mac's own output, found by transport type (kAudioDeviceTransportTypeBuiltIn),
+    so it works on every model (iMac, mac mini, MacBook Air) and in every system language."""
+    devs = list_output_devices()
+    builtin = _fourcc("bltn")
+    for d in devs:
+        if d.get("transport") == builtin and d["name"]:
+            return d["name"]
+    for d in devs:
+        if "speaker" in d["name"].lower():
+            return d["name"]
+    return DEFAULT_SPEAKERS_NAME
 
 
 def switch_macos_output(target_name: str) -> dict:
@@ -1401,9 +1416,9 @@ def main():
 
     sub.add_parser("status", help="Show macOS CoreAudio + Sonos Beam status")
     sub.add_parser("tv", aliases=["mac", "beam", "on"], help="Switch macOS to USB SPDIF (48kHz/24-bit) & Beam to TV/Optical")
-    sub.add_parser("speakers", help="Switch macOS output back to MacBook Pro Speakers")
+    sub.add_parser("speakers", help="Switch macOS output back to the built-in speakers")
     sub.add_parser("headphones", help="Switch macOS output to External Headphones")
-    sub.add_parser("toggle", help="Toggle between Sonos Beam (USB SPDIF) and MacBook Pro Speakers")
+    sub.add_parser("toggle", help="Toggle between Sonos Beam (USB SPDIF) and the built-in speakers")
 
     p_out = sub.add_parser("output", aliases=["out"], help="Switch macOS audio output (beam|speakers|headphones|<device name>)")
     p_out.add_argument("target", nargs="+", help="Target output alias or device name")
@@ -1582,7 +1597,7 @@ def main():
         return
 
     if cmd == "speakers":
-        res = switch_macos_output(DEFAULT_SPEAKERS_NAME)
+        res = switch_macos_output(builtin_speakers_name())
         emit(res, [f"✓ macOS output -> {res.get('device')}" if res.get("ok") else f"✗ {res.get('error')}"])
         return
 
@@ -1601,7 +1616,7 @@ def main():
         if low in ("beam", "tv", "spdif", "optical"):
             cmd = "tv"
         elif low in ("speakers", "mac", "internal"):
-            res = switch_macos_output(DEFAULT_SPEAKERS_NAME)
+            res = switch_macos_output(builtin_speakers_name())
             emit(res, [f"✓ macOS output -> {res.get('device')}" if res.get("ok") else f"✗ {res.get('error')}"])
             return
         elif low in ("headphones", "phones", "hp"):
@@ -1665,8 +1680,8 @@ def main():
     if cmd == "toggle":
         spdif = find_spdif_device()
         if spdif and spdif["is_default"]:
-            res = switch_macos_output(DEFAULT_SPEAKERS_NAME)
-            emit({"mode": "speakers", **res}, [f"💻 Switched to {DEFAULT_SPEAKERS_NAME}"])
+            res = switch_macos_output(builtin_speakers_name())
+            emit({"mode": "speakers", **res}, [f"💻 Switched to {res.get('device')}" if res.get("ok") else f"✗ {res.get('error')}"])
             return
         cmd = "tv"  # fall through to tv switch
 
