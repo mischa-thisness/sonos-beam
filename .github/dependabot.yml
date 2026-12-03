@@ -1,0 +1,38 @@
+# Dependency update PRs. Each ecosystem is grouped into one weekly PR so the
+# stacked review flow stays manageable; security updates still arrive on
+# their own as soon as an advisory is published (enable "Dependabot security
+# updates" in the repository settings).
+version: 2
+updates:
+  # Keeps the SHA pins in .github/workflows/*.yml current (the "# vX.Y.Z"
+  # comment is updated together with the SHA). Runner images are not managed.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci
+
+  - package-ecosystem: nuget
+    directory: /windows/BeamWin
+    schedule:
+      interval: weekly
+    groups:
+      nuget:
+        patterns: ["*"]
+    commit-message:
+      prefix: build
+
+  # AGP, Kotlin and AndroidX in android/BeamPixel/*.gradle.kts.
+  - package-ecosystem: gradle
+    directory: /android/BeamPixel
+    schedule:
+      interval: weekly
+    groups:
+      gradle:
+        patterns: ["*"]
+    commit-message:
+      prefix: build

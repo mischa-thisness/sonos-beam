@@ -16,8 +16,9 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# Actions are pinned to full commit SHAs (the comment names the release) and
-# runner images to fixed versions; Dependabot proposes updates to both pins.
+# Actions are pinned to full commit SHAs (the comment names the release; Dependabot
+# proposes updates, see .github/dependabot.yml) and runner images to fixed versions
+# (bump those by hand).
 jobs:
   python-mcp-and-hygiene:
     name: Python MCP Self-Test & Hygiene Gate
@@ -109,6 +110,21 @@ jobs:
 
       - name: Build BeamWin
         run: dotnet build windows/BeamWin/BeamWin.csproj -c Release --nologo
+
+      # Fails on any NuGet package, direct or transitive, with a published advisory.
+      - name: Check NuGet packages for known vulnerabilities
+        shell: pwsh
+        run: |
+          $json = dotnet list windows/BeamWin/BeamWin.csproj package --vulnerable --include-transitive --format json | Out-String
+          if ($LASTEXITCODE) { $json; throw "dotnet list package --vulnerable failed" }
+          $report = $json | ConvertFrom-Json
+          $hits = @($report.projects | ForEach-Object { $_.frameworks } | Where-Object { $_ } |
+            ForEach-Object { @($_.topLevelPackages) + @($_.transitivePackages) } | Where-Object { $_ })
+          if ($hits.Count) {
+            $hits | ForEach-Object { "{0} {1}: {2}" -f $_.id, $_.resolvedVersion, (($_.vulnerabilities | ForEach-Object { "$($_.severity) $($_.advisoryurl)" }) -join ', ') }
+            throw "$($hits.Count) NuGet package(s) with known vulnerabilities"
+          }
+          "No known vulnerable NuGet packages (direct or transitive)."
 
       - name: Verify BeamWin --mcp-config output
         shell: pwsh

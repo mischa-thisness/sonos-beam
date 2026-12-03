@@ -181,7 +181,9 @@ sonos-beam/
 ├── tests/                        # Config safety & cross-writer round-trip tests (temp paths only)
 ├── docs/
 │   └── ARCHITECTURE.md           # Wire protocol v1, MCP/REST/SSE spec & benchmarks
-├── .github/workflows/ci.yml      # CI: Python MCP self-test, Zero-PII audit & Windows .NET 10 build
+├── .github/workflows/ci.yml      # CI: Python MCP self-test, Zero-PII audit, Windows .NET 10 build, macOS & Android builds
+├── .github/workflows/codeql.yml  # CodeQL scanning (C#, Swift, Kotlin, Python, Actions)
+├── .github/dependabot.yml        # Weekly updates for pinned actions, NuGet & Gradle dependencies
 ├── llms.txt                      # Machine-readable AI discovery index
 ├── AGENTS.md                     # Developer / coding-agent quick context
 ├── SECURITY.md                   # Security architecture & vulnerability disclosure policy
