@@ -73,7 +73,7 @@ enum BeamHTTPGuard {
 
     /// True when the Host header names this machine: an IPv4 or IPv6 literal, "localhost", the
     /// machine's own host name (optionally with ".local") or its Tailscale MagicDNS name
-    /// ("name.tailnet.ts.net"). A missing header (HTTP/1.0 tools) is allowed; browsers always send one.
+    /// ("name.example.ts.net"). A missing header (HTTP/1.0 tools) is allowed; browsers always send one.
     static func isAllowedHost(_ hostHeader: String?) -> Bool {
         guard let raw = hostHeader else { return true }
         let h = raw.trimmingCharacters(in: .whitespaces)

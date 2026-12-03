@@ -25,7 +25,7 @@ public static class LocalControlGuard
     /// <summary>
     /// True when the Host header names this machine: an IPv4 or IPv6 literal, "localhost", the
     /// machine's own host name (optionally with ".local") or its Tailscale MagicDNS name
-    /// ("name.tailnet.ts.net"). A browser page that rebinds its own domain to 127.0.0.1 or a LAN IP
+    /// ("name.example.ts.net"). A browser page that rebinds its own domain to 127.0.0.1 or a LAN IP
     /// still sends its own domain here and is refused. A missing header (HTTP/1.0 tools) is allowed;
     /// browsers always send one.
     /// </summary>
