@@ -1008,6 +1008,10 @@ public sealed class BeamLinkEngine : IDisposable
     {
         var s = GetSnapshot();
         var (pxUdpActive, pxUdpIp, pxUdpPkts) = GetDirectPixelUdpStats();
+        bool localHasSpdif;
+        lock (_stateLock) localHasSpdif = _localHasSpdif;
+        // Field names and types are the contract in docs/schemas/beamlink-status.schema.json, shared
+        // with BeamLinkEngine.swift and read by BeamPixel; change all of them together.
         var payload = new
         {
             local_peer = LocalPeerName,
@@ -1016,6 +1020,7 @@ public sealed class BeamLinkEngine : IDisposable
             host_output_mode = s.HostOutputMode,
             active_role = s.ActiveRole,
             peer_online = s.PeerOnline,
+            local_has_spdif = localHasSpdif,
             peer_has_spdif = s.PeerHasSpdif,
             peer_role = s.PeerRole,
             route_ip = s.ActiveRouteIp,

@@ -52,7 +52,8 @@ object ControlTokenPolicy {
 object BeamHostClient {
     private const val CONTROL_PORT = 18420
 
-    private data class EndpointDef(val hostName: String, val ip: String, val isTailscale: Boolean)
+    /** [platform] is the Settings slot the address came from: "mac" or "windows". */
+    private data class EndpointDef(val platform: String, val ip: String, val isTailscale: Boolean)
 
     private fun configuredEndpoints(ctx: Context): List<EndpointDef> = listOf(
         EndpointDef("mac", BeamPrefs.getMacLanIp(ctx), false),
@@ -75,18 +76,16 @@ object BeamHostClient {
         val blResp = httpJson("GET", ep.ip, "/beamlink", token, timeoutMs) ?: return null
         val rttMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
 
-        val localPeer = blResp.optString("local_peer", ep.hostName).ifBlank { ep.hostName }
-        val activeRole = blResp.optString("active_role", "idle")
-        val localHasSpdif = blResp.optBoolean("local_has_spdif", false)
-        val outputShort = blResp.optString("output_short", "Beam")
+        val bl = parseBeamlinkStatus(blResp, fallbackName = ep.platform)
 
         val pxResp = httpJson("GET", ep.ip, "/pixel-audio", token, timeoutMs)
+        val outputShort = bl.outputShort
         return HostProbeResult(
-            hostName = localPeer,
+            hostName = bl.localPeer,
             ip = ep.ip,
             isTailscale = ep.isTailscale,
-            activeRole = activeRole,
-            localHasSpdif = localHasSpdif,
+            activeRole = bl.activeRole,
+            localHasSpdif = bl.localHasSpdif,
             outputShort = outputShort,
             rttMs = rttMs,
             pixelStreaming = pxResp?.optBoolean("streaming", false) ?: false,
@@ -97,9 +96,31 @@ object BeamHostClient {
             pixelMuted = pxResp?.optBoolean("muted", false) ?: false,
             pixelDup = pxResp?.optBoolean("duplicate_on_pixel", false) ?: false,
             pixelBufferMs = pxResp?.optInt("target_buffer_ms", 50) ?: 50,
-            pixelStatus = pxResp?.optString("status", "Standby") ?: "Standby"
+            pixelStatus = pxResp?.optString("status", "Standby") ?: "Standby",
+            platform = ep.platform
         )
     }
+
+    /** The fields of `GET /beamlink` that host selection uses (docs/schemas/beamlink-status.schema.json). */
+    data class BeamlinkStatus(
+        val localPeer: String,
+        val activeRole: String,
+        val localHasSpdif: Boolean,
+        val outputShort: String
+    )
+
+    /**
+     * Reads `GET /beamlink` from either desktop. `local_has_spdif` says the S/PDIF adapter is plugged
+     * into that computer; desktops older than the schema do not send it, so `output_is_spdif` (the
+     * computer is playing to the adapter right now) stands in for it.
+     */
+    internal fun parseBeamlinkStatus(obj: JSONObject, fallbackName: String): BeamlinkStatus = BeamlinkStatus(
+        localPeer = obj.optString("local_peer", fallbackName).ifBlank { fallbackName },
+        activeRole = obj.optString("active_role", "idle"),
+        localHasSpdif = if (obj.has("local_has_spdif")) obj.optBoolean("local_has_spdif", false)
+            else obj.optBoolean("output_is_spdif", false),
+        outputShort = obj.optString("output_short", "Beam")
+    )
 
     suspend fun getPixelStatus(ip: String, token: String): PixelHostStatus? = withContext(Dispatchers.IO) {
         val obj = httpJson("GET", ip, "/pixel-audio", token, 2000) ?: return@withContext null

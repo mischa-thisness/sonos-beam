@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/mischa-thisness/sonos-beam/docs/schemas/pixel-audio-status.schema.json",
+  "title": "GET /pixel-audio and POST /pixel-audio/*",
+  "description": "Android audio status served on TCP :18420 by BeamWin (BeamPixelAudioEngine.GetStatusJsonBytes) and Beam.app (BeamPixelAudioEngine.statusJSON), and read by BeamPixel (BeamHostClient.parsePixelStatus). A refused request may also carry \"error\". tests/test_status_contract.py checks the emitters and the reader against this file.",
+  "type": "object",
+  "required": [
+    "ok", "state", "streaming", "connecting", "direct_udp_active", "direct_udp_ip", "serial",
+    "transport", "output_route", "gain", "muted", "duplicate_on_pixel", "target_buffer_ms",
+    "current_buffer_ms", "rx_rms", "packets_rx", "underruns", "status"
+  ],
+  "properties": {
+    "ok": { "type": "boolean" },
+    "state": { "enum": ["idle", "connecting", "streaming", "error"] },
+    "streaming": { "type": "boolean" },
+    "connecting": { "type": "boolean" },
+    "direct_udp_active": { "type": "boolean" },
+    "direct_udp_ip": { "type": "string" },
+    "serial": { "type": "string", "description": "adb serial of the bridged phone, or empty." },
+    "transport": { "type": "string" },
+    "output_route": { "type": "string" },
+    "gain": { "type": "number", "description": "2 decimals." },
+    "muted": { "type": "boolean" },
+    "duplicate_on_pixel": { "type": "boolean" },
+    "target_buffer_ms": { "enum": [35, 50, 80] },
+    "current_buffer_ms": { "type": "number", "description": "1 decimal." },
+    "rx_rms": { "type": "number", "description": "4 decimals." },
+    "packets_rx": { "type": "integer", "minimum": 0 },
+    "underruns": { "type": "integer", "minimum": 0 },
+    "status": { "type": "string" },
+    "error": { "type": "string" }
+  },
+  "additionalProperties": false
+}

@@ -5275,7 +5275,7 @@ private func renderMacPreview(to outDir: String) {
         if let dev = obj["output_short"] as? String { snap.activeOutDeviceShortName = dev }
         if let sp = obj["output_is_spdif"] as? Bool { snap.isOutputtingToSpdif = sp }
         if let sd = obj["status_detail"] as? String { snap.statusDetail = sd }
-        if let bh = obj["blackhole_ready"] as? Bool { snap.blackHoleReady = bh }
+        if let bh = (obj["virtual_cable_ready"] ?? obj["blackhole_ready"]) as? Bool { snap.blackHoleReady = bh }
         if let rg = obj["remote_gain"] as? Double { snap.remoteGain = rg }
         if let tb = obj["target_buffer_ms"] as? Int { snap.targetBufferMs = tb }
         vm.link = snap

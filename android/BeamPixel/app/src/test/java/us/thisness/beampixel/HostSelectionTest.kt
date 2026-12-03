@@ -32,11 +32,41 @@ class HostSelectionTest {
     }
 
     @Test
-    fun respectsExplicitPreferredHost() {
+    fun respectsExplicitPreferredHostName() {
         val mac = HostProbeResult("studio-mac", "192.0.2.10", false, "host", true, "Beam", 5)
         val win = HostProbeResult("desk-pc", "192.0.2.20", false, "idle", false, "Speakers", 6)
         val picked = HostSelector.selectBestHost(listOf(mac, win), preferredHost = "desk-pc")
         assertEquals("desk-pc", picked?.hostName)
+    }
+
+    @Test
+    fun preferredPlatformMatchesTheSettingsSlotNotTheMachineName() {
+        // Settings stores "mac" / "windows"; the desktops report machine names in local_peer.
+        val mac = HostProbeResult("studio-mac", "192.0.2.10", false, "host", true, "Beam", 5, platform = "mac")
+        val win = HostProbeResult("desk-pc", "192.0.2.20", false, "idle", false, "Speakers", 6, platform = "windows")
+        assertEquals("desk-pc", HostSelector.selectBestHost(listOf(mac, win), preferredHost = "windows")?.hostName)
+        assertEquals("studio-mac", HostSelector.selectBestHost(listOf(win, mac), preferredHost = "mac")?.hostName)
+    }
+
+    @Test
+    fun preferredPlatformKeepsLanOverTailscaleForThatHost() {
+        val winTs = HostProbeResult("desk-pc", "100.64.0.20", true, "idle", false, "Speakers", 3, platform = "windows")
+        val winLan = HostProbeResult("desk-pc", "192.0.2.20", false, "idle", false, "Speakers", 7, platform = "windows")
+        val mac = HostProbeResult("studio-mac", "192.0.2.10", false, "host", true, "Beam", 2, platform = "mac")
+        assertEquals("192.0.2.20", HostSelector.selectBestHost(listOf(winTs, mac, winLan), preferredHost = "windows")?.ip)
+    }
+
+    @Test
+    fun unreachablePreferredHostFallsBackToRanking() {
+        val mac = HostProbeResult("studio-mac", "192.0.2.10", false, "host", true, "Beam", 5, platform = "mac")
+        assertEquals("studio-mac", HostSelector.selectBestHost(listOf(mac), preferredHost = "windows")?.hostName)
+    }
+
+    @Test
+    fun idleHostWithAdapterBeatsFasterIdleHost() {
+        val mac = HostProbeResult("studio-mac", "192.0.2.10", false, "idle", false, "Speakers", 2, platform = "mac")
+        val win = HostProbeResult("desk-pc", "192.0.2.20", false, "idle", true, "Beam", 9, platform = "windows")
+        assertEquals("desk-pc", HostSelector.selectBestHost(listOf(mac, win))?.hostName)
     }
 
     @Test

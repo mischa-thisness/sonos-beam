@@ -1,0 +1,20 @@
+{
+  "ok": true,
+  "state": "streaming",
+  "streaming": true,
+  "connecting": false,
+  "direct_udp_active": false,
+  "direct_udp_ip": "",
+  "serial": "",
+  "transport": "USB",
+  "output_route": "→ Beam",
+  "gain": 1.0,
+  "muted": false,
+  "duplicate_on_pixel": false,
+  "target_buffer_ms": 50,
+  "current_buffer_ms": 48.5,
+  "rx_rms": 0.0421,
+  "packets_rx": 1200,
+  "underruns": 0,
+  "status": "Streaming"
+}

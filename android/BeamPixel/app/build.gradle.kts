@@ -72,4 +72,7 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 
     testImplementation("junit:junit:4.13.2")
+    // Real org.json for JVM unit tests: android.jar only has stubs, which return defaults here
+    // (unitTests.isReturnDefaultValues), so BeamlinkStatusParseTest would parse nothing.
+    testImplementation("org.json:json:20240303")
 }

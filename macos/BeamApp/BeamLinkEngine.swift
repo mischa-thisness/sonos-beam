@@ -914,6 +914,11 @@ final class BeamLinkEngine: @unchecked Sendable {
     func statusJSON() -> Data {
         let s = snapshot()
         let pxUdp = directPixelUdpStats()
+        stateLock.lock()
+        let hasSpdif = localHasSpdif
+        stateLock.unlock()
+        // Field names, types and rounding are the contract in docs/schemas/beamlink-status.schema.json,
+        // shared with BeamLinkEngine.cs and read by BeamPixel; change all of them together.
         let dict: [String: Any] = [
             "local_peer": localPeerName,
             "remote_peer": s.peerName,
@@ -921,6 +926,7 @@ final class BeamLinkEngine: @unchecked Sendable {
             "host_output_mode": s.hostOutputMode,
             "active_role": s.activeRole.rawValue,
             "peer_online": s.peerOnline,
+            "local_has_spdif": hasSpdif,
             "peer_has_spdif": s.peerHasSpdif,
             "peer_role": s.peerRole,
             "route_ip": s.activeRouteIp,
@@ -928,16 +934,19 @@ final class BeamLinkEngine: @unchecked Sendable {
             "output_device": s.activeOutDeviceName,
             "output_short": s.activeOutDeviceShortName,
             "output_is_spdif": s.isOutputtingToSpdif,
-            "rtt_ms": s.rttMs,
+            "rtt_ms": (s.rttMs * 10).rounded() / 10.0,
             "target_buffer_ms": s.targetBufferMs,
             "current_buffer_ms": (s.currentBufferMs * 10).rounded() / 10.0,
-            "remote_gain": s.remoteGain,
+            "remote_gain": (s.remoteGain * 100).rounded() / 100.0,
             "remote_muted": s.remoteMuted,
-            "rx_rms": Double(s.rxRms),
-            "tx_rms": Double(s.txRms),
+            "rx_rms": (Double(s.rxRms) * 10_000).rounded() / 10_000.0,
+            "tx_rms": (Double(s.txRms) * 10_000).rounded() / 10_000.0,
             "packets_rx": s.packetsRx,
             "packets_tx": s.packetsTx,
             "underruns": s.underruns,
+            // The capture device (BlackHole here, VB-CABLE on Windows) is ready. blackhole_ready is the
+            // pre-schema name, kept as a deprecated alias for older readers.
+            "virtual_cable_ready": s.blackHoleReady,
             "blackhole_ready": s.blackHoleReady,
             "pixel_direct_udp_active": pxUdp.active,
             "pixel_direct_udp_ip": pxUdp.sourceIp,

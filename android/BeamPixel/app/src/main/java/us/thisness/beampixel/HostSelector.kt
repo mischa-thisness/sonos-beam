@@ -16,7 +16,9 @@ data class HostProbeResult(
     val pixelMuted: Boolean = false,
     val pixelDup: Boolean = false,
     val pixelBufferMs: Int = 50,
-    val pixelStatus: String = "Standby"
+    val pixelStatus: String = "Standby",
+    /** Settings slot the probed address came from: "mac", "windows", or "" when unknown. */
+    val platform: String = ""
 )
 
 object HostSelector {
@@ -24,7 +26,9 @@ object HostSelector {
      * Picks the best desktop host endpoint (Mac or Windows) to receive or bridge Android audio.
      *
      * Priority:
-     * 1. Preferred host override (if configured & reachable)
+     * 1. Preferred host override (if configured & reachable): "mac" / "windows" match the Settings
+     *    slot the address came from ([HostProbeResult.platform]); any other value matches the
+     *    desktop's machine name (`local_peer`, [HostProbeResult.hostName]).
      * 2. Host currently streaming/connecting Pixel audio
      * 3. Active BeamLink Primary (`activeRole == "host"`)
      * 4. Host with physical USB SPDIF adapter connected (`localHasSpdif == true`)
@@ -35,7 +39,9 @@ object HostSelector {
         if (candidates.isEmpty()) return null
         val pref = preferredHost.trim().lowercase()
         val pool = if (pref != "auto" && pref.isNotEmpty()) {
-            val matched = candidates.filter { it.hostName.equals(pref, ignoreCase = true) }
+            val matched = candidates.filter {
+                it.platform.equals(pref, ignoreCase = true) || it.hostName.equals(pref, ignoreCase = true)
+            }
             if (matched.isNotEmpty()) matched else candidates
         } else {
             candidates

@@ -328,7 +328,7 @@ final class BeamPixelAudioBridge: @unchecked Sendable {
             "duplicate_on_pixel": s.duplicateOnPixel,
             "target_buffer_ms": s.targetBufferMs,
             "current_buffer_ms": (s.currentBufferMs * 10).rounded() / 10.0,
-            "rx_rms": Double(s.rxRms),
+            "rx_rms": (Double(s.rxRms) * 10_000).rounded() / 10_000.0,
             "packets_rx": s.packetsRx,
             "underruns": s.underruns,
             "status": s.statusDetail,
