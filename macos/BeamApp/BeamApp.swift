@@ -447,7 +447,8 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
     private static let sseSendTimeoutSeconds = 5
     // Size and concurrency caps against unauthenticated LAN clients. Each connection is served by a
     // blocking thread, so the caps also keep slow clients from pinning the shared GCD thread pool.
-    // Loopback is exempt from the per-IP cap (local tools, SSE subscribers) but counts toward the global one.
+    // Loopback is exempt from the per-IP cap (local tools) but counts toward the global one. SSE subscribers
+    // leave these counts once handed to the SSE queue and are capped separately (maxSseClients).
     // The last loopbackReservedConnections slots are for loopback only, so a few LAN hosts holding slow
     // connections cannot lock out local clients.
     private static let maxHeaderBytes = 16_384
