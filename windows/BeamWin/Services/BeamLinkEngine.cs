@@ -1860,6 +1860,7 @@ public sealed class BeamLinkEngine : IDisposable
                 if (!_codec.TryOpen(BeamLinkWire.AudioMagic, buf.AsSpan(0, n), plain, now, out var hdr)) continue;
                 frames = hdr.Frames;
                 if (frames <= 0 || frames * 4 != hdr.PayloadLength) continue;
+                if (_audioSender.IsOwnId(hdr.SenderId)) continue; // our own packet reflected back
                 if (!(flags == 1 ? _pixelAudioReplay : _peerAudioReplay).Accept(hdr, now)) continue;
                 pcmBuf = plain;
                 pcmOffset = 0;
@@ -1969,6 +1970,9 @@ public sealed class BeamLinkEngine : IDisposable
             {
                 long nowSec = BeamLinkWire.NowUnixSeconds();
                 if (!_codec.TryOpen(BeamLinkWire.ControlMagic, buf.AsSpan(0, n), plain, nowSec, out var hdr)) continue;
+                // Our own hb/pong/cmd reflected back (one key serves both directions) would otherwise be
+                // obeyed, e.g. our "set_mode auto" sent while switching Off would switch us back on.
+                if (_ctrlSender.IsOwnId(hdr.SenderId)) continue;
                 if (!_ctrlReplay.Accept(hdr, nowSec)) continue;
                 json = plain.AsMemory(0, hdr.PayloadLength);
             }

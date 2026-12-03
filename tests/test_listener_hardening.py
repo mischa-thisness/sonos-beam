@@ -56,6 +56,16 @@ class ExclusiveBindSourceTests(unittest.TestCase):
             self.assertNotIn("SO_REUSEPORT", code_only(read(path)), path.name)
         self.assertIn("bindError", code_only(read(SWIFT_APP)))
 
+    def test_beamlink_receivers_drop_their_own_reflected_packets(self):
+        # SEC-7: one key serves both directions, so a spoofer could reflect a computer's own sealed
+        # datagrams back to it (for example its "set_mode auto" sent while switching Off).
+        cs = code_only(read(CS_LINK))
+        self.assertIn("_ctrlSender.IsOwnId(hdr.SenderId)", cs)
+        self.assertIn("_audioSender.IsOwnId(hdr.SenderId)", cs)
+        swift = code_only(read(SWIFT_LINK))
+        self.assertIn("ctrlSender.isOwnId(opened.header.senderId)", swift)
+        self.assertIn("audioSender.isOwnId(opened.header.senderId)", swift)
+
     def test_accept_loops_back_off(self):
         self.assertNotRegex(code_only(read(SWIFT_APP)), r"if cfd < 0 \{ continue \}")
         self.assertIn("acceptFailures", code_only(read(SWIFT_APP)))

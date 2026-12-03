@@ -1131,8 +1131,8 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
             // When a shared token is configured, require a valid token (also allows Pixel if DHCP IP changes).
             return tokenMatch;
         }
-        // The pixel IP allowlist always contains 127.0.0.1 (for the local adb bridge). Loopback callers
-        // must use the per-install local secret instead, so the allowlist never authorizes them.
+        // Loopback callers must use the per-install local secret instead, so the pixel IP allowlist never
+        // authorizes them (even if a user lists 127.0.0.1 in pixel_allowed_ips).
         return ipAllowed && !System.Net.IPAddress.IsLoopback(remoteIp);
     }
 

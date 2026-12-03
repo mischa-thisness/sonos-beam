@@ -77,6 +77,15 @@ internal sealed class BeamLinkSender
             BinaryPrimitives.WriteUInt32LittleEndian(nonce[8..], _counter++);
         }
     }
+
+    /// <summary>
+    /// True when <paramref name="senderId"/> is this sender's own id. Both directions share one key, so
+    /// receivers drop such datagrams: they are this computer's own packets reflected back by a spoofer.
+    /// </summary>
+    public bool IsOwnId(ulong senderId)
+    {
+        lock (_lock) return senderId == _senderId;
+    }
 }
 
 /// <summary>Seals and opens BeamLink v2 datagrams. Thread-safe.</summary>

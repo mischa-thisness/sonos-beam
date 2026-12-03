@@ -1557,8 +1557,8 @@ final class BeamViewModel: ObservableObject {
                 guard let provided = token, Self.constantTimeEquals(provided, expectedToken) else { return false }
                 return true
             }
-            // The pixel IP allowlist always contains 127.0.0.1 (for the local adb bridge). Loopback callers
-            // must use the per-install local secret instead, so the allowlist never authorizes them.
+            // Loopback callers must use the per-install local secret instead, so the pixel IP allowlist never
+            // authorizes them (even if a user lists 127.0.0.1 in pixel_allowed_ips).
             return remoteIP != "127.0.0.1" && self.linkEngine.isAllowedPixelIP(remoteIP)
         }
         streamServer.beamLinkHandler = { [weak self] method, key in

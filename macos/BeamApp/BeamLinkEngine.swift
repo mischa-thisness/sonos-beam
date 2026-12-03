@@ -1705,6 +1705,7 @@ final class BeamLinkEngine: @unchecked Sendable {
                 }) else { continue }
                 frames = Int(opened.header.frames)
                 guard frames > 0, frames * 4 == opened.header.payloadLength else { continue }
+                guard !audioSender.isOwnId(opened.header.senderId) else { continue } // our own packet reflected back
                 let window = flags == 1 ? pixelAudioReplay : peerAudioReplay
                 guard window.accept(opened.header, now: nowSec) else { continue }
                 pcm = [UInt8](opened.plaintext)
@@ -1796,6 +1797,9 @@ final class BeamLinkEngine: @unchecked Sendable {
                 guard let opened = buf.withUnsafeBytes({ raw in
                     codec.open(magic: BeamLinkWire.controlMagic, datagram: UnsafeRawBufferPointer(rebasing: raw[0..<n]), now: nowSec)
                 }) else { continue }
+                // Our own hb/pong/cmd reflected back (one key serves both directions) would otherwise be
+                // obeyed, e.g. our "set_mode auto" sent while switching Off would switch us back on.
+                guard !ctrlSender.isOwnId(opened.header.senderId) else { continue }
                 guard ctrlReplay.accept(opened.header, now: nowSec) else { continue }
                 data = opened.plaintext
             } else if legacyV1 {
@@ -2108,6 +2112,14 @@ final class BeamLinkSender: @unchecked Sendable {
         let c = counter
         counter += 1
         return (senderId, c)
+    }
+
+    /// True when `id` is this sender's own id. Both directions share one key, so receivers drop such
+    /// datagrams: they are this Mac's own packets reflected back by a spoofer.
+    func isOwnId(_ id: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return id == senderId
     }
 }
 
