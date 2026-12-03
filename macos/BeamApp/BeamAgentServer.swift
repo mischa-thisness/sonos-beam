@@ -714,6 +714,7 @@ final class BeamAgentServer: @unchecked Sendable {
         do {
             return try executeToolCore(name: name, args: args)
         } catch {
+            SpeakerErrorLog.shared.record("agent \(name)", error)
             return (false, Self.failurePayload(tool: name, error: error))
         }
     }
@@ -1353,6 +1354,7 @@ final class BeamAgentServer: @unchecked Sendable {
             do {
                 result = try run()
             } catch {
+                SpeakerErrorLog.shared.record("agent beam_scene \(scene) / \(stepName)", error)
                 result = (false, Self.failurePayload(tool: stepName, error: error))
             }
             if !result.0 { allOk = false }
@@ -1482,6 +1484,8 @@ final class BeamAgentServer: @unchecked Sendable {
                 "tv_autoplay": ui.tvAutoplay,
                 "sleep_timer": ui.sleepTimer,
             ],
+            // Last 20 speaker commands that failed (window, menu bar or agent), newest last.
+            "recent_speaker_errors": SpeakerErrorLog.shared.snapshot(),
             "host_audio": [
                 "default_device": LanText.sanitize(mac.defaultOutputName),
                 "default_short": LanText.sanitize(mac.defaultShortName),
@@ -1643,7 +1647,7 @@ final class BeamAgentServer: @unchecked Sendable {
         case "late-night-listening":
             text = "Inspect beam_status. If the user is on Speakers/Beam, apply beam_scene(scene='late_night') to engage Night Mode + Speech Enhancement and cap volume softly; if headphones are connected, offer beam_scene(scene='focus_headphones')."
         case "diagnose-audio":
-            text = "Read beam://status and beam://link. Diagnose: (1) Sonos UPnP reachability & TV/Optical lock, (2) USB SPDIF 48 kHz connection & keep-alive, (3) BeamLink peer RTT, active route, and underrun count, (4) Android audio bridge status. Summarize any faults with exact fixes."
+            text = "Read beam://status and beam://link. Diagnose: (1) Sonos UPnP reachability & TV/Optical lock (and recent_speaker_errors: commands the speaker refused), (2) USB SPDIF 48 kHz connection & keep-alive, (3) BeamLink peer RTT, active route, and underrun count, (4) Android audio bridge status. Summarize any faults with exact fixes."
         case "announce":
             let msg = ((args["message"] as? String) ?? "Hello from your AI assistant.").replacingOccurrences(of: "\"", with: "'")
             text = "Deliver a clear, non-destructive announcement via beam_announce(action='tts', text=\"\(msg)\", auto_return_optical=true)."

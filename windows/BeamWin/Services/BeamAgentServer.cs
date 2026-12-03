@@ -411,6 +411,7 @@ public sealed class BeamAgentServer
         }
         catch (Exception ex)
         {
+            SpeakerErrorLog.Record($"agent {name}", ex);
             return (false, ToolFailure(name, ex));
         }
     }
@@ -1127,7 +1128,12 @@ public sealed class BeamAgentServer
             bool ok;
             object payload;
             try { (ok, payload) = await run().ConfigureAwait(false); }
-            catch (Exception ex) { ok = false; payload = ToolFailure(stepName, ex); }
+            catch (Exception ex)
+            {
+                SpeakerErrorLog.Record($"agent beam_scene {scene} / {stepName}", ex);
+                ok = false;
+                payload = ToolFailure(stepName, ex);
+            }
             allOk &= ok;
             steps.Add(new { step = stepName, ok, result = payload });
         }
@@ -1263,6 +1269,8 @@ public sealed class BeamAgentServer
                 tv_autoplay = liveSnap?.TvAutoplay ?? _vm.TvAutoplay,
                 sleep_timer = liveSnap?.SleepTimer ?? _vm.SleepTimer
             },
+            // Last 20 speaker commands that failed (window, tray or agent), newest last.
+            recent_speaker_errors = SpeakerErrorLog.ForJson(),
             host_audio = new
             {
                 default_device = LanText.Sanitize(audio.DefaultOutputName),
@@ -1584,7 +1592,7 @@ public sealed class BeamAgentServer
             "late-night-listening" =>
                 "Inspect beam_status. If the user is on Speakers/Beam, apply beam_scene(scene='late_night') to engage Night Mode + Speech Enhancement and cap volume softly; if headphones are connected, offer beam_scene(scene='focus_headphones').",
             "diagnose-audio" =>
-                "Read beam://status and beam://link. Diagnose: (1) Sonos UPnP reachability & TV/Optical lock, (2) USB SPDIF 48 kHz connection & keep-alive, (3) BeamLink peer RTT, active route, and underrun count, (4) Android audio bridge status. Summarize any faults with exact fixes.",
+                "Read beam://status and beam://link. Diagnose: (1) Sonos UPnP reachability & TV/Optical lock (and recent_speaker_errors: commands the speaker refused), (2) USB SPDIF 48 kHz connection & keep-alive, (3) BeamLink peer RTT, active route, and underrun count, (4) Android audio bridge status. Summarize any faults with exact fixes.",
             "announce" =>
                 $"Deliver a clear, non-destructive announcement via beam_announce(action='tts', text=\"{(GetString(args, "message") ?? "Hello from your AI assistant.").Replace("\"", "'")}\", auto_return_optical=true).",
             _ => null
@@ -1827,7 +1835,11 @@ public sealed class BeamAgentServer
                 bool ok;
                 object payload;
                 try { (ok, payload) = await ExecuteStandaloneToolAsync(toolName, args).ConfigureAwait(false); }
-                catch (Exception ex) { (ok, payload) = (false, ToolFailure(toolName, ex)); }
+                catch (Exception ex)
+                {
+                    SpeakerErrorLog.Record($"agent {toolName}", ex);
+                    (ok, payload) = (false, ToolFailure(toolName, ex));
+                }
                 var node = JsonSerializer.SerializeToNode(payload, CompactJson);
                 return JsonRpcResult(idNode, new JsonObject
                 {

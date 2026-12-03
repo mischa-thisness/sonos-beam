@@ -40,6 +40,47 @@ struct SonosSOAPError: Error, LocalizedError {
     }
 }
 
+/// The last `maxEntries` speaker commands that failed (window, menu bar or agent), in memory only.
+/// beam_status and beam://status include them, so a diagnosis sees what the speaker refused.
+final class SpeakerErrorLog: @unchecked Sendable {
+    static let shared = SpeakerErrorLog()
+    static let maxEntries = 20
+
+    private let lock = NSLock()
+    private var entries: [(date: Date, what: String, reason: String)] = []
+
+    /// Records a failure and returns its short reason ("UPnP error 402", "timeout", ...).
+    @discardableResult
+    func record(_ what: String, _ error: Error) -> String {
+        let reason = Self.describe(error)
+        lock.lock()
+        entries.append((Date(), what, reason))
+        if entries.count > Self.maxEntries { entries.removeFirst(entries.count - Self.maxEntries) }
+        lock.unlock()
+        return reason
+    }
+
+    /// Entries shaped for JSON, newest last.
+    func snapshot() -> [[String: Any]] {
+        lock.lock()
+        defer { lock.unlock() }
+        let fmt = ISO8601DateFormatter()
+        return entries.map { ["utc": fmt.string(from: $0.date), "what": $0.what, "reason": $0.reason] }
+    }
+
+    static func describe(_ error: Error) -> String {
+        if let e = error as? SonosSOAPError {
+            if e.httpStatus == nil { return e.detail.contains("within") || e.detail.contains("longer") ? "timeout" : "speaker unreachable" }
+            if let code = e.upnpErrorCode {
+                if let desc = e.upnpErrorDescription, !desc.isEmpty { return "UPnP error \(code) (\(desc))" }
+                return "UPnP error \(code)"
+            }
+            return "HTTP \(e.httpStatus ?? 0)"
+        }
+        return error.localizedDescription
+    }
+}
+
 final class SonosUPnPClient: @unchecked Sendable {
     var ip: String
     var iface: String
@@ -1506,6 +1547,10 @@ final class BeamViewModel: ObservableObject {
     @Published var configProblem: String = ""
     /// Non-empty while the :18420 listener cannot bind its port (another program holds it).
     @Published var listenerProblem: String = ""
+    /// Short note after the speaker refused or missed a command from the window or menu bar
+    /// ("Beam didn't accept Status LED: timeout"); the control is put back and the note clears after 8 s.
+    @Published var speakerError: String = ""
+    private var speakerErrorToken = 0
     @Published var isRenaming: Bool = false
     @Published var renameDraft: String = ""
     @Published var isEditingIp: Bool = false
@@ -2296,6 +2341,36 @@ final class BeamViewModel: ObservableObject {
         }
     }
 
+    /// Runs speaker commands off the main thread. If one fails (UPnP fault, timeout, speaker
+    /// offline) the failure is logged, `rollback` undoes the optimistic UI change on the main thread,
+    /// `refreshAfter` re-reads the real state, and a short note names `what`.
+    private func sendCommand(_ what: String, rollback: (() -> Void)? = nil, refreshAfter: Bool = false,
+                             _ block: @escaping (SonosUPnPClient) throws -> Void) {
+        sendAsync { [weak self] c in
+            do {
+                try block(c)
+            } catch {
+                let reason = SpeakerErrorLog.shared.record(what, error)
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    rollback?()
+                    self.showSpeakerError("Beam didn't accept \(what): \(reason)")
+                    if refreshAfter { self.refresh(full: true) }
+                }
+            }
+        }
+    }
+
+    private func showSpeakerError(_ message: String) {
+        speakerError = message
+        speakerErrorToken += 1
+        let token = speakerErrorToken
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
+            guard let self = self, self.speakerErrorToken == token else { return }
+            self.speakerError = ""
+        }
+    }
+
     // MARK: Volume & EQ
 
     func setActiveVolume(_ v: Double) {
@@ -2346,9 +2421,9 @@ final class BeamViewModel: ObservableObject {
         let target = max(0, min(100, Int(v.rounded())))
         volumeDebounce?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            self?.sendAsync { c in
-                _ = try? c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetVolume",
-                                body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>\(target)</DesiredVolume>")
+            self?.sendCommand("Volume", refreshAfter: true) { c in
+                _ = try c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetVolume",
+                               body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>\(target)</DesiredVolume>")
             }
         }
         volumeDebounce = work
@@ -2360,9 +2435,9 @@ final class BeamViewModel: ObservableObject {
         lastUserAdjust = Date()
         onStatusBarNeedsUpdate?()
         let m = muted ? 1 : 0
-        sendAsync { c in
-            _ = try? c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetMute",
-                            body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>\(m)</DesiredMute>")
+        sendCommand("Mute", rollback: { [weak self] in if self?.muted == (m == 1) { self?.muted = (m != 1) } }) { c in
+            _ = try c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetMute",
+                           body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>\(m)</DesiredMute>")
         }
     }
 
@@ -2371,11 +2446,11 @@ final class BeamViewModel: ObservableObject {
         muted = false
         lastUserAdjust = Date()
         onStatusBarNeedsUpdate?()
-        sendAsync { c in
-            _ = try? c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetMute",
-                            body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>0</DesiredMute>")
-            _ = try? c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "RampToVolume",
-                            body: "<InstanceID>0</InstanceID><Channel>Master</Channel><RampType>AUTOPLAY_RAMP_TYPE</RampType><DesiredVolume>\(target)</DesiredVolume><ResetVolumeAfter>0</ResetVolumeAfter><ProgramURI></ProgramURI>")
+        sendCommand("Volume ramp", refreshAfter: true) { c in
+            try c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetMute",
+                       body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>0</DesiredMute>")
+            try c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "RampToVolume",
+                       body: "<InstanceID>0</InstanceID><Channel>Master</Channel><RampType>AUTOPLAY_RAMP_TYPE</RampType><DesiredVolume>\(target)</DesiredVolume><ResetVolumeAfter>0</ResetVolumeAfter><ProgramURI></ProgramURI>")
         }
     }
 
@@ -2385,9 +2460,9 @@ final class BeamViewModel: ObservableObject {
         let target = Int(v.rounded())
         bassDebounce?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            self?.sendAsync { c in
-                _ = try? c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetBass",
-                                body: "<InstanceID>0</InstanceID><DesiredBass>\(target)</DesiredBass>")
+            self?.sendCommand("Bass", refreshAfter: true) { c in
+                _ = try c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetBass",
+                               body: "<InstanceID>0</InstanceID><DesiredBass>\(target)</DesiredBass>")
             }
         }
         bassDebounce = work
@@ -2400,9 +2475,9 @@ final class BeamViewModel: ObservableObject {
         let target = Int(v.rounded())
         trebleDebounce?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            self?.sendAsync { c in
-                _ = try? c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetTreble",
-                                body: "<InstanceID>0</InstanceID><DesiredTreble>\(target)</DesiredTreble>")
+            self?.sendCommand("Treble", refreshAfter: true) { c in
+                _ = try c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetTreble",
+                               body: "<InstanceID>0</InstanceID><DesiredTreble>\(target)</DesiredTreble>")
             }
         }
         trebleDebounce = work
@@ -2415,9 +2490,9 @@ final class BeamViewModel: ObservableObject {
         let target = Int(v.rounded())
         heightDebounce?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            self?.sendAsync { c in
-                _ = try? c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetEQ",
-                                body: "<InstanceID>0</InstanceID><EQType>HeightChannelLevel</EQType><DesiredValue>\(target)</DesiredValue>")
+            self?.sendCommand("Height", refreshAfter: true) { c in
+                _ = try c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetEQ",
+                               body: "<InstanceID>0</InstanceID><EQType>HeightChannelLevel</EQType><DesiredValue>\(target)</DesiredValue>")
             }
         }
         heightDebounce = work
@@ -2425,38 +2500,39 @@ final class BeamViewModel: ObservableObject {
     }
 
     func setDialogSync(_ level: Int) {
+        let prev = dialogSync
         dialogSync = level
         lastUserAdjust = Date()
-        sendAsync { c in
-            _ = try? c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetEQ",
-                            body: "<InstanceID>0</InstanceID><EQType>AudioDelay</EQType><DesiredValue>\(level)</DesiredValue>")
+        sendCommand("Dialog Sync", rollback: { [weak self] in if self?.dialogSync == level { self?.dialogSync = prev } }) { c in
+            _ = try c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetEQ",
+                           body: "<InstanceID>0</InstanceID><EQType>AudioDelay</EQType><DesiredValue>\(level)</DesiredValue>")
         }
     }
 
     func setLoudness(_ on: Bool) {
         loudness = on
         lastUserAdjust = Date()
-        sendAsync { c in
-            _ = try? c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetLoudness",
-                            body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredLoudness>\(on ? 1 : 0)</DesiredLoudness>")
+        sendCommand("Loudness", rollback: { [weak self] in if self?.loudness == on { self?.loudness = !on } }) { c in
+            _ = try c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetLoudness",
+                           body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredLoudness>\(on ? 1 : 0)</DesiredLoudness>")
         }
     }
 
     func setNightMode(_ on: Bool) {
         nightMode = on
         lastUserAdjust = Date()
-        sendAsync { c in
-            _ = try? c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetEQ",
-                            body: "<InstanceID>0</InstanceID><EQType>NightMode</EQType><DesiredValue>\(on ? 1 : 0)</DesiredValue>")
+        sendCommand("Night Mode", rollback: { [weak self] in if self?.nightMode == on { self?.nightMode = !on } }) { c in
+            _ = try c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetEQ",
+                           body: "<InstanceID>0</InstanceID><EQType>NightMode</EQType><DesiredValue>\(on ? 1 : 0)</DesiredValue>")
         }
     }
 
     func setSpeech(_ on: Bool) {
         speechEnhancement = on
         lastUserAdjust = Date()
-        sendAsync { c in
-            _ = try? c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetEQ",
-                            body: "<InstanceID>0</InstanceID><EQType>DialogLevel</EQType><DesiredValue>\(on ? 1 : 0)</DesiredValue>")
+        sendCommand("Speech Enhancement", rollback: { [weak self] in if self?.speechEnhancement == on { self?.speechEnhancement = !on } }) { c in
+            _ = try c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetEQ",
+                           body: "<InstanceID>0</InstanceID><EQType>DialogLevel</EQType><DesiredValue>\(on ? 1 : 0)</DesiredValue>")
         }
     }
 
@@ -2469,13 +2545,13 @@ final class BeamViewModel: ObservableObject {
         speechEnhancement = p.speech
         lastUserAdjust = Date()
         statusNote = p.name
-        sendAsync { c in
-            _ = try? c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetBass", body: "<InstanceID>0</InstanceID><DesiredBass>\(p.bass)</DesiredBass>")
-            _ = try? c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetTreble", body: "<InstanceID>0</InstanceID><DesiredTreble>\(p.treble)</DesiredTreble>")
-            _ = try? c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetLoudness", body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredLoudness>\(p.loudness ? 1 : 0)</DesiredLoudness>")
-            _ = try? c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetEQ", body: "<InstanceID>0</InstanceID><EQType>HeightChannelLevel</EQType><DesiredValue>\(p.height)</DesiredValue>")
-            _ = try? c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetEQ", body: "<InstanceID>0</InstanceID><EQType>NightMode</EQType><DesiredValue>\(p.night ? 1 : 0)</DesiredValue>")
-            _ = try? c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetEQ", body: "<InstanceID>0</InstanceID><EQType>DialogLevel</EQType><DesiredValue>\(p.speech ? 1 : 0)</DesiredValue>")
+        sendCommand("the \(p.name) preset", refreshAfter: true) { c in
+            try c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetBass", body: "<InstanceID>0</InstanceID><DesiredBass>\(p.bass)</DesiredBass>")
+            try c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetTreble", body: "<InstanceID>0</InstanceID><DesiredTreble>\(p.treble)</DesiredTreble>")
+            try c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetLoudness", body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredLoudness>\(p.loudness ? 1 : 0)</DesiredLoudness>")
+            try c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetEQ", body: "<InstanceID>0</InstanceID><EQType>HeightChannelLevel</EQType><DesiredValue>\(p.height)</DesiredValue>")
+            try c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetEQ", body: "<InstanceID>0</InstanceID><EQType>NightMode</EQType><DesiredValue>\(p.night ? 1 : 0)</DesiredValue>")
+            try c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetEQ", body: "<InstanceID>0</InstanceID><EQType>DialogLevel</EQType><DesiredValue>\(p.speech ? 1 : 0)</DesiredValue>")
         }
     }
 
@@ -2598,11 +2674,11 @@ final class BeamViewModel: ObservableObject {
             "<DIDL-Lite xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\" xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\"><item id=\"1\" parentID=\"0\" restricted=\"1\"><dc:title>\(safeTitle)</dc:title><upnp:class>object.item.audioItem.musicTrack</upnp:class></item></DIDL-Lite>"
         )
 
-        sendAsync { [weak self] c in
-            _ = try? c.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "SetAVTransportURI",
-                            body: "<InstanceID>0</InstanceID><CurrentURI>\(escapedURI)</CurrentURI><CurrentURIMetaData>\(didl)</CurrentURIMetaData>")
-            _ = try? c.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "Play",
-                            body: "<InstanceID>0</InstanceID><Speed>1</Speed>")
+        sendCommand("Play", refreshAfter: true) { [weak self] c in
+            try c.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "SetAVTransportURI",
+                       body: "<InstanceID>0</InstanceID><CurrentURI>\(escapedURI)</CurrentURI><CurrentURIMetaData>\(didl)</CurrentURIMetaData>")
+            try c.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "Play",
+                       body: "<InstanceID>0</InstanceID><Speed>1</Speed>")
             DispatchQueue.main.async {
                 self?.refresh()
                 if autoReturn {
@@ -2646,8 +2722,8 @@ final class BeamViewModel: ObservableObject {
     func togglePushPlayPause() {
         let act = (transportState == "PLAYING") ? "Pause" : "Play"
         let body = (act == "Play") ? "<InstanceID>0</InstanceID><Speed>1</Speed>" : "<InstanceID>0</InstanceID>"
-        sendAsync { [weak self] c in
-            _ = try? c.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: act, body: body)
+        sendCommand("Play / Pause", refreshAfter: true) { [weak self] c in
+            try c.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: act, body: body)
             DispatchQueue.main.async { self?.refresh() }
         }
     }
@@ -2658,12 +2734,12 @@ final class BeamViewModel: ObservableObject {
         streamServer.revokeAllMedia()
         isPushActive = false
         pushStatusNote = "Returned to Optical TV"
-        sendAsync { [weak self] c in
+        sendCommand("Optical TV input", refreshAfter: true) { [weak self] c in
             let uri = SonosUPnPClient.opticalURI(c.rincon)
-            _ = try? c.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "SetAVTransportURI",
-                            body: "<InstanceID>0</InstanceID><CurrentURI>\(uri)</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>")
-            _ = try? c.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "Play",
-                            body: "<InstanceID>0</InstanceID><Speed>1</Speed>")
+            try c.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "SetAVTransportURI",
+                       body: "<InstanceID>0</InstanceID><CurrentURI>\(uri)</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>")
+            try c.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "Play",
+                       body: "<InstanceID>0</InstanceID><Speed>1</Speed>")
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
                 self?.refresh()
             }
@@ -2675,55 +2751,56 @@ final class BeamViewModel: ObservableObject {
     func setLED(_ on: Bool) {
         ledOn = on
         lastUserAdjust = Date()
-        sendAsync { c in
-            _ = try? c.soap(path: "/DeviceProperties/Control", service: "DeviceProperties", action: "SetLEDState",
-                            body: "<DesiredLEDState>\(on ? "On" : "Off")</DesiredLEDState>")
+        sendCommand("Status LED", rollback: { [weak self] in if self?.ledOn == on { self?.ledOn = !on } }) { c in
+            _ = try c.soap(path: "/DeviceProperties/Control", service: "DeviceProperties", action: "SetLEDState",
+                           body: "<DesiredLEDState>\(on ? "On" : "Off")</DesiredLEDState>")
         }
     }
 
     func setButtonLock(_ locked: Bool) {
         buttonsLocked = locked
         lastUserAdjust = Date()
-        sendAsync { c in
-            _ = try? c.soap(path: "/DeviceProperties/Control", service: "DeviceProperties", action: "SetButtonLockState",
-                            body: "<DesiredButtonLockState>\(locked ? "On" : "Off")</DesiredButtonLockState>")
+        sendCommand("Button Lock", rollback: { [weak self] in if self?.buttonsLocked == locked { self?.buttonsLocked = !locked } }) { c in
+            _ = try c.soap(path: "/DeviceProperties/Control", service: "DeviceProperties", action: "SetButtonLockState",
+                           body: "<DesiredButtonLockState>\(locked ? "On" : "Off")</DesiredButtonLockState>")
         }
     }
 
     func setIRRepeater(_ on: Bool) {
         irRepeaterOn = on
         lastUserAdjust = Date()
-        sendAsync { c in
-            _ = try? c.soap(path: "/HTControl/Control", service: "HTControl", action: "SetIRRepeaterState",
-                            body: "<DesiredIRRepeaterState>\(on ? "On" : "Off")</DesiredIRRepeaterState>")
+        sendCommand("IR Repeater", rollback: { [weak self] in if self?.irRepeaterOn == on { self?.irRepeaterOn = !on } }) { c in
+            _ = try c.soap(path: "/HTControl/Control", service: "HTControl", action: "SetIRRepeaterState",
+                           body: "<DesiredIRRepeaterState>\(on ? "On" : "Off")</DesiredIRRepeaterState>")
         }
     }
 
     func setIRLedFeedback(_ on: Bool) {
         irLedFeedbackOn = on
         lastUserAdjust = Date()
-        sendAsync { c in
-            _ = try? c.soap(path: "/HTControl/Control", service: "HTControl", action: "SetLEDFeedbackState",
-                            body: "<LEDFeedbackState>\(on ? "On" : "Off")</LEDFeedbackState>")
+        sendCommand("IR LED Feedback", rollback: { [weak self] in if self?.irLedFeedbackOn == on { self?.irLedFeedbackOn = !on } }) { c in
+            _ = try c.soap(path: "/HTControl/Control", service: "HTControl", action: "SetLEDFeedbackState",
+                           body: "<LEDFeedbackState>\(on ? "On" : "Off")</LEDFeedbackState>")
         }
     }
 
     func setTVAutoplay(_ on: Bool) {
         tvAutoplay = on
         lastUserAdjust = Date()
-        sendAsync { c in
+        sendCommand("TV Autoplay", rollback: { [weak self] in if self?.tvAutoplay == on { self?.tvAutoplay = !on } }) { c in
             let uuid = on ? c.rincon : ""
-            _ = try? c.soap(path: "/DeviceProperties/Control", service: "DeviceProperties", action: "SetAutoplayRoomUUID",
-                            body: "<RoomUUID>\(SonosUPnPClient.xmlEscape(uuid))</RoomUUID><Source>TV</Source>")
+            try c.soap(path: "/DeviceProperties/Control", service: "DeviceProperties", action: "SetAutoplayRoomUUID",
+                       body: "<RoomUUID>\(SonosUPnPClient.xmlEscape(uuid))</RoomUUID><Source>TV</Source>")
         }
     }
 
     func setSleepTimer(_ duration: String) {
+        let prev = sleepTimer
         sleepTimer = duration
         lastUserAdjust = Date()
-        sendAsync { c in
-            _ = try? c.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "ConfigureSleepTimer",
-                            body: "<InstanceID>0</InstanceID><NewSleepTimerDuration>\(SonosUPnPClient.xmlEscape(duration))</NewSleepTimerDuration>")
+        sendCommand("Sleep Timer", rollback: { [weak self] in if self?.sleepTimer == duration { self?.sleepTimer = prev } }) { c in
+            _ = try c.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "ConfigureSleepTimer",
+                           body: "<InstanceID>0</InstanceID><NewSleepTimerDuration>\(SonosUPnPClient.xmlEscape(duration))</NewSleepTimerDuration>")
         }
     }
 
@@ -2751,11 +2828,12 @@ final class BeamViewModel: ObservableObject {
         let trimmed = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         isRenaming = false
         guard !trimmed.isEmpty, trimmed != roomName else { return }
+        let prevName = roomName
         roomName = trimmed
         let escaped = SonosUPnPClient.xmlEscape(trimmed)
-        sendAsync { c in
-            _ = try? c.soap(path: "/DeviceProperties/Control", service: "DeviceProperties", action: "SetZoneAttributes",
-                            body: "<DesiredZoneName>\(escaped)</DesiredZoneName><DesiredIcon>x-rincon-roomicon:living</DesiredIcon><DesiredConfiguration>1</DesiredConfiguration>")
+        sendCommand("the new room name", rollback: { [weak self] in if self?.roomName == trimmed { self?.roomName = prevName } }) { c in
+            try c.soap(path: "/DeviceProperties/Control", service: "DeviceProperties", action: "SetZoneAttributes",
+                       body: "<DesiredZoneName>\(escaped)</DesiredZoneName><DesiredIcon>x-rincon-roomicon:living</DesiredIcon><DesiredConfiguration>1</DesiredConfiguration>")
             MacAudioHelper.updateConfig { cfg in cfg["beam_room"] = trimmed }
             DispatchQueue.main.async { self.refresh() }
         }
@@ -3121,6 +3199,9 @@ struct BeamControlCenterView: View {
             if !vm.listenerProblem.isEmpty {
                 listenerProblemBanner
             }
+            if !vm.speakerError.isEmpty {
+                speakerErrorBanner
+            }
             outputRow
             volumeCard
             tabBar
@@ -3264,6 +3345,19 @@ struct BeamControlCenterView: View {
             .padding(.vertical, 6)
             .background(BeamTheme.dangerSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             .help(vm.configProblem)
+    }
+
+    // Shown for 8 s after the speaker refused or missed a command from this window (the control was put back).
+    private var speakerErrorBanner: some View {
+        Text(vm.speakerError)
+            .font(.system(size: 10.5))
+            .foregroundStyle(BeamTheme.danger)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(BeamTheme.dangerSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .help(vm.speakerError)
     }
 
     // Shown while another program holds port 18420 (MCP, REST, phone control and media push are off).

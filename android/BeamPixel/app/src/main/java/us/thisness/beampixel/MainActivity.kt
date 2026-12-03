@@ -67,6 +67,11 @@ class MainActivity : AppCompatActivity() {
         runOnUiThread { renderState(st) }
     }
 
+    // The Beam refused or never answered a command: say so instead of leaving the control looking applied.
+    private val errorListener: (String) -> Unit = { message ->
+        runOnUiThread { Toast.makeText(this, message, Toast.LENGTH_SHORT).show() }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
@@ -79,6 +84,7 @@ class MainActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         BeamController.addListener(stateListener)
+        BeamController.addErrorListener(errorListener)
         startPolling()
     }
 
@@ -86,6 +92,7 @@ class MainActivity : AppCompatActivity() {
         super.onStop()
         pollJob?.cancel()
         BeamController.removeListener(stateListener)
+        BeamController.removeErrorListener(errorListener)
     }
 
     override fun onDestroy() {

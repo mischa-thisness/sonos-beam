@@ -718,6 +718,52 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
     private void OnConfigProblemChanged(string? problem) =>
         _dispatcher.BeginInvoke(() => ConfigProblem = problem);
 
+    private string? _speakerError;
+    private DispatcherTimer? _speakerErrorTimer;
+    /// <summary>
+    /// Short inline note after the speaker refused or missed a command from the window or tray
+    /// ("Beam didn't accept Status LED: timeout"); the control is put back and the note clears after 8 s.
+    /// </summary>
+    public string? SpeakerError
+    {
+        get => _speakerError;
+        private set
+        {
+            if (SetField(ref _speakerError, value)) OnPropertyChanged(nameof(HasSpeakerError));
+        }
+    }
+    public bool HasSpeakerError => !string.IsNullOrEmpty(_speakerError);
+
+    /// <summary>
+    /// Records a failed speaker command (see <see cref="SpeakerErrorLog"/>) and, on the UI thread,
+    /// runs <paramref name="rollback"/> and shows the inline note.
+    /// </summary>
+    private void ReportSpeakerFailure(string what, Exception ex, Action? rollback = null)
+    {
+        var reason = SpeakerErrorLog.Record(what, ex);
+        _dispatcher.BeginInvoke(() =>
+        {
+            rollback?.Invoke();
+            SpeakerError = $"Beam didn't accept {what}: {reason}";
+            _speakerErrorTimer?.Stop();
+            _speakerErrorTimer = new DispatcherTimer(TimeSpan.FromSeconds(8), DispatcherPriority.Background, (sender, _) =>
+            {
+                (sender as DispatcherTimer)?.Stop();
+                SpeakerError = null;
+            }, _dispatcher);
+            TrayNeedsUpdate?.Invoke();
+        });
+    }
+
+    /// <summary>Sets a property without sending it to the speaker again (used to undo an optimistic change).</summary>
+    private void Revert(Action set)
+    {
+        bool prev = _suppressOutbound;
+        _suppressOutbound = true;
+        try { set(); }
+        finally { _suppressOutbound = prev; }
+    }
+
     private string? _listenerProblem;
     /// <summary>
     /// Set while the :18420 listener cannot bind its port (another program holds it): MCP, REST, phone
@@ -1836,7 +1882,13 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
                     ct: cts.Token).ConfigureAwait(false);
                 await _dispatcher.InvokeAsync(() => TrayNeedsUpdate?.Invoke());
             }
-            catch { }
+            catch (OperationCanceledException) when (cts.IsCancellationRequested) { } // superseded by a newer value
+            catch (Exception ex)
+            {
+                // The slider shows a value the speaker did not take: say so and re-read the real one.
+                ReportSpeakerFailure($"Volume {target}", ex);
+                _ = RefreshAsync(fullOverride: false);
+            }
         });
     }
 
@@ -1852,7 +1904,12 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
                 await Task.Delay(50, cts.Token).ConfigureAwait(false);
                 await Client.SoapAsync("/MediaRenderer/RenderingControl/Control", "RenderingControl", action, body, ct: cts.Token).ConfigureAwait(false);
             }
-            catch { }
+            catch (OperationCanceledException) when (cts.IsCancellationRequested) { } // superseded by a newer value
+            catch (Exception ex)
+            {
+                ReportSpeakerFailure(action == "SetEQ" ? "Height" : action[3..], ex);
+                _ = RefreshAsync(fullOverride: true);
+            }
         });
     }
 
@@ -1875,9 +1932,11 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
     {
         _lastUserAdjustUtc = DateTime.UtcNow;
         Muted = !Muted;
-        int m = Muted ? 1 : 0;
+        bool next = Muted;
+        int m = next ? 1 : 0;
         _ = SendSoapSafe("/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetMute",
-            $"<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>{m}</DesiredMute>");
+            $"<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>{m}</DesiredMute>",
+            next ? "Mute" : "Unmute", () => { if (Muted == next) Muted = !next; });
     }
 
     public void RampVolume()
@@ -1898,7 +1957,11 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
                 await Client.SoapAsync("/MediaRenderer/RenderingControl/Control", "RenderingControl", "RampToVolume",
                     $"<InstanceID>0</InstanceID><Channel>Master</Channel><RampType>AUTOPLAY_RAMP_TYPE</RampType><DesiredVolume>{target}</DesiredVolume><ResetVolumeAfter>0</ResetVolumeAfter><ProgramURI></ProgramURI>").ConfigureAwait(false);
             }
-            catch { }
+            catch (Exception ex)
+            {
+                ReportSpeakerFailure("Volume ramp", ex);
+                _ = RefreshAsync(fullOverride: false);
+            }
             await _dispatcher.InvokeAsync(() => TrayNeedsUpdate?.Invoke());
         });
     }
@@ -1906,38 +1969,47 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
     public void SetDialogSync(int level)
     {
         _lastUserAdjustUtc = DateTime.UtcNow;
+        int prev = DialogSync;
         DialogSync = level;
         _ = SendSoapSafe("/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetEQ",
-            $"<InstanceID>0</InstanceID><EQType>AudioDelay</EQType><DesiredValue>{level}</DesiredValue>");
+            $"<InstanceID>0</InstanceID><EQType>AudioDelay</EQType><DesiredValue>{level}</DesiredValue>",
+            "Dialog Sync", () => { if (DialogSync == level) DialogSync = prev; });
     }
 
     public void ToggleLoudness()
     {
         _lastUserAdjustUtc = DateTime.UtcNow;
         Loudness = !Loudness;
+        bool next = Loudness;
         _ = SendSoapSafe("/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetLoudness",
-            $"<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredLoudness>{(Loudness ? 1 : 0)}</DesiredLoudness>");
+            $"<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredLoudness>{(Loudness ? 1 : 0)}</DesiredLoudness>",
+            "Loudness", () => { if (Loudness == next) Loudness = !next; });
     }
 
     public void ToggleNightMode()
     {
         _lastUserAdjustUtc = DateTime.UtcNow;
         NightMode = !NightMode;
+        bool next = NightMode;
         _ = SendSoapSafe("/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetEQ",
-            $"<InstanceID>0</InstanceID><EQType>NightMode</EQType><DesiredValue>{(NightMode ? 1 : 0)}</DesiredValue>");
+            $"<InstanceID>0</InstanceID><EQType>NightMode</EQType><DesiredValue>{(NightMode ? 1 : 0)}</DesiredValue>",
+            "Night Mode", () => { if (NightMode == next) NightMode = !next; });
     }
 
     public void ToggleSpeech()
     {
         _lastUserAdjustUtc = DateTime.UtcNow;
         SpeechEnhancement = !SpeechEnhancement;
+        bool next = SpeechEnhancement;
         _ = SendSoapSafe("/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetEQ",
-            $"<InstanceID>0</InstanceID><EQType>DialogLevel</EQType><DesiredValue>{(SpeechEnhancement ? 1 : 0)}</DesiredValue>");
+            $"<InstanceID>0</InstanceID><EQType>DialogLevel</EQType><DesiredValue>{(SpeechEnhancement ? 1 : 0)}</DesiredValue>",
+            "Speech Enhancement", () => { if (SpeechEnhancement == next) SpeechEnhancement = !next; });
     }
 
     public void ApplyPreset(EqPreset p)
     {
         _lastUserAdjustUtc = DateTime.UtcNow;
+        var before = (Bass, Treble, HeightLevel, Loudness, NightMode, SpeechEnhancement);
         _suppressOutbound = true;
         Bass = p.Bass;
         Treble = p.Treble;
@@ -1949,14 +2021,32 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
 
         _ = Task.Run(async () =>
         {
-            await Task.WhenAll(
-                SendSoapSafe("/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetBass", $"<InstanceID>0</InstanceID><DesiredBass>{p.Bass}</DesiredBass>"),
-                SendSoapSafe("/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetTreble", $"<InstanceID>0</InstanceID><DesiredTreble>{p.Treble}</DesiredTreble>"),
-                SendSoapSafe("/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetLoudness", $"<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredLoudness>{(p.Loudness ? 1 : 0)}</DesiredLoudness>"),
-                SendSoapSafe("/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetEQ", $"<InstanceID>0</InstanceID><EQType>HeightChannelLevel</EQType><DesiredValue>{p.Height}</DesiredValue>"),
-                SendSoapSafe("/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetEQ", $"<InstanceID>0</InstanceID><EQType>NightMode</EQType><DesiredValue>{(p.Night ? 1 : 0)}</DesiredValue>"),
-                SendSoapSafe("/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetEQ", $"<InstanceID>0</InstanceID><EQType>DialogLevel</EQType><DesiredValue>{(p.Speech ? 1 : 0)}</DesiredValue>")
+            // Failures are reported once for the whole preset; a partial preset is put back to the
+            // previous values and then re-read from the speaker.
+            var results = await Task.WhenAll(
+                SendSoapSafe("/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetBass", $"<InstanceID>0</InstanceID><DesiredBass>{p.Bass}</DesiredBass>", report: false),
+                SendSoapSafe("/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetTreble", $"<InstanceID>0</InstanceID><DesiredTreble>{p.Treble}</DesiredTreble>", report: false),
+                SendSoapSafe("/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetLoudness", $"<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredLoudness>{(p.Loudness ? 1 : 0)}</DesiredLoudness>", report: false),
+                SendSoapSafe("/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetEQ", $"<InstanceID>0</InstanceID><EQType>HeightChannelLevel</EQType><DesiredValue>{p.Height}</DesiredValue>", report: false),
+                SendSoapSafe("/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetEQ", $"<InstanceID>0</InstanceID><EQType>NightMode</EQType><DesiredValue>{(p.Night ? 1 : 0)}</DesiredValue>", report: false),
+                SendSoapSafe("/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetEQ", $"<InstanceID>0</InstanceID><EQType>DialogLevel</EQType><DesiredValue>{(p.Speech ? 1 : 0)}</DesiredValue>", report: false)
             ).ConfigureAwait(false);
+            int failed = results.Count(ok => !ok);
+            if (failed == 0) return;
+            ReportSpeakerFailure($"the {p.Name} preset", new InvalidOperationException($"{failed} of {results.Length} settings refused"), () =>
+            {
+                if (ActivePresetId != p.Id) return; // the user has moved on
+                Revert(() =>
+                {
+                    Bass = before.Bass;
+                    Treble = before.Treble;
+                    HeightLevel = before.HeightLevel;
+                    Loudness = before.Loudness;
+                    NightMode = before.NightMode;
+                    SpeechEnhancement = before.SpeechEnhancement;
+                });
+            });
+            await RefreshAsync(fullOverride: true).ConfigureAwait(false);
         });
     }
 
@@ -2145,39 +2235,46 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
     private void SendLed(bool on)
     {
         _lastUserAdjustUtc = DateTime.UtcNow;
-        _ = SendSoapSafe("/DeviceProperties/Control", "DeviceProperties", "SetLEDState", $"<DesiredLEDState>{(on ? "On" : "Off")}</DesiredLEDState>");
+        _ = SendSoapSafe("/DeviceProperties/Control", "DeviceProperties", "SetLEDState", $"<DesiredLEDState>{(on ? "On" : "Off")}</DesiredLEDState>",
+            "Status LED", () => { if (LedOn == on) Revert(() => LedOn = !on); });
     }
 
     private void SendButtonLock(bool locked)
     {
         _lastUserAdjustUtc = DateTime.UtcNow;
-        _ = SendSoapSafe("/DeviceProperties/Control", "DeviceProperties", "SetButtonLockState", $"<DesiredButtonLockState>{(locked ? "On" : "Off")}</DesiredButtonLockState>");
+        _ = SendSoapSafe("/DeviceProperties/Control", "DeviceProperties", "SetButtonLockState", $"<DesiredButtonLockState>{(locked ? "On" : "Off")}</DesiredButtonLockState>",
+            "Button Lock", () => { if (ButtonsLocked == locked) Revert(() => ButtonsLocked = !locked); });
     }
 
     private void SendIrRepeater(bool on)
     {
         _lastUserAdjustUtc = DateTime.UtcNow;
-        _ = SendSoapSafe("/HTControl/Control", "HTControl", "SetIRRepeaterState", $"<DesiredIRRepeaterState>{(on ? "On" : "Off")}</DesiredIRRepeaterState>");
+        _ = SendSoapSafe("/HTControl/Control", "HTControl", "SetIRRepeaterState", $"<DesiredIRRepeaterState>{(on ? "On" : "Off")}</DesiredIRRepeaterState>",
+            "IR Repeater", () => { if (IrRepeaterOn == on) Revert(() => IrRepeaterOn = !on); });
     }
 
     private void SendIrLedFeedback(bool on)
     {
         _lastUserAdjustUtc = DateTime.UtcNow;
-        _ = SendSoapSafe("/HTControl/Control", "HTControl", "SetLEDFeedbackState", $"<LEDFeedbackState>{(on ? "On" : "Off")}</LEDFeedbackState>");
+        _ = SendSoapSafe("/HTControl/Control", "HTControl", "SetLEDFeedbackState", $"<LEDFeedbackState>{(on ? "On" : "Off")}</LEDFeedbackState>",
+            "IR LED Feedback", () => { if (IrLedFeedbackOn == on) Revert(() => IrLedFeedbackOn = !on); });
     }
 
     private void SendTvAutoplay(bool on)
     {
         _lastUserAdjustUtc = DateTime.UtcNow;
-        _ = SendSoapSafe("/DeviceProperties/Control", "DeviceProperties", "SetAutoplayRoomUUID", $"<RoomUUID>{SonosUpnpClient.XmlEscape(on ? Client.Rincon : "")}</RoomUUID><Source>TV</Source>");
+        _ = SendSoapSafe("/DeviceProperties/Control", "DeviceProperties", "SetAutoplayRoomUUID", $"<RoomUUID>{SonosUpnpClient.XmlEscape(on ? Client.Rincon : "")}</RoomUUID><Source>TV</Source>",
+            "TV Autoplay", () => { if (TvAutoplay == on) Revert(() => TvAutoplay = !on); });
     }
 
     public void SetSleepTimer(string duration)
     {
         _lastUserAdjustUtc = DateTime.UtcNow;
+        var prev = SleepTimer;
         SleepTimer = duration;
         _ = SendSoapSafe("/MediaRenderer/AVTransport/Control", "AVTransport", "ConfigureSleepTimer",
-            $"<InstanceID>0</InstanceID><NewSleepTimerDuration>{SonosUpnpClient.XmlEscape(duration)}</NewSleepTimerDuration>");
+            $"<InstanceID>0</InstanceID><NewSleepTimerDuration>{SonosUpnpClient.XmlEscape(duration)}</NewSleepTimerDuration>",
+            "Sleep Timer", () => { if (SleepTimer == duration) SleepTimer = prev; });
     }
 
     public void CommitRename()
@@ -2185,13 +2282,15 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
         var trimmed = RenameDraft.Trim();
         IsRenaming = false;
         if (string.IsNullOrEmpty(trimmed) || trimmed == RoomName) return;
+        var prevName = RoomName;
         RoomName = trimmed;
         var escaped = SonosUpnpClient.XmlEscape(trimmed);
         _ = Task.Run(async () =>
         {
-            await SendSoapSafe("/DeviceProperties/Control", "DeviceProperties", "SetZoneAttributes",
-                $"<DesiredZoneName>{escaped}</DesiredZoneName><DesiredIcon>x-rincon-roomicon:living</DesiredIcon><DesiredConfiguration>1</DesiredConfiguration>").ConfigureAwait(false);
-            BeamConfig.Update(c => c.BeamRoom = trimmed);
+            bool ok = await SendSoapSafe("/DeviceProperties/Control", "DeviceProperties", "SetZoneAttributes",
+                $"<DesiredZoneName>{escaped}</DesiredZoneName><DesiredIcon>x-rincon-roomicon:living</DesiredIcon><DesiredConfiguration>1</DesiredConfiguration>",
+                "the new room name", () => { if (RoomName == trimmed) RoomName = prevName; }).ConfigureAwait(false);
+            if (ok) BeamConfig.Update(c => c.BeamRoom = trimmed);
             await RefreshAsync().ConfigureAwait(false);
         });
     }
@@ -2265,13 +2364,25 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
         _ = RefreshAsync();
     }
 
-    private async Task SendSoapSafe(string path, string service, string action, string body)
+    /// <summary>
+    /// Sends one SOAP command; never throws. On failure (UPnP fault, timeout, speaker offline) the
+    /// failure is logged, <paramref name="rollback"/> undoes the optimistic UI change and a short note
+    /// names <paramref name="what"/> (default: the action). Returns whether the speaker accepted it.
+    /// </summary>
+    private async Task<bool> SendSoapSafe(string path, string service, string action, string body,
+        string? what = null, Action? rollback = null, bool report = true)
     {
         try
         {
             await Client.SoapAsync(path, service, action, body).ConfigureAwait(false);
+            return true;
         }
-        catch { }
+        catch (Exception ex)
+        {
+            if (report) ReportSpeakerFailure(what ?? action, ex, rollback);
+            else SpeakerErrorLog.Record(what ?? action, ex);
+            return false;
+        }
     }
 
     private void RaiseComputed()

@@ -18,6 +18,22 @@ object BeamController {
         listeners.remove(listener)
     }
 
+    // Speaker commands the Beam refused or never answered, as a short message for the UI.
+    private val errorListeners = CopyOnWriteArrayList<(String) -> Unit>()
+
+    fun addErrorListener(listener: (String) -> Unit) {
+        errorListeners.addIfAbsent(listener)
+    }
+
+    fun removeErrorListener(listener: (String) -> Unit) {
+        errorListeners.remove(listener)
+    }
+
+    private fun reportSonosFailure(what: String) {
+        val message = "Beam didn't accept $what"
+        errorListeners.forEach { it(message) }
+    }
+
     fun getCachedState(ctx: Context): BeamUiState {
         val cached = BeamPrefs.loadCachedState(ctx)
         if (DirectUdpAudioService.isRunning.get()) {
@@ -242,6 +258,8 @@ object BeamController {
                     sonosMuted = if (delta > 0) false else cur.sonosMuted
                 )
             )
+        } else {
+            reportSonosFailure("the volume change")
         }
     }
 
@@ -250,7 +268,14 @@ object BeamController {
         val ip = BeamPrefs.getSonosIp(ctx)
         val clamped = volume.coerceIn(0, 100)
         commitAndNotify(ctx, cur.copy(sonosVolume = clamped))
-        SonosUpnpClient.setVolume(ip, clamped)
+        if (!SonosUpnpClient.setVolume(ip, clamped)) {
+            // Roll the optimistic value back unless a newer change already replaced it.
+            val now = getCachedState(ctx)
+            if (now.sonosVolume == clamped) {
+                commitAndNotify(ctx, now.copy(sonosVolume = cur.sonosVolume))
+            }
+            reportSonosFailure("volume $clamped")
+        }
     }
 
     suspend fun toggleSonosMute(ctx: Context) {
@@ -259,6 +284,8 @@ object BeamController {
         val desired = !cur.sonosMuted
         if (SonosUpnpClient.setMute(ip, desired)) {
             commitAndNotify(ctx, cur.copy(sonosOnline = true, sonosMuted = desired))
+        } else {
+            reportSonosFailure(if (desired) "mute" else "unmute")
         }
     }
 
@@ -267,6 +294,8 @@ object BeamController {
         val ip = BeamPrefs.getSonosIp(ctx)
         if (SonosUpnpClient.switchToOpticalTv(ip, cur.sonosRincon)) {
             commitAndNotify(ctx, cur.copy(sonosOnline = true, sonosIsTv = true, sonosMuted = false))
+        } else {
+            reportSonosFailure("the switch to TV")
         }
     }
 
@@ -276,6 +305,8 @@ object BeamController {
         val desired = !cur.sonosNight
         if (SonosUpnpClient.setNightMode(ip, desired)) {
             commitAndNotify(ctx, cur.copy(sonosOnline = true, sonosNight = desired))
+        } else {
+            reportSonosFailure("night mode")
         }
     }
 
@@ -285,6 +316,8 @@ object BeamController {
         val desired = !cur.sonosSpeech
         if (SonosUpnpClient.setSpeechEnhancement(ip, desired)) {
             commitAndNotify(ctx, cur.copy(sonosOnline = true, sonosSpeech = desired))
+        } else {
+            reportSonosFailure("speech enhancement")
         }
     }
 
@@ -294,6 +327,8 @@ object BeamController {
         val desired = !cur.sonosLoudness
         if (SonosUpnpClient.setLoudness(ip, desired)) {
             commitAndNotify(ctx, cur.copy(sonosOnline = true, sonosLoudness = desired))
+        } else {
+            reportSonosFailure("loudness")
         }
     }
 
@@ -314,6 +349,8 @@ object BeamController {
                     sonosSpeech = preset.speech
                 )
             )
+        } else {
+            reportSonosFailure("the ${preset.label} preset")
         }
     }
 

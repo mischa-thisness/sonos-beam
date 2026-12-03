@@ -284,6 +284,14 @@
                                Foreground="{StaticResource DangerBrush}"/>
                 </Border>
 
+                <!-- Speaker refused or missed a command from this window: the control was put back -->
+                <Border Background="{StaticResource DangerSoftBrush}" CornerRadius="8" Padding="8,6" Margin="0,0,0,10"
+                        Visibility="{Binding HasSpeakerError, Converter={StaticResource BoolVis}}"
+                        ToolTip="{Binding SpeakerError}">
+                    <TextBlock Text="{Binding SpeakerError}" FontSize="10.5" TextWrapping="Wrap" MaxWidth="320"
+                               Foreground="{StaticResource DangerBrush}"/>
+                </Border>
+
                 <!-- :18420 listener problem: shown while another program holds the port -->
                 <Border Background="{StaticResource DangerSoftBrush}" CornerRadius="8" Padding="8,6" Margin="0,0,0,10"
                         Visibility="{Binding HasListenerProblem, Converter={StaticResource BoolVis}}"
