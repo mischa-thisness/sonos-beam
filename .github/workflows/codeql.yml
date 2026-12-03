@@ -53,7 +53,7 @@ jobs:
       - if: matrix.language == 'java-kotlin'
         uses: gradle/actions/setup-gradle@748248ddd2a24f49513d8f472f81c3a07d4d50e1 # v4.4.4
         with:
-          gradle-version: "8.7"
+          validate-wrappers: true
 
       - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
@@ -64,8 +64,7 @@ jobs:
       - if: matrix.language == 'java-kotlin'
         working-directory: android/BeamPixel
         run: |
-          if [ -x ./gradlew ]; then GRADLE=./gradlew; else GRADLE=gradle; fi
-          "$GRADLE" --no-daemon --no-build-cache --no-configuration-cache assembleDebug
+          ./gradlew --no-daemon --no-build-cache --no-configuration-cache assembleDebug
 
       # Same compile as the macOS CI job (no install, no signing).
       - if: matrix.language == 'swift'

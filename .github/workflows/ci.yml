@@ -192,10 +192,6 @@ jobs:
   android-build:
     name: Android BeamPixel (unit tests, assemble, lint)
     runs-on: ubuntu-24.04
-    env:
-      # AGP 8.5.x needs Gradle 8.7+. No wrapper is committed yet; keep this in step
-      # with gradle/wrapper/gradle-wrapper.properties once one is added.
-      GRADLE_VERSION: "8.7"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -204,30 +200,31 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      # Builds use the committed wrapper (android/BeamPixel/gradlew, Gradle version and
+      # distribution SHA-256 pinned in gradle/wrapper/gradle-wrapper.properties).
+      # validate-wrappers fails the job if gradle-wrapper.jar is not an official
+      # Gradle release.
       - uses: gradle/actions/setup-gradle@748248ddd2a24f49513d8f472f81c3a07d4d50e1 # v4.4.4
         with:
-          gradle-version: ${{ env.GRADLE_VERSION }}
+          validate-wrappers: true
 
       - name: Unit tests and debug APK
         working-directory: android/BeamPixel
         run: |
-          if [ -x ./gradlew ]; then GRADLE=./gradlew; else GRADLE=gradle; fi
-          "$GRADLE" --no-daemon --stacktrace testDebugUnitTest assembleDebug
+          ./gradlew --no-daemon --stacktrace testDebugUnitTest assembleDebug
 
       # Unsigned (no BEAMPIXEL_KEYSTORE in CI): checks that the R8-minified,
       # resource-shrunk release APK still builds.
       - name: Release APK (R8 minify + resource shrinking)
         working-directory: android/BeamPixel
         run: |
-          if [ -x ./gradlew ]; then GRADLE=./gradlew; else GRADLE=gradle; fi
-          "$GRADLE" --no-daemon --stacktrace assembleRelease
+          ./gradlew --no-daemon --stacktrace assembleRelease
 
       - name: Android lint (report only until lint findings are triaged)
         working-directory: android/BeamPixel
         continue-on-error: true
         run: |
-          if [ -x ./gradlew ]; then GRADLE=./gradlew; else GRADLE=gradle; fi
-          "$GRADLE" --no-daemon lintDebug
+          ./gradlew --no-daemon lintDebug
 
       - name: Upload unit test and lint reports and R8 mapping
         if: always()

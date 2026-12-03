@@ -8,6 +8,7 @@ macos/cli/sonos-beam text eol=lf
 *.swift text eol=lf
 *.c text eol=lf
 *.lua text eol=lf
+android/BeamPixel/gradlew text eol=lf
 *.kt text eol=lf
 *.kts text eol=lf
 *.gradle text eol=lf
@@ -18,6 +19,7 @@ macos/cli/sonos-beam text eol=lf
 
 # Windows scripts
 *.ps1 text eol=crlf
+*.bat text eol=crlf
 
 # Binary assets
 *.ico binary
