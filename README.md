@@ -238,7 +238,7 @@ Toggle **Start with Windows** in the **Hardware** tab to add a per-user startup 
 
 > **Upgrading from v1.5.0 or earlier:** older builds registered an elevated `\BeamWin-Tray` logon task when the toggle was switched on from an administrator session. BeamWin no longer creates that task and deletes it on the next start when it has the rights to (your autostart choice is kept as the per-user entry). If the **Start with Windows** row shows a tooltip saying the task is still registered, remove it once from an administrator prompt: `schtasks /Delete /TN "\BeamWin-Tray" /F`.
 
-*(If using BeamLink or Android Direct UDP across machines on Windows, allow `UDP 18422`, `UDP 18423`, and `TCP 18420` inbound for `BeamWin.exe` in Windows Defender Firewall on your Private network.)*
+*(If using BeamLink or Android Direct UDP across machines on Windows, allow `UDP 18422`, `UDP 18423`, and `TCP 18420` inbound for `BeamWin.exe` in Windows Defender Firewall on your **Private** network profile only, never Public. On `TCP 18420` LAN clients other than the speaker, the allowlisted phone and token holders get `403`.)*
 
 #### Android (`BeamPixel`)
 ```bash

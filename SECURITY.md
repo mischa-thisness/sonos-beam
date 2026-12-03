@@ -9,6 +9,8 @@
 1. **Loopback-Only MCP & REST Plane by Default (`127.0.0.1:18420`):**
    - `/mcp`, `/api/v1/*`, `/openapi.json`, `/.well-known/agent.json`, and `/api/v1/events` accept loopback (`127.0.0.1`) requests only unless you explicitly configure a non-empty `agent_remote_token` in `~/.config/sonos-beam/config.json`.
    - BeamLink role-control routes remain strictly loopback-only (`127.0.0.1`).
+   - `GET /beamlink` telemetry (peer names, peer and phone IPs, playback activity) is answered only for loopback, the Android companion (same `pixel_allowed_ips` / `pixel_control_token` check as `/pixel-audio`) or an `agent_remote_token` holder; anyone else gets `403 unauthorized`.
+   - The listener itself binds all interfaces because the Sonos speaker (media), BeamLink peers and the phone must reach it; every route on it is gated by source and/or token as described here.
 2. **Browser CSRF / DNS-Rebinding Protection:**
    - All control endpoints on `TCP :18420` reject requests carrying a browser `Origin:` header with `403 Forbidden` (`browser_origin_forbidden`) and return `Cache-Control: no-store`.
 3. **Constant-Time Token Authentication & Automatic Secret Redaction:**

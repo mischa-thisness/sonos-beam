@@ -610,6 +610,19 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
         }
 
         if routeKey == "beamlink", let provider = statusProvider {
+            // Telemetry (peer names, peer and phone IPs, playback activity): only for loopback,
+            // the allowlisted phone (same check as /pixel-audio) or an agent token holder.
+            if hasOrigin {
+                sendJSON(fd, status: "403 Forbidden", body: Data("{\"ok\":false,\"error\":\"browser_origin_forbidden\"}".utf8), method: method)
+                return
+            }
+            let authorized = isLoopback
+                || (pixelControlAuthorizer?(remoteIP, authToken) ?? false)
+                || (agentControlAuthorizer?(remoteIP, bearerToken ?? authToken) ?? false)
+            guard authorized else {
+                sendJSON(fd, status: "403 Forbidden", body: Data("{\"ok\":false,\"error\":\"unauthorized\"}".utf8), method: method)
+                return
+            }
             let body = provider()
             sendJSON(fd, status: "200 OK", body: body, method: method)
             return

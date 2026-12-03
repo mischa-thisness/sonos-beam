@@ -492,6 +492,23 @@ public sealed class LocalLosslessStreamServer : IDisposable
 
                 if (string.Equals(key, "beamlink", StringComparison.OrdinalIgnoreCase) && StatusProvider != null)
                 {
+                    // Telemetry (peer names, peer and phone IPs, playback activity): only for loopback,
+                    // the allowlisted phone (same check as /pixel-audio) or an agent token holder.
+                    bool statusAllowed = !hasOriginHeader && (isLoopback || (remoteIp != null &&
+                        ((PixelControlAuthorizer?.Invoke(remoteIp, authToken) ?? false) ||
+                         (AgentControlAuthorizer?.Invoke(remoteIp, bearerToken ?? authToken) ?? false))));
+                    if (!statusAllowed)
+                    {
+                        var forbidden = Encoding.UTF8.GetBytes(hasOriginHeader
+                            ? "{\"ok\":false,\"error\":\"browser_origin_forbidden\"}"
+                            : "{\"ok\":false,\"error\":\"unauthorized\"}");
+                        var fhdr = Encoding.ASCII.GetBytes($"HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {forbidden.Length}\r\nConnection: close\r\n\r\n");
+                        await stream.WriteAsync(fhdr, ct).ConfigureAwait(false);
+                        if (method != "HEAD")
+                            await stream.WriteAsync(forbidden, ct).ConfigureAwait(false);
+                        await stream.FlushAsync(ct).ConfigureAwait(false);
+                        return;
+                    }
                     var body = StatusProvider();
                     var hdr = Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n");
                     await stream.WriteAsync(hdr, ct).ConfigureAwait(false);
