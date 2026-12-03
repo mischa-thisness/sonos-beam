@@ -669,7 +669,9 @@ def speaker_ip_problem(ip: str) -> Optional[str]:
     portably, so only private and link-local addresses pass.
     """
     text = (ip or "").strip()
-    if not re.fullmatch(r"[0-9]{1,3}(\.[0-9]{1,3}){3}", text):
+    # No leading zeros: getaddrinfo/inet_aton read "010" as octal 8, so "010.8.8.8" would pass as 10/8
+    # here and then connect to 8.8.8.8.
+    if not re.fullmatch(r"(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}", text):
         return SPEAKER_IP_FORMAT_PROBLEM
     try:
         addr = ipaddress.IPv4Address(".".join(str(int(p)) for p in text.split(".")))

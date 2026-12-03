@@ -88,7 +88,9 @@ public static class SonosDiscovery
     public static string? SpeakerIpProblem(string? ip, IEnumerable<(IPAddress LocalIp, IPAddress Mask)> lanSubnets)
     {
         var parts = (ip ?? "").Trim().Split('.');
-        if (parts.Length != 4 || parts.Any(p => p.Length is 0 or > 3 || !p.All(char.IsAsciiDigit) || int.Parse(p) > 255))
+        // Leading zeros are refused: IPAddress.Parse, Uri and inet_aton read "010" as octal 8, so
+        // "010.8.8.8" would pass as private 10/8 here and then connect to 8.8.8.8.
+        if (parts.Length != 4 || parts.Any(p => p.Length is 0 or > 3 || !p.All(char.IsAsciiDigit) || (p.Length > 1 && p[0] == '0') || int.Parse(p) > 255))
             return SpeakerIpFormatProblem;
         var b = parts.Select(byte.Parse).ToArray();
         if (b[0] == 10 || (b[0] == 172 && b[1] >= 16 && b[1] <= 31) || (b[0] == 192 && b[1] == 168) || (b[0] == 169 && b[1] == 254))

@@ -1762,7 +1762,10 @@ final class BeamAgentServer: @unchecked Sendable {
     static func speakerIPProblem(_ ip: String) -> String? {
         let formatProblem = "set_ip must be an IPv4 address such as 192.168.1.20 (host names are not accepted)."
         let parts = ip.split(separator: ".", omittingEmptySubsequences: false)
-        guard parts.count == 4, parts.allSatisfy({ (1...3).contains($0.count) && $0.allSatisfy({ $0.isASCII && $0.isNumber }) }) else {
+        // Leading zeros are refused: inet_aton-style parsers read "010" as octal 8, so "010.8.8.8" would
+        // pass as private 10/8 here and then connect to 8.8.8.8.
+        guard parts.count == 4, parts.allSatisfy({ (1...3).contains($0.count) && $0.allSatisfy({ $0.isASCII && $0.isNumber })
+                                                   && !($0.count > 1 && $0.first == "0") }) else {
             return formatProblem
         }
         let octets = parts.compactMap { UInt32($0) }

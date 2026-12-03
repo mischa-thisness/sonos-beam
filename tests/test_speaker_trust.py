@@ -96,7 +96,9 @@ class SpeakerIpMixin:
 
     def test_host_names_and_malformed_addresses_are_refused(self):
         for ip in ("", "sonos.example.com", "localhost", "192.168.1", "192.168.1.256", "1e3.0.0.1",
-                   "192.168.1.20:1400", "0x0a.0.0.1", "::1", "192.168.1.20/24"):
+                   "192.168.1.20:1400", "0x0a.0.0.1", "::1", "192.168.1.20/24",
+                   # Leading zeros: inet_aton and .NET read "010" as octal 8, i.e. 8.8.8.8 here.
+                   "010.8.8.8", "192.168.01.20", "00.0.0.0"):
             self.assertEqual(self.mod.speaker_ip_problem(ip), self.mod.SPEAKER_IP_FORMAT_PROBLEM, ip)
 
     def test_public_loopback_and_off_subnet_addresses_are_refused(self):
