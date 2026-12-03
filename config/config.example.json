@@ -33,5 +33,11 @@
   "agent_max_volume": 50,
   "agent_max_local_volume": 35,
   "agent_remote_token": "",
-  "allow_lan_tokens": false
+  "allow_lan_tokens": false,
+  "spdif_device_match": [],
+  "speakers_device_match": [],
+  "headphones_device_match": [],
+  "device_role_spdif": "",
+  "device_role_speakers": "",
+  "device_role_headphones": []
 }

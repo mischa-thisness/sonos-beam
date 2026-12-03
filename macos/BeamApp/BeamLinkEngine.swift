@@ -616,8 +616,8 @@ final class BeamLinkEngine: @unchecked Sendable {
         )
         AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &devAddr, roleQueue) { [weak self] _, _ in
             guard let self = self else { return }
-            let hasSpdif = Self.findDevice(matching: "spdif", isInput: false) != nil || Self.findDevice(matching: "optical", isInput: false) != nil
-            self.notifyLocalHardware(hasSpdif: hasSpdif)
+            // Same predicate as MacAudioHelper.inspect (DeviceRoles), so the role cannot flip between the two.
+            self.notifyLocalHardware(hasSpdif: Self.findSpdifOutputDevice() != nil)
             DispatchQueue.main.async { self.onAudioDeviceChanged?() }
         }
     }
@@ -646,10 +646,21 @@ final class BeamLinkEngine: @unchecked Sendable {
         return hostOutputMode == "spdif" && localHasSpdif
     }
 
+    /// Whether a device known only by name is the S/PDIF adapter (DeviceRoles: pinned UID, then patterns).
     static func isSpdifName(_ name: String) -> Bool {
-        let low = name.lowercased()
-        return low.contains("spdif") || low.contains("optical") || low.contains("toslink")
+        DeviceRoles.roleOfName(name) == DeviceRolePolicy.spdif
     }
+
+    /// The output that is the S/PDIF adapter (pinned device_role_spdif first, then name patterns), or nil.
+    static func findSpdifOutputDevice() -> AudioDeviceID? {
+        let roles = MacAudioHelper.deviceRoles()
+        return outputDeviceIds().first {
+            roles.classify(name: deviceName($0) ?? "", uid: deviceUID($0) ?? "") == DeviceRolePolicy.spdif
+        }
+    }
+
+    /// Generic label for the S/PDIF adapter before an output is open.
+    static let spdifPlaceholderName = "S/PDIF adapter"
 
     static func shortenDeviceName(_ name: String) -> String {
         if name.isEmpty { return "Output" }
@@ -657,7 +668,7 @@ final class BeamLinkEngine: @unchecked Sendable {
         let low = name.lowercased()
         if low.contains("blackhole") { return "BlackHole" }
         if low.contains("external headphones") { return "Headphones" }
-        if low.contains("macbook pro speakers") { return "Mac Speakers" }
+        if low.contains("macbook") && low.contains("speaker") { return "Mac Speakers" }
         return name.count > 20 ? String(name.prefix(20)) + "…" : name
     }
 
@@ -837,10 +848,11 @@ final class BeamLinkEngine: @unchecked Sendable {
         let peerAlive = Date().timeIntervalSince(peerLastSeen) < 6.5
         let effName: String = {
             if !activeOutDeviceName.isEmpty { return activeOutDeviceName }
-            if hostOutputMode == "spdif" && localHasSpdif { return "USB SPDIF Adapter" }
+            if hostOutputMode == "spdif" && localHasSpdif { return Self.spdifPlaceholderName }
             if let defDev = preferredHostOutputDeviceLocked(mode: hostOutputMode), let n = Self.deviceName(defDev) { return n }
-            return localHasSpdif ? "USB SPDIF Adapter" : "Output"
+            return localHasSpdif ? Self.spdifPlaceholderName : "Output"
         }()
+        let effIsSpdif = effName == Self.spdifPlaceholderName ? true : Self.isSpdifName(effName)
         return BeamLinkSnapshot(
             mode: mode,
             hostOutputMode: hostOutputMode,
@@ -852,8 +864,8 @@ final class BeamLinkEngine: @unchecked Sendable {
             activeRouteIp: activeRouteIp,
             activeRouteLabel: peerAlive ? activeRouteLabel : "Peer offline",
             activeOutDeviceName: effName,
-            activeOutDeviceShortName: Self.shortenDeviceName(effName),
-            isOutputtingToSpdif: Self.isSpdifName(effName),
+            activeOutDeviceShortName: effIsSpdif ? "Beam" : Self.shortenDeviceName(effName),
+            isOutputtingToSpdif: effIsSpdif,
             rttMs: peerAlive ? activeRttMs : 0,
             targetBufferMs: targetBufferMs,
             currentBufferMs: currentBufferMs,
@@ -1138,8 +1150,7 @@ final class BeamLinkEngine: @unchecked Sendable {
                 }
             }
         }
-        if let spdif = Self.findDevice(matching: "spdif", isInput: false) { return spdif }
-        if let opt = Self.findDevice(matching: "optical", isInput: false) { return opt }
+        if let spdif = Self.findSpdifOutputDevice() { return spdif }
         var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
         var dev: AudioDeviceID = 0
         var sz: UInt32 = 4
@@ -2159,7 +2170,7 @@ final class BeamLinkEngine: @unchecked Sendable {
         if cur != 0, (deviceName(cur) ?? "").lowercased().contains("blackhole") {
             let outputs = outputDeviceIds()
             let uid = (rememberedUID?.isEmpty == false) ? rememberedUID! : persisted
-            var target: AudioDeviceID? = outputs.first { isSpdifName(deviceName($0) ?? "") }
+            var target: AudioDeviceID? = findSpdifOutputDevice()
             if target == nil, let prev = findOutputDevice(uid: uid), !(deviceName(prev) ?? "").lowercased().contains("blackhole") {
                 target = prev
             }

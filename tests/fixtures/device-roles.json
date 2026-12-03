@@ -1,0 +1,92 @@
+{
+  "description": "Shared cases for the output device role rules (docs/ARCHITECTURE.md, 'Output device roles'). Each case gives the config keys, devices as [id, name, expected role], and is run through macos/cli/sonos-beam, BeamWin.exe --devices classify (BEAMWIN_EXE) and macos/tests/device-roles-tool (BEAM_SWIFT_DEVICE_ROLES_TOOL). IDs are made up.",
+  "cases": [
+    {
+      "name": "built-in patterns",
+      "config": {},
+      "devices": [
+        ["id-usb-spdif", "USB SPDIF Adapter", "spdif"],
+        ["id-spdif-out", "S/PDIF Out (USB Audio Device)", "spdif"],
+        ["id-toslink", "TOSLINK Output", "spdif"],
+        ["id-optical", "Optical Out", "spdif"],
+        ["id-hdmi", "Digital Audio (HDMI) (High Definition Audio Device)", "other"],
+        ["id-monitor", "LG ULTRAGEAR (NVIDIA High Definition Audio)", "other"],
+        ["id-sonos", "Sonos Beam", "other"],
+        ["id-realtek", "Speakers (Realtek(R) Audio)", "speakers"],
+        ["id-mbp", "MacBook Pro Speakers", "speakers"],
+        ["id-display", "Studio Display Speakers", "speakers"],
+        ["id-wh", "Headphones (WH-1000XM4 Stereo)", "headphones"],
+        ["id-hfp", "Headset (WH-1000XM4 Hands-Free AG Audio)", "hands_free"],
+        ["id-airpods", "AirPods Pro", "headphones"],
+        ["id-iem", "Moondrop IEMs", "headphones"],
+        ["id-siemens", "Siemens Conference Bar", "other"],
+        ["id-vbcable", "CABLE Input (VB-Audio Virtual Cable)", "virtual"],
+        ["id-blackhole", "BlackHole 2ch", "virtual"],
+        ["id-empty", "", "other"]
+      ]
+    },
+    {
+      "name": "spdif_device_match replaces the built-in list",
+      "config": {"spdif_device_match": ["cubilux", "^digital audio \\(s/pdif\\)"]},
+      "devices": [
+        ["id-a", "Cubilux USB Audio", "spdif"],
+        ["id-b", "Digital Audio (S/PDIF) (High Definition Audio Device)", "spdif"],
+        ["id-c", "USB SPDIF Adapter", "other"],
+        ["id-d", "Digital Audio (HDMI)", "other"]
+      ]
+    },
+    {
+      "name": "an invalid pattern is matched as plain text",
+      "config": {"headphones_device_match": ["my (cans"]},
+      "devices": [
+        ["id-a", "My (Cans) 2", "headphones"],
+        ["id-b", "Headphones (USB)", "other"]
+      ]
+    },
+    {
+      "name": "speakers_device_match",
+      "config": {"speakers_device_match": ["studio monitor"]},
+      "devices": [
+        ["id-a", "Studio Monitor 5", "speakers"],
+        ["id-b", "Speakers (Realtek(R) Audio)", "other"]
+      ]
+    },
+    {
+      "name": "a pinned S/PDIF device turns name matching off for that role",
+      "config": {"device_role_spdif": "ID-HDMI"},
+      "devices": [
+        ["id-hdmi", "Digital Audio (HDMI)", "spdif"],
+        ["id-usb", "USB SPDIF Adapter", "other"],
+        ["id-wh", "Headphones (WH-1000XM4 Stereo)", "headphones"]
+      ]
+    },
+    {
+      "name": "a pinned speakers device turns name matching off for that role",
+      "config": {"device_role_speakers": "id-mon"},
+      "devices": [
+        ["id-mon", "LG ULTRAGEAR (NVIDIA High Definition Audio)", "speakers"],
+        ["id-realtek", "Speakers (Realtek(R) Audio)", "other"],
+        ["id-usb", "USB SPDIF Adapter", "spdif"]
+      ]
+    },
+    {
+      "name": "pinned headphones add to name matches and beat other patterns",
+      "config": {"device_role_headphones": ["id-dac", "id-optdac"]},
+      "devices": [
+        ["id-dac", "USB Audio DAC", "headphones"],
+        ["id-optdac", "Optical DAC", "headphones"],
+        ["id-airpods", "AirPods", "headphones"],
+        ["id-usb", "USB SPDIF Adapter", "spdif"]
+      ]
+    },
+    {
+      "name": "a pin beats the virtual and hands-free lists",
+      "config": {"device_role_spdif": "id-cable", "device_role_headphones": ["id-hfp"]},
+      "devices": [
+        ["id-cable", "CABLE Input (VB-Audio Virtual Cable)", "spdif"],
+        ["id-hfp", "Headset (Hands-Free AG Audio)", "headphones"],
+        ["id-blackhole", "BlackHole 2ch", "virtual"]
+      ]
+    }
+  ]
+}

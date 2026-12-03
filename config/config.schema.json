@@ -204,6 +204,48 @@
       "type": "boolean",
       "default": false,
       "description": "Accept pixel_control_token and agent_remote_token from plain-LAN addresses. Off: they count only from loopback and Tailscale (100.64.0.0/10), because :18420 is cleartext HTTP and a LAN observer could read them."
+    },
+    "spdif_device_match": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": [],
+      "description": "Which output is the USB S/PDIF (optical) adapter that feeds the Beam, by name: case-insensitive regular expressions searched in the device name (an invalid expression is matched as plain text). Empty: the built-in list in config/device-patterns.json (spdif, s/pdif, optical, toslink). Ignored while device_role_spdif is set."
+    },
+    "speakers_device_match": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": [],
+      "description": "Which output counts as this computer's speakers, by name (same pattern rules as spdif_device_match). Empty: the built-in list in config/device-patterns.json. On a Mac the built-in output is used when nothing matches. Ignored while device_role_speakers is set."
+    },
+    "headphones_device_match": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": [],
+      "description": "Which outputs count as headphones (Auto-Pull Peer, Auto Pixel, the Phones button), by name (same pattern rules as spdif_device_match). Empty: the built-in list of generic words and common brands in config/device-patterns.json. Devices in device_role_headphones count as well."
+    },
+    "device_role_spdif": {
+      "type": "string",
+      "default": "",
+      "description": "Pinned S/PDIF adapter: the endpoint ID (Windows) or CoreAudio UID (macOS) of the output that feeds the Beam. When set, only this device is treated as the Beam output and name matching is off for this role. Set from the output picker ('Use as Beam (S/PDIF)'); empty means detect by name."
+    },
+    "device_role_speakers": {
+      "type": "string",
+      "default": "",
+      "description": "Pinned speakers: endpoint ID (Windows) or CoreAudio UID (macOS). When set, only this device is the Speakers / Mac output and name matching is off for this role. Empty means detect by name."
+    },
+    "device_role_headphones": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": [],
+      "description": "Pinned headphones: endpoint IDs (Windows) or CoreAudio UIDs (macOS) that always count as headphones, in addition to name matches. Set from the output picker ('Use as Headphones')."
     }
   }
 }

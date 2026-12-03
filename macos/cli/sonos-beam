@@ -43,9 +43,8 @@ from typing import Any, Dict, Optional, Tuple
 KEEPALIVE_BIN = Path.home() / ".local" / "bin" / "sonos-spdif-keepalive"
 SWITCH_AUDIO = shutil.which("SwitchAudioSource") or "/opt/homebrew/bin/SwitchAudioSource"
 
-DEFAULT_SPDIF_NAME = "USB SPDIF Adapter"
+# Last resort for `speakers` when CoreAudio reports no built-in output and nothing matches.
 DEFAULT_SPEAKERS_NAME = "MacBook Pro Speakers"
-DEFAULT_MIC_NAME = "MacBook Pro Microphone"
 
 HT_AUDIO_IN_MAP = {
     0: "No Input / Disconnected",
@@ -466,21 +465,125 @@ def list_output_devices() -> list[dict]:
     return results
 
 
-def find_spdif_device(preferred_name: str = DEFAULT_SPDIF_NAME):
+# ---------------------------------------------------------------------------
+# Output device roles: which output is the S/PDIF adapter that feeds the Beam, which are the
+# speakers and which are headphones. Same rules and order as DeviceRoles.cs (BeamWin) and
+# DeviceRoles.swift (Beam.app); see docs/ARCHITECTURE.md, "Output device roles".
+# tests/test_device_roles.py runs all three on tests/fixtures/device-roles.json.
+# ---------------------------------------------------------------------------
+
+# Copy of config/device-patterns.json (tests/test_device_roles.py keeps them equal).
+DEVICE_PATTERNS_BUILTIN: Dict[str, Tuple[str, ...]] = {
+    "spdif": ("spdif", "s/pdif", "optical", "toslink"),
+    "speakers": ("speaker", "realtek"),
+    "headphones": ("headphone", "headset", "earphone", "earbud", "buds", "airpods", "\\biems?\\b", "wh-1000", "wf-1000",
+                   "bose", "beats", "sennheiser", "jabra", "shokz", "fiio", "qudelix", "schiit", "audeze", "sundara"),
+    "virtual": ("blackhole", "virtual", "steam streaming", "soundflower", "loopback", "cable input", "vb-audio", "voicemeeter", "mirroring"),
+    "hands_free": ("hands-free", "\\bhfp\\b", "\\bag audio\\b"),
+}
+
+
+def _compile_device_patterns(patterns: Any, builtin: Tuple[str, ...]) -> list:
+    """Case-insensitive patterns; an empty or missing list means the built-in one. An entry that is
+    not a valid regular expression is matched as plain text."""
+    items = [p for p in patterns if isinstance(p, str) and p.strip()] if isinstance(patterns, list) else []
+    if not items:
+        items = list(builtin)
+    out = []
+    for p in items:
+        try:
+            out.append(re.compile(p, re.IGNORECASE))
+        except re.error:
+            out.append(re.compile(re.escape(p), re.IGNORECASE))
+    return out
+
+
+def _str_key(cfg: Dict[str, Any], key: str) -> str:
+    value = cfg.get(key)
+    return value.strip() if isinstance(value, str) else ""
+
+
+class DeviceRolePolicy:
+    """Pinned device UIDs first (device_role_*), then the name patterns (*_device_match)."""
+
+    def __init__(self, cfg: Optional[Dict[str, Any]] = None):
+        cfg = cfg or {}
+        self.spdif = _compile_device_patterns(cfg.get("spdif_device_match"), DEVICE_PATTERNS_BUILTIN["spdif"])
+        self.speakers = _compile_device_patterns(cfg.get("speakers_device_match"), DEVICE_PATTERNS_BUILTIN["speakers"])
+        self.headphones = _compile_device_patterns(cfg.get("headphones_device_match"), DEVICE_PATTERNS_BUILTIN["headphones"])
+        self.virtual = _compile_device_patterns(None, DEVICE_PATTERNS_BUILTIN["virtual"])
+        self.hands_free = _compile_device_patterns(None, DEVICE_PATTERNS_BUILTIN["hands_free"])
+        self.pinned_spdif = _str_key(cfg, "device_role_spdif")
+        self.pinned_speakers = _str_key(cfg, "device_role_speakers")
+        pinned_hp = cfg.get("device_role_headphones")
+        self.pinned_headphones = {p.strip().lower() for p in pinned_hp if isinstance(p, str) and p.strip()} \
+            if isinstance(pinned_hp, list) else set()
+
+    def pinned_role(self, uid: str) -> Optional[str]:
+        u = (uid or "").lower()
+        if not u:
+            return None
+        if u == self.pinned_spdif.lower():
+            return "spdif"
+        if u == self.pinned_speakers.lower():
+            return "speakers"
+        if u in self.pinned_headphones:
+            return "headphones"
+        return None
+
+    def classify(self, name: str, uid: str = "") -> str:
+        """spdif, speakers, headphones, virtual, hands_free or other."""
+        pinned = self.pinned_role(uid)
+        if pinned:
+            return pinned
+        n = name or ""
+        if not n:
+            return "other"
+        def hit(patterns):
+            return any(p.search(n) for p in patterns)
+        if hit(self.virtual):
+            return "virtual"
+        if hit(self.hands_free):
+            return "hands_free"
+        if not self.pinned_spdif and hit(self.spdif):
+            return "spdif"
+        if hit(self.headphones):
+            return "headphones"
+        if not self.pinned_speakers and hit(self.speakers):
+            return "speakers"
+        return "other"
+
+
+def device_role_policy() -> DeviceRolePolicy:
+    return DeviceRolePolicy(load_config())
+
+
+def _devices_with_role(devs: list, role: str, policy: DeviceRolePolicy) -> list:
+    """Devices of `role`, pinned ones first."""
+    hits = [d for d in devs if policy.classify(d.get("name", ""), d.get("uid", "")) == role]
+    return sorted(hits, key=lambda d: policy.pinned_role(d.get("uid", "")) is None)
+
+
+def find_spdif_device(preferred_name: str = ""):
     devs = list_output_devices()
-    for d in devs:
-        if d["name"] == preferred_name:
-            return d
-    for d in devs:
-        if "spdif" in d["name"].lower() or "optical" in d["name"].lower() or "cubilux" in d["name"].lower():
-            return d
-    return None
+    if preferred_name:
+        for d in devs:
+            if d["name"] == preferred_name:
+                return d
+    hits = _devices_with_role(devs, "spdif", device_role_policy())
+    return hits[0] if hits else None
 
 
-def configure_spdif_device(dev_name: str = DEFAULT_SPDIF_NAME, sample_rate: float = 48000.0, bits: int = 24) -> dict:
+def find_headphones_device():
+    hits = _devices_with_role(list_output_devices(), "headphones", device_role_policy())
+    return hits[0] if hits else None
+
+
+def configure_spdif_device(dev_name: str = "", sample_rate: float = 48000.0, bits: int = 24) -> dict:
     dev = find_spdif_device(dev_name)
     if not dev:
-        return {"ok": False, "error": f"Audio device '{dev_name}' not connected"}
+        what = f"Audio device '{dev_name}'" if dev_name else "No S/PDIF (optical) adapter"
+        return {"ok": False, "error": f"{what} {'not connected' if dev_name else 'is connected (pin one with device_role_spdif or set spdif_device_match)'}"}
 
     # 1. Switch default output & system output via SwitchAudioSource
     if os.path.exists(SWITCH_AUDIO):
@@ -528,13 +631,18 @@ def builtin_speakers_name() -> str:
     """Name of the Mac's own output, found by transport type (kAudioDeviceTransportTypeBuiltIn),
     so it works on every model (iMac, mac mini, MacBook Air) and in every system language."""
     devs = list_output_devices()
+    policy = device_role_policy()
+    if policy.pinned_speakers:
+        for d in devs:
+            if policy.pinned_role(d.get("uid", "")) == "speakers" and d["name"]:
+                return d["name"]
     builtin = _fourcc("bltn")
     for d in devs:
         if d.get("transport") == builtin and d["name"]:
             return d["name"]
-    for d in devs:
-        if "speaker" in d["name"].lower():
-            return d["name"]
+    hits = _devices_with_role(devs, "speakers", policy)
+    if hits:
+        return hits[0]["name"]
     return DEFAULT_SPEAKERS_NAME
 
 
@@ -1113,7 +1221,7 @@ def keepalive_start() -> dict:
         return {"ok": False, "error": f"Keep-alive binary not found at {KEEPALIVE_BIN}"}
     dev = find_spdif_device()
     if not dev:
-        return {"ok": False, "error": "USB SPDIF Adapter not connected"}
+        return {"ok": False, "error": "No S/PDIF (optical) adapter is connected"}
     CONFIG_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     proc = subprocess.Popen(
         [str(KEEPALIVE_BIN), dev["uid"]],
@@ -1461,6 +1569,7 @@ def main():
     sub.add_parser("speakers", help="Switch macOS output back to the built-in speakers")
     sub.add_parser("headphones", help="Switch macOS output to External Headphones")
     sub.add_parser("toggle", help="Toggle between Sonos Beam (USB SPDIF) and the built-in speakers")
+    sub.add_parser("devices", help="List macOS outputs with their role (S/PDIF, speakers, headphones) and CoreAudio UID")
 
     p_out = sub.add_parser("output", aliases=["out"], help="Switch macOS audio output (beam|speakers|headphones|<device name>)")
     p_out.add_argument("target", nargs="+", help="Target output alias or device name")
@@ -1638,15 +1747,26 @@ def main():
         emit(res, [f"Optical keep-alive: {'RUNNING (PID ' + str(res.get('pid')) + ')' if res.get('running') else 'STOPPED'}"])
         return
 
+    if cmd == "devices":
+        policy = device_role_policy()
+        rows = []
+        for d in list_output_devices():
+            uid = d.get("uid", "")
+            rows.append({"name": d["name"], "uid": uid, "role": policy.classify(d["name"], uid),
+                         "pinned": policy.pinned_role(uid) is not None, "is_default": d["is_default"]})
+        lines = [f"{'*' if r['is_default'] else ' '} {r['role']:<10} {'pinned ' if r['pinned'] else 'by name'}  {r['name']}\n      {r['uid']}"
+                 for r in rows]
+        lines.append('Pin a role in config.json: "device_role_spdif": "<uid>" (or device_role_speakers, device_role_headphones: ["<uid>"]).')
+        emit({"devices": rows}, lines)
+        return
+
     if cmd == "speakers":
         res = switch_macos_output(builtin_speakers_name())
         emit(res, [f"✓ macOS output -> {res.get('device')}" if res.get("ok") else f"✗ {res.get('error')}"])
         return
 
     if cmd == "headphones":
-        devs = list_output_devices()
-        hp_tokens = ("headphone", "wh-1000", "wf-1000", "airpods", "headset", "earbud", "buds", "bose", "beats", "sennheiser", "jabra", "shokz", "fiio", "qudelix", "schiit")
-        hp = next((d for d in devs if any(t in d["name"].lower() for t in hp_tokens) and "hands-free" not in d["name"].lower()), None)
+        hp = find_headphones_device()
         target = hp["name"] if hp else "External Headphones"
         res = switch_macos_output(target)
         emit(res, [f"✓ macOS output -> {res.get('device')}" if res.get("ok") else f"✗ {res.get('error')}"])
@@ -1662,9 +1782,7 @@ def main():
             emit(res, [f"✓ macOS output -> {res.get('device')}" if res.get("ok") else f"✗ {res.get('error')}"])
             return
         elif low in ("headphones", "phones", "hp"):
-            devs = list_output_devices()
-            hp_tokens = ("headphone", "wh-1000", "wf-1000", "airpods", "headset", "earbud", "buds", "bose", "beats", "sennheiser", "jabra", "shokz", "fiio", "qudelix", "schiit")
-            hp = next((d for d in devs if any(t in d["name"].lower() for t in hp_tokens) and "hands-free" not in d["name"].lower()), None)
+            hp = find_headphones_device()
             target = hp["name"] if hp else "External Headphones"
             res = switch_macos_output(target)
             emit(res, [f"✓ macOS output -> {res.get('device')}" if res.get("ok") else f"✗ {res.get('error')}"])
@@ -1750,7 +1868,7 @@ def main():
                 f"Dialog Sync: {beam_res.get('tv_dialog_sync', '?')}"
             )
         else:
-            lines.append("⚠️ Sonos Beam not reachable on LAN (Mac USB SPDIF is configured & ready; check Beam Wi-Fi/Ethernet or run `sonos-beam set-ip <ip>`).")
+            lines.append("⚠️ Sonos Beam not reachable on LAN (Mac S/PDIF output is configured & ready; check Beam Wi-Fi/Ethernet or run `sonos-beam set-ip <ip>`).")
         emit(out, lines)
         return
 
@@ -1770,13 +1888,13 @@ def main():
         lines = [f"macOS Default Output: {out['macos_default']}"]
         if spdif:
             lines.append(
-                f"USB SPDIF Adapter:    {'ACTIVE' if spdif['running'] else 'idle'} | "
+                f"S/PDIF adapter:       {'ACTIVE' if spdif['running'] else 'idle'} | "
                 f"{int(spdif['sample_rate'])} Hz / {spdif['bits']}-bit {spdif['format_id'].upper()} | "
                 f"{'MUTED' if spdif['muted'] else 'unmuted'} | "
                 f"CoreAudio {spdif['hw_latency_ms']} ms hw ({spdif['total_latency_ms']} ms @ {spdif['buffer_frames']}f)"
             )
         else:
-            lines.append("USB SPDIF Adapter:    NOT CONNECTED")
+            lines.append("S/PDIF adapter:       NOT CONNECTED")
         lines.append(f"Optical Keep-Alive:   {'ON (PID ' + str(ka['pid']) + ')' if ka['running'] else 'OFF'}")
         if beam_st:
             lines.append(

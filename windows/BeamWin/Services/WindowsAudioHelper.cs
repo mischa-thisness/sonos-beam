@@ -59,11 +59,9 @@ public sealed class WindowsAudioState
 
     public string DefaultShortName => ShortenDeviceName(DefaultOutputName);
 
-    internal static bool IsSpdifName(string name)
-    {
-        var n = name.ToLowerInvariant();
-        return n.Contains("spdif") || n.Contains("s/pdif") || n.Contains("optical") || n.Contains("toslink") || n.Contains("digital audio") || n.Contains("sonos") || n.Contains("beam");
-    }
+    // Role checks for a device known only by name. They follow the pinned devices and the
+    // configured patterns in DeviceRoles; Inspect classifies each endpoint by its ID as well.
+    internal static bool IsSpdifName(string name) => DeviceRoles.RoleOfName(name) == DeviceRolePolicy.Spdif;
 
     internal static bool IsVirtualCableName(string name)
     {
@@ -71,21 +69,9 @@ public sealed class WindowsAudioState
         return n.Contains("cable input") || n.Contains("vb-audio virtual cable") || n.Contains("vb-audio hi-fi cable") || n.Contains("blackhole");
     }
 
-    internal static bool IsVirtualOrMirrorName(string name)
-    {
-        var n = name.ToLowerInvariant();
-        return IsVirtualCableName(name) ||
-               n.Contains("steam streaming") ||
-               n.Contains("virtual") ||
-               n.Contains("mirroring") ||
-               n.Contains("voicemeeter");
-    }
+    internal static bool IsVirtualOrMirrorName(string name) => DeviceRolePolicy.IsVirtualName(name);
 
-    internal static bool IsHfpHandsFreeName(string name)
-    {
-        var n = name.ToLowerInvariant();
-        return n.Contains("hands-free") || n.Contains("ag audio") || n.Contains(" hfp");
-    }
+    internal static bool IsHfpHandsFreeName(string name) => DeviceRolePolicy.IsHandsFreeName(name);
 
     internal static bool IsBluetoothHeadphoneName(string name)
     {
@@ -95,29 +81,14 @@ public sealed class WindowsAudioState
                n.Contains("jabra") || n.Contains("shokz") || n.Contains("qudelix");
     }
 
-    internal static bool IsHeadphoneName(string name)
-    {
-        var n = name.ToLowerInvariant();
-        return n.Contains("headphone") || n.Contains("headset") || n.Contains("airpods") ||
-               n.Contains("wh-1000") || n.Contains("wf-1000") || n.Contains("earbud") ||
-               n.Contains("buds") || n.Contains("earphone") || n.Contains("bose") ||
-               n.Contains("sennheiser") || n.Contains("beats") || n.Contains("jabra") ||
-               n.Contains("shokz") || n.Contains("fiio") || n.Contains("qudelix") ||
-               n.Contains("schiit") || n.Contains("audeze") || n.Contains("sundara") ||
-               n.Contains("iem");
-    }
+    internal static bool IsHeadphoneName(string name) => DeviceRoles.RoleOfName(name) == DeviceRolePolicy.Headphones;
 
-    internal static bool IsSpeakerName(string name)
-    {
-        var n = name.ToLowerInvariant();
-        if (IsVirtualOrMirrorName(name) || IsHeadphoneName(name) || IsSpdifName(name)) return false;
-        return n.Contains("speaker") || n.Contains("realtek");
-    }
+    internal static bool IsSpeakerName(string name) => DeviceRoles.RoleOfName(name) == DeviceRolePolicy.Speakers;
 
-    public static string ShortenDeviceName(string name)
+    public static string ShortenDeviceName(string name, bool? isSpdif = null)
     {
         if (string.IsNullOrWhiteSpace(name)) return "Output";
-        if (IsSpdifName(name)) return "Beam";
+        if (isSpdif ?? IsSpdifName(name)) return "Beam";
         if (IsVirtualCableName(name)) return "VB-Cable";
         var n = name.Trim();
         if (n.StartsWith("Headphones (", StringComparison.OrdinalIgnoreCase)) return "Headphones";
@@ -210,6 +181,7 @@ public static class WindowsAudioHelper
     public static WindowsAudioState Inspect(bool keepAliveRunning)
     {
         var st = new WindowsAudioState { KeepAliveRunning = keepAliveRunning };
+        var roles = DeviceRoles.Policy;
         try
         {
             var enumType = Type.GetTypeFromCLSID(CLSID_MMDeviceEnumerator);
@@ -246,6 +218,7 @@ public static class WindowsAudioHelper
                     string? fallbackSpeakerId = null;
                     string? fallbackSpeakerName = null;
                     var headphoneCandidates = new List<AudioRenderDeviceInfo>();
+                    var pinnedNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
                     for (uint i = 0; i < count; i++)
                     {
@@ -257,18 +230,21 @@ public static class WindowsAudioHelper
                             if (string.IsNullOrEmpty(id)) continue;
 
                             bool isDefault = string.Equals(id, st.DefaultOutputId, StringComparison.OrdinalIgnoreCase);
-                            bool isSpdif = WindowsAudioState.IsSpdifName(name);
-                            bool isVcab = WindowsAudioState.IsVirtualCableName(name);
-                            bool isVirt = WindowsAudioState.IsVirtualOrMirrorName(name);
-                            bool isHfp = WindowsAudioState.IsHfpHandsFreeName(name);
-                            bool isBt = WindowsAudioState.IsBluetoothHeadphoneName(name) || isHfp;
-                            bool isHp = !isSpdif && !isVirt && WindowsAudioState.IsHeadphoneName(name);
-                            bool isSpk = WindowsAudioState.IsSpeakerName(name);
+                            string role = roles.Classify(name, id);
+                            string? pinnedRole = roles.PinnedRole(id);
+                            if (pinnedRole != null && name.Length > 0) pinnedNames[name] = pinnedRole;
+                            bool isSpdif = role == DeviceRolePolicy.Spdif;
+                            bool isVirt = role == DeviceRolePolicy.Virtual;
+                            bool isVcab = isVirt && WindowsAudioState.IsVirtualCableName(name);
+                            bool isHfp = role == DeviceRolePolicy.HandsFree;
+                            bool isBt = WindowsAudioState.IsBluetoothHeadphoneName(name) || WindowsAudioState.IsHfpHandsFreeName(name);
+                            bool isHp = role == DeviceRolePolicy.Headphones;
+                            bool isSpk = role == DeviceRolePolicy.Speakers;
 
                             var info = new AudioRenderDeviceInfo(
                                 Id: id,
                                 Name: name,
-                                ShortName: WindowsAudioState.ShortenDeviceName(name),
+                                ShortName: WindowsAudioState.ShortenDeviceName(name, isSpdif),
                                 IsDefault: isDefault,
                                 IsSpdif: isSpdif,
                                 IsHeadphones: isHp,
@@ -317,10 +293,12 @@ public static class WindowsAudioHelper
                     // Smart headphone ranking:
                     // 1. Currently selected non-HFP headphones
                     // 2. Non-HFP Stereo Bluetooth or Wired headphones (preferring Stereo A2DP over HFP Hands-Free!)
-                    // 3. Fallback to any headphone candidate
+                    // 3. Headphones the user pinned (device_role_headphones)
+                    // 4. Fallback to any headphone candidate
                     var bestHp = headphoneCandidates
                         .OrderByDescending(h => !h.IsHfpHandsFree)
                         .ThenByDescending(h => h.IsDefault)
+                        .ThenByDescending(h => roles.PinnedRole(h.Id) != null)
                         .ThenByDescending(h => h.IsBluetooth)
                         .FirstOrDefault();
                     if (bestHp != null)
@@ -330,7 +308,11 @@ public static class WindowsAudioHelper
                         st.HeadphonesDeviceName = bestHp.Name;
                     }
 
-                    if (string.IsNullOrEmpty(st.SpeakersDeviceId) && fallbackSpeakerId != null)
+                    DeviceRoles.NotePinnedNames(pinnedNames);
+
+                    // A pinned speakers device that is not connected leaves Speakers empty rather
+                    // than quietly standing in another output.
+                    if (string.IsNullOrEmpty(st.SpeakersDeviceId) && fallbackSpeakerId != null && roles.PinnedSpeakers.Length == 0)
                     {
                         st.SpeakersDeviceId = fallbackSpeakerId;
                         st.SpeakersDeviceName = fallbackSpeakerName ?? "PC Audio";

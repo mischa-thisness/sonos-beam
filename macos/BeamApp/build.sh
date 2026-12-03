@@ -25,6 +25,7 @@ swiftc -O -whole-module-optimization \
   -framework UserNotifications -framework ServiceManagement -framework AVFoundation \
   "${DIR}/BeamConfigStore.swift" \
   "${DIR}/SonosDiscovery.swift" \
+  "${DIR}/DeviceRoles.swift" \
   "${DIR}/OpticalKeepAlive.swift" \
   "${DIR}/BeamLinkEngine.swift" \
   "${DIR}/BeamPixelAudioEngine.swift" \

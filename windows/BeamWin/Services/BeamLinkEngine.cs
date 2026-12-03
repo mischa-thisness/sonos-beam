@@ -948,6 +948,8 @@ public sealed class BeamLinkEngine : IDisposable
         return (_pixelRing.CurrentRms, fill, _pixelRing.UnderrunCount, _pixelGain, _pixelMuted, tgt, route);
     }
 
+    private const string SpdifPlaceholderName = "S/PDIF adapter";
+
     public void NotifyLocalHardware(bool hasSpdif, bool hasVirtualCable, string? defaultOutputName = null)
     {
         bool changed;
@@ -970,19 +972,18 @@ public sealed class BeamLinkEngine : IDisposable
         {
             var now = DateTime.UtcNow;
             bool peerAlive = (now - _peerLastSeen).TotalSeconds < 6.5;
+            // No output open yet: name the S/PDIF adapter generically when that is where the mix goes.
+            bool spdifPlaceholder = string.IsNullOrEmpty(_activeOutDeviceName) && _localHasSpdif &&
+                (_hostOutputMode == "spdif" || string.IsNullOrEmpty(_preferredFollowOutName));
             string effOutName = !string.IsNullOrEmpty(_activeOutDeviceName)
                 ? _activeOutDeviceName
-                : (_hostOutputMode == "spdif" && _localHasSpdif
-                    ? "USB SPDIF Adapter"
-                    : (!string.IsNullOrEmpty(_preferredFollowOutName)
-                        ? _preferredFollowOutName
-                        : (_localHasSpdif ? "USB SPDIF Adapter" : "")));
+                : (spdifPlaceholder ? SpdifPlaceholderName : _preferredFollowOutName);
             string shortOut = !string.IsNullOrEmpty(effOutName)
-                ? WindowsAudioState.ShortenDeviceName(effOutName)
+                ? WindowsAudioState.ShortenDeviceName(effOutName, spdifPlaceholder ? true : null)
                 : "Output";
-            bool isSpdifOut = !string.IsNullOrEmpty(effOutName)
+            bool isSpdifOut = spdifPlaceholder || (!string.IsNullOrEmpty(effOutName)
                 ? WindowsAudioState.IsSpdifName(effOutName)
-                : (_hostOutputMode == "spdif" && _localHasSpdif);
+                : (_hostOutputMode == "spdif" && _localHasSpdif));
 
             return new BeamLinkSnapshot
             {
@@ -1434,7 +1435,7 @@ public sealed class BeamLinkEngine : IDisposable
     /// - "follow" (default): follows the user's selected Windows output (Headphones, Beam/USB SPDIF, PC Speakers, Bluetooth, DAC)
     ///   so Peer + Android + local PC all pipe into Headphones whenever Headphones are selected!
     ///   Never selects virtual loopback sinks (VB-Cable/Steam) to guarantee zero feedback loops.
-    /// - "spdif" (Pin to Beam): prefers USB SPDIF Adapter, falling back to default physical output.
+    /// - "spdif" (Pin to Beam): prefers the S/PDIF adapter (DeviceRoles), falling back to default physical output.
     /// </summary>
     private MMDevice? FindPreferredHostDevice()
     {
@@ -1465,21 +1466,23 @@ public sealed class BeamLinkEngine : IDisposable
             MMDevice? hpDev = null;
             MMDevice? fallbackDev = null;
 
+            var roles = DeviceRoles.Policy;
             var col = en.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
             foreach (var d in col)
             {
                 string name = d.FriendlyName ?? "";
-                if (spdifDev == null && WindowsAudioState.IsSpdifName(name))
+                string role = roles.Classify(name, d.ID);
+                if (spdifDev == null && role == DeviceRolePolicy.Spdif)
                 {
                     spdifDev = d;
                     continue;
                 }
-                if (hpDev == null && WindowsAudioState.IsHeadphoneName(name) && !WindowsAudioState.IsHfpHandsFreeName(name))
+                if (hpDev == null && role == DeviceRolePolicy.Headphones)
                 {
                     hpDev = d;
                     continue;
                 }
-                if (fallbackDev == null && !WindowsAudioState.IsVirtualOrMirrorName(name) && !WindowsAudioState.IsHfpHandsFreeName(name))
+                if (fallbackDev == null && role is not (DeviceRolePolicy.Virtual or DeviceRolePolicy.HandsFree))
                 {
                     fallbackDev = d;
                     continue;

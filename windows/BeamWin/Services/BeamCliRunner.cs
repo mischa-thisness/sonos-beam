@@ -36,7 +36,7 @@ public static class BeamCliRunner
             or "--led" or "--buttons" or "--ir" or "--sleep" or "--rename" or "--discover" or "--set-ip"
             or "--pixel-audio" or "--pixel"
             or "--beamlink" or "--link"
-            or "--mcp" or "--mcp-config" or "--config"
+            or "--mcp" or "--mcp-config" or "--config" or "--devices"
             or "--help" or "-h";
     }
 
@@ -155,6 +155,88 @@ public static class BeamCliRunner
         }
     }
 
+    /// <summary>
+    /// --devices: the output devices with their roles (S/PDIF adapter, speakers, headphones), how
+    /// each was decided (pinned by ID or matched by name) and the endpoint IDs to pin with
+    /// --config set device_role_spdif "&lt;id&gt;". Read-only.
+    /// --devices classify: reads {"config": {...}, "devices": [{"id": "...", "name": "..."}]} on stdin
+    /// and prints each device's role, without touching audio hardware (tests/test_device_roles.py).
+    /// </summary>
+    private static int RunDevicesCli(List<string> args, bool asJson)
+    {
+        string sub = args.Count > 0 ? args[0].ToLowerInvariant() : "list";
+        var printOpts = new JsonSerializerOptions { WriteIndented = true };
+        if (sub == "classify")
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(Console.In.ReadToEnd());
+                var root = doc.RootElement;
+                var cfg = root.TryGetProperty("config", out var cfgEl) && cfgEl.ValueKind == JsonValueKind.Object
+                    ? JsonSerializer.Deserialize<BeamConfigData>(cfgEl.GetRawText()) ?? new BeamConfigData()
+                    : new BeamConfigData();
+                var policy = DeviceRolePolicy.FromConfig(cfg);
+                var result = new List<object>();
+                if (root.TryGetProperty("devices", out var devs) && devs.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var d in devs.EnumerateArray())
+                    {
+                        string id = d.TryGetProperty("id", out var idEl) ? idEl.GetString() ?? "" : "";
+                        string name = d.TryGetProperty("name", out var nEl) ? nEl.GetString() ?? "" : "";
+                        result.Add(new { id, role = policy.Classify(name, id) });
+                    }
+                }
+                Console.WriteLine(JsonSerializer.Serialize(result, printOpts));
+                return 0;
+            }
+            catch (JsonException ex)
+            {
+                Console.Error.WriteLine($"--devices classify: invalid JSON on stdin ({ex.Message})");
+                return 2;
+            }
+        }
+        if (sub != "list")
+        {
+            Console.Error.WriteLine("Usage: --devices [list|classify] [--json]");
+            return 2;
+        }
+
+        var roles = DeviceRoles.Policy;
+        var audio = WindowsAudioHelper.Inspect(false);
+        var rows = audio.RenderDevices.Select(d => new
+        {
+            id = d.Id,
+            name = d.Name,
+            role = d.IsSpdif ? DeviceRolePolicy.Spdif : d.IsHeadphones ? DeviceRolePolicy.Headphones
+                : d.IsSpeakers ? DeviceRolePolicy.Speakers : d.IsVirtual ? DeviceRolePolicy.Virtual : DeviceRolePolicy.Other,
+            pinned = roles.PinnedRole(d.Id) != null,
+            is_default = d.IsDefault
+        }).ToList();
+        if (asJson)
+        {
+            Console.WriteLine(JsonSerializer.Serialize(new
+            {
+                devices = rows,
+                spdif = new { id = audio.SpdifDeviceId, name = audio.SpdifDeviceName, pinned = roles.PinnedSpdif.Length > 0 },
+                speakers = new { id = audio.SpeakersDeviceId, name = audio.SpeakersDeviceName, pinned = roles.PinnedSpeakers.Length > 0 },
+                headphones = new { id = audio.HeadphonesDeviceId, name = audio.HeadphonesDeviceName, pinned = roles.PinnedHeadphones.Count > 0 }
+            }, printOpts));
+            return 0;
+        }
+        foreach (var r in rows)
+        {
+            Console.WriteLine($"{(r.is_default ? "*" : " ")} {r.role,-10} {(r.pinned ? "pinned " : "by name")}  {r.name}");
+            Console.WriteLine($"      {r.id}");
+        }
+
+        Console.WriteLine();
+        Console.WriteLine($"Beam (S/PDIF): {(audio.SpdifConnected ? audio.SpdifDeviceName : "none")}{(roles.PinnedSpdif.Length > 0 ? " [pinned]" : "")}");
+        Console.WriteLine($"Speakers:      {(string.IsNullOrEmpty(audio.SpeakersDeviceName) ? "none" : audio.SpeakersDeviceName)}{(roles.PinnedSpeakers.Length > 0 ? " [pinned]" : "")}");
+        Console.WriteLine($"Headphones:    {(audio.HasHeadphones ? audio.HeadphonesDeviceName : "none")}");
+        Console.WriteLine("Pin a role: BeamWin.exe --config set device_role_spdif \"<id>\" (or device_role_speakers, device_role_headphones [\"<id>\"]).");
+        return 0;
+    }
+
     private static async Task<int> RunAsync(string[] args)
     {
         bool asJson = args.Any(a => a.Equals("--json", StringComparison.OrdinalIgnoreCase));
@@ -174,8 +256,14 @@ public static class BeamCliRunner
                 "--beamlink [status|mode <auto|host|client|off>|swap|output <follow|spdif>] [--json] | " +
                 "--pixel-audio [status|on|off|start|beam|stop|toggle|gain <0..150>|mute [on|off|toggle]|buffer <35|50|80>|dup [on|off|toggle]] [--json] | " +
                 "--mcp (stdio MCP server) | --mcp-config [http|claude|stdio|vscode|python] | " +
-                "--config [check|path|get <key>|set <key> <value>] [--json]");
+                "--config [check|path|get <key>|set <key> <value>] [--json] | " +
+                "--devices [list|classify] [--json]");
             return 0;
+        }
+
+        if (cmd == "--devices")
+        {
+            return RunDevicesCli(filtered.Skip(1).ToList(), asJson);
         }
 
         if (cmd == "--config")

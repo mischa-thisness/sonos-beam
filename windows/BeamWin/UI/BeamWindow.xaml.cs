@@ -202,6 +202,8 @@ public partial class BeamWindow : Window
             item.Click += (_, _) => _vm.SwitchOutputById(captured.Id);
             menu.Items.Add(item);
         }
+        menu.Items.Add(new System.Windows.Controls.Separator());
+        menu.Items.Add(BuildDeviceRolesMenu(devices));
         _suppressDismiss = true;
         menu.Closed += (_, _) =>
         {
@@ -214,6 +216,53 @@ public partial class BeamWindow : Window
             menu.Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom;
         }
         menu.IsOpen = true;
+    }
+
+    /// <summary>
+    /// "Device roles" submenu: pin an output as the Beam (S/PDIF), Speakers or Headphones by its
+    /// endpoint ID (device_role_* in config.json), or go back to detection by name.
+    /// </summary>
+    private System.Windows.Controls.MenuItem BuildDeviceRolesMenu(List<AudioRenderDeviceInfo> devices)
+    {
+        var fg = new SolidColorBrush(System.Windows.Media.Color.FromRgb(0xF3, 0xF5, 0xF8));
+        var roles = DeviceRoles.Policy;
+        var root = new System.Windows.Controls.MenuItem { Header = "    Device roles", Foreground = fg };
+
+        System.Windows.Controls.MenuItem RoleMenu(string header, string role, Func<AudioRenderDeviceInfo, bool> detected)
+        {
+            var sub = new System.Windows.Controls.MenuItem { Header = header, Foreground = fg };
+            foreach (var dev in devices)
+            {
+                var captured = dev;
+                bool pinned = roles.PinnedRole(captured.Id) == role;
+                // ✓ pinned by ID, • detected by name
+                string mark = pinned ? "✓  " : detected(captured) ? "•  " : "    ";
+                var item = new System.Windows.Controls.MenuItem
+                {
+                    Header = mark + captured.Name + (pinned ? "  (pinned)" : ""),
+                    FontWeight = pinned ? FontWeights.SemiBold : FontWeights.Normal,
+                    Foreground = fg,
+                    ToolTip = captured.Id
+                };
+                item.Click += (_, _) => _vm.PinDeviceRole(role, captured.Id);
+                sub.Items.Add(item);
+            }
+            return sub;
+        }
+
+        root.Items.Add(RoleMenu("Use as Beam (S/PDIF)", DeviceRolePolicy.Spdif, d => d.IsSpdif));
+        root.Items.Add(RoleMenu("Use as Speakers", DeviceRolePolicy.Speakers, d => d.IsSpeakers));
+        root.Items.Add(RoleMenu("Use as Headphones (toggle)", DeviceRolePolicy.Headphones, d => d.IsHeadphones));
+        root.Items.Add(new System.Windows.Controls.Separator());
+        var reset = new System.Windows.Controls.MenuItem
+        {
+            Header = "Detect all roles by name",
+            Foreground = fg,
+            IsEnabled = roles.HasPins
+        };
+        reset.Click += (_, _) => _vm.ClearDeviceRoles();
+        root.Items.Add(reset);
+        return root;
     }
 
     private void OpticalTv_Click(object sender, RoutedEventArgs e) => _vm.ReturnToOpticalTv();

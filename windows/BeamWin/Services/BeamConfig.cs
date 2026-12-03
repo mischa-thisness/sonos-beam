@@ -123,6 +123,26 @@ public sealed class BeamConfigData
     [JsonPropertyName("allow_lan_tokens")]
     public bool AllowLanTokens { get; set; } = false;
 
+    // Output device roles (DeviceRoles.cs). Empty pattern lists mean the built-in lists in
+    // config/device-patterns.json; the device_role_* keys pin a device by endpoint ID.
+    [JsonPropertyName("spdif_device_match")]
+    public List<string> SpdifDeviceMatch { get; set; } = new();
+
+    [JsonPropertyName("speakers_device_match")]
+    public List<string> SpeakersDeviceMatch { get; set; } = new();
+
+    [JsonPropertyName("headphones_device_match")]
+    public List<string> HeadphonesDeviceMatch { get; set; } = new();
+
+    [JsonPropertyName("device_role_spdif")]
+    public string DeviceRoleSpdif { get; set; } = "";
+
+    [JsonPropertyName("device_role_speakers")]
+    public string DeviceRoleSpeakers { get; set; } = "";
+
+    [JsonPropertyName("device_role_headphones")]
+    public List<string> DeviceRoleHeadphones { get; set; } = new();
+
     /// <summary>
     /// Keys this build does not know (added by a newer build or another platform). They are
     /// read here and written back unchanged, so saving from BeamWin never strips them.

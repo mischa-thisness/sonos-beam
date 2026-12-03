@@ -1,0 +1,8 @@
+{
+  "description": "Built-in output-device name patterns, used when the matching config.json key is empty or missing (spdif_device_match, speakers_device_match, headphones_device_match). Each entry is a case-insensitive regular expression searched anywhere in the device name; an entry that is not a valid expression is matched as plain text. 'virtual' and 'hands_free' are not configurable. Every platform carries a copy of these lists (DeviceRoles.cs, DeviceRoles.swift, macos/cli/sonos-beam); tests/test_device_roles.py fails when a copy differs from this file. Pinned devices (device_role_spdif, device_role_speakers, device_role_headphones) take precedence over every pattern; see docs/ARCHITECTURE.md, 'Output device roles'.",
+  "spdif": ["spdif", "s/pdif", "optical", "toslink"],
+  "speakers": ["speaker", "realtek"],
+  "headphones": ["headphone", "headset", "earphone", "earbud", "buds", "airpods", "\\biems?\\b", "wh-1000", "wf-1000", "bose", "beats", "sennheiser", "jabra", "shokz", "fiio", "qudelix", "schiit", "audeze", "sundara"],
+  "virtual": ["blackhole", "virtual", "steam streaming", "soundflower", "loopback", "cable input", "vb-audio", "voicemeeter", "mirroring"],
+  "hands_free": ["hands-free", "\\bhfp\\b", "\\bag audio\\b"]
+}

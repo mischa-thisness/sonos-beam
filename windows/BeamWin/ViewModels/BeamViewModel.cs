@@ -2363,6 +2363,53 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
         });
     }
 
+    /// <summary>
+    /// Pins an output to a role (device_role_spdif / device_role_speakers / device_role_headphones)
+    /// so it is used whatever its name. A device has one role: pinning it removes it from the others.
+    /// Headphones toggle (several pairs can be pinned). Takes effect at the next refresh, no restart.
+    /// </summary>
+    public void PinDeviceRole(string role, string deviceId)
+    {
+        if (string.IsNullOrWhiteSpace(deviceId)) return;
+        string id = deviceId.Trim();
+        _ = Task.Run(async () =>
+        {
+            // While config.json is unreadable nothing is saved; the config banner already says why.
+            BeamConfig.Update(c =>
+            {
+                c.DeviceRoleHeadphones ??= new();
+                bool wasHeadphones = c.DeviceRoleHeadphones.Any(h => string.Equals(h, id, StringComparison.OrdinalIgnoreCase));
+                if (string.Equals(c.DeviceRoleSpdif, id, StringComparison.OrdinalIgnoreCase)) c.DeviceRoleSpdif = "";
+                if (string.Equals(c.DeviceRoleSpeakers, id, StringComparison.OrdinalIgnoreCase)) c.DeviceRoleSpeakers = "";
+                c.DeviceRoleHeadphones.RemoveAll(h => string.Equals(h, id, StringComparison.OrdinalIgnoreCase));
+                switch (role)
+                {
+                    case DeviceRolePolicy.Spdif: c.DeviceRoleSpdif = id; break;
+                    case DeviceRolePolicy.Speakers: c.DeviceRoleSpeakers = id; break;
+                    case DeviceRolePolicy.Headphones: if (!wasHeadphones) c.DeviceRoleHeadphones.Add(id); break;
+                }
+            });
+            DeviceRoles.Invalidate();
+            await RefreshAsync(fullOverride: true).ConfigureAwait(false);
+        });
+    }
+
+    /// <summary>Clears every pinned device role, so all roles are detected by name again.</summary>
+    public void ClearDeviceRoles()
+    {
+        _ = Task.Run(async () =>
+        {
+            BeamConfig.Update(c =>
+            {
+                c.DeviceRoleSpdif = "";
+                c.DeviceRoleSpeakers = "";
+                c.DeviceRoleHeadphones = new();
+            });
+            DeviceRoles.Invalidate();
+            await RefreshAsync(fullOverride: true).ConfigureAwait(false);
+        });
+    }
+
     public void ToggleKeepAlive()
     {
         KeepAlive.Toggle();

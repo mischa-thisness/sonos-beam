@@ -1286,6 +1286,8 @@ enum BeamTheme {
 
 struct MacAudioDeviceInfo: Equatable, Identifiable {
     let id: AudioDeviceID
+    /// CoreAudio UID (what device_role_* pins).
+    let uid: String
     let name: String
     let shortName: String
     let isDefault: Bool
@@ -1307,36 +1309,26 @@ struct MacAudioState: Equatable {
     var spdifSampleRate: Int = 48000
     var spdifBits: Int = 24
     var spdifHwLatencyMs: Double = 2.08
-    var speakersDeviceName: String = "MacBook Pro Speakers"
+    var speakersDeviceName: String = ""
+    var speakersDeviceUID: String = ""
     var hasHeadphones: Bool = false
     var headphonesDeviceName: String = ""
     var keepAliveRunning: Bool = false
     var outputDevices: [MacAudioDeviceInfo] = []
 
-    static func isVirtualName(_ name: String) -> Bool {
-        let low = name.lowercased()
-        return low.contains("blackhole") || low.contains("virtual") || low.contains("steam") || low.contains("soundflower") || low.contains("loopback")
-    }
+    // Role checks for a device known only by name: pinned devices and patterns from DeviceRoles.
+    static func isVirtualName(_ name: String) -> Bool { DeviceRolePolicy.isVirtualName(name) }
 
-    static func isHeadphoneName(_ name: String) -> Bool {
-        let low = name.lowercased()
-        if low.contains("hands-free") || isVirtualName(name) || BeamLinkEngine.isSpdifName(name) { return false }
-        return low.contains("headphone") || low.contains("wh-1000") || low.contains("wf-1000") ||
-               low.contains("airpods") || low.contains("headset") || low.contains("earbud") ||
-               low.contains("buds") || low.contains("bose") || low.contains("beats") ||
-               low.contains("sennheiser") || low.contains("jabra") || low.contains("shokz") ||
-               low.contains("fiio") || low.contains("qudelix") || low.contains("schiit")
-    }
+    static func isHeadphoneName(_ name: String) -> Bool { DeviceRoles.roleOfName(name) == DeviceRolePolicy.headphones }
 
-    static func isSpeakerName(_ name: String) -> Bool {
-        let low = name.lowercased()
-        if isVirtualName(name) || isHeadphoneName(name) || BeamLinkEngine.isSpdifName(name) { return false }
-        return low.contains("speaker") || low.contains("macbook")
-    }
+    static func isSpeakerName(_ name: String) -> Bool { DeviceRoles.roleOfName(name) == DeviceRolePolicy.speakers }
 
     var isBeamSelected: Bool { BeamLinkEngine.isSpdifName(defaultOutputName) }
     var isBlackHoleSelected: Bool { defaultOutputName.lowercased().contains("blackhole") }
-    var isSpeakersSelected: Bool { !isBeamSelected && !isHeadphonesSelected && !isBlackHoleSelected && Self.isSpeakerName(defaultOutputName) }
+    var isSpeakersSelected: Bool {
+        !isBeamSelected && !isHeadphonesSelected && !isBlackHoleSelected &&
+        ((!speakersDeviceName.isEmpty && defaultOutputName == speakersDeviceName) || Self.isSpeakerName(defaultOutputName))
+    }
     var isHeadphonesSelected: Bool {
         (!headphonesDeviceName.isEmpty && defaultOutputName == headphonesDeviceName) ||
         Self.isHeadphoneName(defaultOutputName)
@@ -1500,6 +1492,9 @@ enum MacAudioHelper {
         var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
         var dataSize: UInt32 = 0
         var devList: [MacAudioDeviceInfo] = []
+        let roles = deviceRoles()
+        var pinnedNames: [String: String] = [:]
+        var headphonesPicked = false
         if AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &dataSize) == noErr {
             let count = Int(dataSize) / MemoryLayout<AudioObjectID>.size
             var devices = [AudioObjectID](repeating: 0, count: count)
@@ -1512,14 +1507,18 @@ enum MacAudioHelper {
                     if d == defID { st.defaultOutputName = name }
                     guard hasOutput && !name.isEmpty else { continue }
 
-                    let isSpdif = BeamLinkEngine.isSpdifName(name)
-                    let isVirt = MacAudioState.isVirtualName(name)
-                    let isHp = MacAudioState.isHeadphoneName(name)
-                    let isSpk = MacAudioState.isSpeakerName(name)
+                    let uid = getStringProp(d, kAudioDevicePropertyDeviceUID) ?? ""
+                    let role = roles.classify(name: name, uid: uid)
+                    if let pinned = roles.pinnedRole(uid: uid) { pinnedNames[name.lowercased()] = pinned }
+                    let isSpdif = role == DeviceRolePolicy.spdif
+                    let isVirt = role == DeviceRolePolicy.virtual
+                    let isHp = role == DeviceRolePolicy.headphones
+                    let isSpk = role == DeviceRolePolicy.speakers
                     devList.append(MacAudioDeviceInfo(
                         id: d,
+                        uid: uid,
                         name: name,
-                        shortName: BeamLinkEngine.shortenDeviceName(name),
+                        shortName: isSpdif ? "Beam" : BeamLinkEngine.shortenDeviceName(name),
                         isDefault: d == defID,
                         isSpdif: isSpdif,
                         isHeadphones: isHp,
@@ -1529,17 +1528,21 @@ enum MacAudioHelper {
 
                     if isHp {
                         st.hasHeadphones = true
-                        if st.headphonesDeviceName.isEmpty || d == defID {
+                        // The selected pair first, then pinned headphones, then the first match.
+                        let pinnedHp = roles.pinnedRole(uid: uid) != nil
+                        if st.headphonesDeviceName.isEmpty || d == defID || (pinnedHp && !headphonesPicked) {
                             st.headphonesDeviceName = name
+                            headphonesPicked = d == defID || pinnedHp
                         }
                     }
-                    if isSpk && st.speakersDeviceName == "MacBook Pro Speakers" {
+                    if isSpk && st.speakersDeviceName.isEmpty {
                         st.speakersDeviceName = name
+                        st.speakersDeviceUID = uid
                     }
-                    if isSpdif {
+                    if isSpdif && !st.spdifConnected {
                         st.spdifConnected = true
                         st.spdifDeviceName = name
-                        st.spdifDeviceUID = getStringProp(d, kAudioDevicePropertyDeviceUID) ?? ""
+                        st.spdifDeviceUID = uid
                         let sr = getDoubleProp(d, kAudioDevicePropertyNominalSampleRate) ?? 48000.0
                         st.spdifSampleRate = Int(sr)
                         let dLat = getUInt32Prop(d, kAudioDevicePropertyLatency, kAudioDevicePropertyScopeOutput) ?? 0
@@ -1560,12 +1563,14 @@ enum MacAudioHelper {
                 }
             }
         }
-        // No output named like speakers (other models, other system languages): use the built-in device.
-        if st.speakersDeviceName == "MacBook Pro Speakers",
-           !devList.contains(where: { $0.name == st.speakersDeviceName }),
+        DeviceRoles.notePinnedNames(pinnedNames)
+        // No output named like speakers (other models, other system languages): use the built-in
+        // device, unless the user pinned a speakers device that is not connected right now.
+        if st.speakersDeviceName.isEmpty, roles.pinnedSpeakers.isEmpty,
            let builtIn = BeamLinkEngine.builtInOutputDevice(),
            let builtInName = BeamLinkEngine.deviceName(builtIn), !builtInName.isEmpty {
             st.speakersDeviceName = builtInName
+            st.speakersDeviceUID = BeamLinkEngine.deviceUID(builtIn) ?? ""
         }
         st.outputDevices = devList.sorted { a, b in
             let ra = a.isSpdif ? 0 : (a.isHeadphones ? 1 : (a.isSpeakers ? 2 : (a.isVirtual ? 4 : 3)))
@@ -1579,6 +1584,11 @@ enum MacAudioHelper {
         keepAlive.reconcile(spdifDeviceUID: st.spdifConnected && !st.spdifDeviceUID.isEmpty ? st.spdifDeviceUID : nil)
         st.keepAliveRunning = keepAlive.isActive
         return st
+    }
+
+    /// The output-device role policy, re-read when config.json changed (DeviceRoles.swift).
+    static func deviceRoles() -> DeviceRolePolicy {
+        DeviceRoles.policy(configPath: BeamConfigStore.path, load: { BeamConfigStore.load() })
     }
 
     // config.json access lives in BeamConfigStore: a file that cannot be parsed is never
@@ -3335,6 +3345,45 @@ final class BeamViewModel: ObservableObject {
         }
     }
 
+    /// Pins an output to a role (device_role_spdif / device_role_speakers / device_role_headphones in
+    /// config.json) by CoreAudio UID, so it is used whatever its name. A device has one role: pinning
+    /// removes it from the others. Headphones toggle (several pairs can be pinned). No restart needed.
+    func pinDeviceRole(_ role: String, uid: String) {
+        guard !uid.isEmpty else { return }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            MacAudioHelper.updateConfig { cfg in
+                func same(_ value: Any?) -> Bool { ((value as? String) ?? "").caseInsensitiveCompare(uid) == .orderedSame }
+                var headphones = (cfg["device_role_headphones"] as? [String]) ?? []
+                let wasHeadphones = headphones.contains { same($0) }
+                if same(cfg["device_role_spdif"]) { cfg["device_role_spdif"] = "" }
+                if same(cfg["device_role_speakers"]) { cfg["device_role_speakers"] = "" }
+                headphones.removeAll { same($0) }
+                switch role {
+                case DeviceRolePolicy.spdif: cfg["device_role_spdif"] = uid
+                case DeviceRolePolicy.speakers: cfg["device_role_speakers"] = uid
+                case DeviceRolePolicy.headphones: if !wasHeadphones { headphones.append(uid) }
+                default: break
+                }
+                cfg["device_role_headphones"] = headphones
+            }
+            DeviceRoles.invalidate()
+            DispatchQueue.main.async { self?.refresh(full: true) }
+        }
+    }
+
+    /// Clears every pinned device role, so all roles are detected by name again.
+    func clearDeviceRoles() {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            MacAudioHelper.updateConfig { cfg in
+                cfg["device_role_spdif"] = ""
+                cfg["device_role_speakers"] = ""
+                cfg["device_role_headphones"] = [String]()
+            }
+            DeviceRoles.invalidate()
+            DispatchQueue.main.async { self?.refresh(full: true) }
+        }
+    }
+
     // MARK: BeamLink Controls
 
     func setLinkMode(_ mode: BeamLinkMode) {
@@ -4947,7 +4996,43 @@ final class BeamAppDelegate: NSObject, NSApplicationDelegate {
                 item.state = dev.isDefault ? .on : .off
                 menu.addItem(item)
             }
+            menu.addItem(.separator())
+            let rolesItem = NSMenuItem(title: "Device Roles", action: nil, keyEquivalent: "")
+            rolesItem.submenu = buildDeviceRolesMenu(devices)
+            menu.addItem(rolesItem)
         }
+        return menu
+    }
+
+    /// "Device Roles": pin an output as the Beam (S/PDIF), Speakers or Headphones by CoreAudio UID
+    /// (device_role_* in config.json), or go back to detection by name. A check mark is a pin, a dash
+    /// a role detected by name.
+    private func buildDeviceRolesMenu(_ devices: [MacAudioDeviceInfo]) -> NSMenu {
+        let menu = NSMenu()
+        let roles = MacAudioHelper.deviceRoles()
+        let specs: [(title: String, role: String, detected: (MacAudioDeviceInfo) -> Bool)] = [
+            ("Use as Beam (S/PDIF)", DeviceRolePolicy.spdif, { $0.isSpdif }),
+            ("Use as Speakers", DeviceRolePolicy.speakers, { $0.isSpeakers }),
+            ("Use as Headphones (Toggle)", DeviceRolePolicy.headphones, { $0.isHeadphones }),
+        ]
+        for spec in specs {
+            let item = NSMenuItem(title: spec.title, action: nil, keyEquivalent: "")
+            let sub = NSMenu()
+            for dev in devices where !dev.uid.isEmpty {
+                let pinned = roles.pinnedRole(uid: dev.uid) == spec.role
+                let entry = NSMenuItem(title: dev.name + (pinned ? "  (pinned)" : ""), action: #selector(menuPinDeviceRole(_:)), keyEquivalent: "")
+                entry.target = self
+                entry.representedObject = [spec.role, dev.uid]
+                entry.state = pinned ? .on : (spec.detected(dev) ? .mixed : .off)
+                sub.addItem(entry)
+            }
+            item.submenu = sub
+            menu.addItem(item)
+        }
+        menu.addItem(.separator())
+        let reset = NSMenuItem(title: "Detect All Roles by Name", action: roles.hasPins ? #selector(menuClearDeviceRoles) : nil, keyEquivalent: "")
+        reset.target = self
+        menu.addItem(reset)
         return menu
     }
 
@@ -5045,6 +5130,14 @@ final class BeamAppDelegate: NSObject, NSApplicationDelegate {
             vm.switchOutputByName(name)
         }
     }
+
+    @objc private func menuPinDeviceRole(_ sender: NSMenuItem) {
+        if let pair = sender.representedObject as? [String], pair.count == 2 {
+            vm.pinDeviceRole(pair[0], uid: pair[1])
+        }
+    }
+
+    @objc private func menuClearDeviceRoles() { vm.clearDeviceRoles() }
 
     @objc private func menuToggleActiveMute() { vm.toggleActiveMute() }
     @objc private func menuOpticalTv() { vm.returnToOpticalTV() }

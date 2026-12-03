@@ -282,3 +282,9 @@ jobs:
 
       - name: Speaker discovery parsing & selection checks (Swift, no network)
         run: '"$RUNNER_TEMP/discovery-tool"'
+
+      - name: Compile DeviceRoles with its test tool
+        run: swiftc -o "$RUNNER_TEMP/device-roles-tool" macos/BeamApp/DeviceRoles.swift macos/tests/device-roles-tool/main.swift
+
+      - name: Output device role fixtures through the Swift rules (no audio hardware)
+        run: BEAM_SWIFT_DEVICE_ROLES_TOOL="$RUNNER_TEMP/device-roles-tool" python3 -m unittest discover -s tests -p "test_device_roles.py" -v

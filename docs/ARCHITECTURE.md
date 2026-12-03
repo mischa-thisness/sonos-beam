@@ -119,3 +119,20 @@ Identical binary + JSON protocol implemented in `macos/BeamApp/BeamLinkEngine.sw
    - Android 14+ requires `startForeground(..., FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)` **before** calling `MediaProjectionManager.getMediaProjection()`.
    - Android 14+ requires `TileService.startActivityAndCollapse(PendingIntent)` when launching consent from a Quick Settings tile.
    - Host Bridge mode needs **zero runtime permissions** and works from the lock screen or any foreground app with zero consent dialogs because capture happens over USB or Wireless ADB on the desktop host.
+
+## 5. Shared Predicates (one rule, every platform)
+
+### Output device roles
+Which local output is the **S/PDIF adapter** that feeds the Beam (`spdif`), the computer's **speakers** and its **headphones** decides the Beam / Mac / PC / Phones buttons, where the volume keys go, BeamLink's Auto role and `has_spdif`, Auto-Pull Peer and Auto Pixel. One implementation per platform: `windows/BeamWin/Services/DeviceRoles.cs`, `macos/BeamApp/DeviceRoles.swift`, `DeviceRolePolicy` in `macos/cli/sonos-beam`. Each device gets exactly one role, decided in this order:
+
+| Step | Rule | Result |
+|---|---|---|
+| 1 | Device ID (Windows endpoint ID, CoreAudio UID) equals `device_role_spdif` / `device_role_speakers`, or is in `device_role_headphones` (case-insensitive) | that role |
+| 2 | Name matches the built-in `virtual` list (BlackHole, VB-Cable, Voicemeeter, …) | `virtual` |
+| 3 | Name matches the built-in `hands_free` list (Bluetooth HFP endpoints) | `hands_free` |
+| 4 | `device_role_spdif` is empty and the name matches `spdif_device_match` | `spdif` |
+| 5 | Name matches `headphones_device_match` | `headphones` |
+| 6 | `device_role_speakers` is empty and the name matches `speakers_device_match` | `speakers` |
+| 7 | anything else | `other` |
+
+Patterns are case-insensitive regular expressions searched anywhere in the name; an entry that is not a valid expression is matched as plain text. An empty pattern key means the built-in list in [`config/device-patterns.json`](../config/device-patterns.json) (S/PDIF: `spdif`, `s/pdif`, `optical`, `toslink`; deliberately not `digital audio`, so an HDMI output named "Digital Audio (HDMI)" is never taken for the Beam). Pinning the S/PDIF adapter or the speakers turns name matching off for that role; pinned headphones add to the name matches. The first `spdif` device is the Beam output; on Windows the first `speakers` device (else the first ordinary output) is PC Speakers, and on macOS the built-in output stands in when no speakers match; the selected, then a pinned, then the first `headphones` device is Phones. Pin from the output picker (**Device roles** in BeamWin's ▾ menu, **Device Roles** in Beam.app's output menu) or set the keys by hand; `BeamWin.exe --devices` and `sonos-beam devices` list every output with its ID and role. [`tests/fixtures/device-roles.json`](../tests/fixtures/device-roles.json) holds shared cases that `tests/test_device_roles.py` runs through all three implementations (BeamWin via `--devices classify`, Swift via `macos/tests/device-roles-tool`).
