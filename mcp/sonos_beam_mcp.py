@@ -1249,7 +1249,8 @@ def run_self_test() -> int:
         proxied = proxy_to_desktop_mcp(line)
         if proxied is not None:
             status, body = proxied
-            parsed = json.loads(body) if body else {}
+            reply = proxied_reply(line, status, body)
+            parsed = json.loads(reply) if reply else {}
             via = "live_http_mcp"
         else:
             parsed = handle_standalone_rpc(req) or {}
@@ -1270,6 +1271,49 @@ def run_self_test() -> int:
     return 0
 
 
+def _is_jsonrpc_message(value: Any) -> bool:
+    if isinstance(value, list):
+        return bool(value) and all(isinstance(v, dict) and v.get("jsonrpc") == "2.0" for v in value)
+    return isinstance(value, dict) and value.get("jsonrpc") == "2.0"
+
+
+def proxied_reply(raw_line: str, status: int, body: str) -> Optional[str]:
+    """The line to write to stdout for a desktop /mcp answer, or None when nothing is owed.
+
+    JSON-RPC bodies pass through. The desktop apps answer the kill switch (503), refused credentials
+    (401/403) and similar with a plain {"ok":false,"error":...} body that has no jsonrpc or id, which
+    an MCP client cannot match to its request, so those become a JSON-RPC error for the request's id.
+    Notifications get no reply."""
+    text = body.strip()
+    if status == 202 or not text:
+        return None
+    try:
+        parsed: Any = json.loads(text)
+    except Exception:
+        parsed = None
+    if _is_jsonrpc_message(parsed):
+        return text
+    try:
+        req: Any = json.loads(raw_line)
+    except Exception:
+        req = None
+    message = f"Sonos Beam desktop app answered HTTP {status}"
+    if isinstance(parsed, dict):
+        detail = parsed.get("error") or parsed.get("message")
+        if isinstance(detail, str) and detail:
+            message = f"{detail} (HTTP {status})"
+    data: Any = parsed if parsed is not None else text[:2000]
+    errors = []
+    for r in (req if isinstance(req, list) else [req]):
+        if isinstance(r, dict) and "id" not in r:
+            continue  # notification: no reply is owed
+        errors.append({"jsonrpc": "2.0", "id": r.get("id") if isinstance(r, dict) else None,
+                       "error": {"code": -32000, "message": message, "data": data}})
+    if not errors:
+        return None
+    return json.dumps(errors if isinstance(req, list) else errors[0])
+
+
 def serve_stdio() -> int:
     for raw in sys.stdin:
         line = raw.strip()
@@ -1278,10 +1322,10 @@ def serve_stdio() -> int:
         proxied = proxy_to_desktop_mcp(line)
         if proxied is not None:
             status, body = proxied
-            if status == 202 or not body.strip():
-                continue
-            sys.stdout.write(body.strip() + "\n")
-            sys.stdout.flush()
+            reply = proxied_reply(line, status, body)
+            if reply is not None:
+                sys.stdout.write(reply + "\n")
+                sys.stdout.flush()
             continue
 
         try:

@@ -1759,9 +1759,10 @@ public sealed class BeamAgentServer
                 using var resp = await http.SendAsync(postReq).ConfigureAwait(false);
                 if (resp.StatusCode == HttpStatusCode.Accepted) continue;
                 var respText = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
-                if (!string.IsNullOrWhiteSpace(respText))
+                var reply = ProxiedStdioReply(req, (int)resp.StatusCode, respText);
+                if (reply != null)
                 {
-                    await stdout.WriteLineAsync(respText).ConfigureAwait(false);
+                    await stdout.WriteLineAsync(reply).ConfigureAwait(false);
                 }
                 continue;
             }
@@ -1789,6 +1790,32 @@ public sealed class BeamAgentServer
             }
         }
         return 0;
+    }
+
+    /// <summary>
+    /// The stdout line for a tray /mcp answer, or null when nothing is owed. JSON-RPC bodies pass
+    /// through. The tray answers the kill switch (503), refused credentials (401/403) and similar with
+    /// a plain {"ok":false,"error":...} body that has no jsonrpc or id, which an MCP client cannot match
+    /// to its request, so those become a JSON-RPC error for the request's id. Notifications get no reply.
+    /// </summary>
+    internal static string? ProxiedStdioReply(JsonObject req, int status, string? body)
+    {
+        string text = (body ?? "").Trim();
+        if (status == 202 || text.Length == 0) return null;
+        JsonNode? parsed = null;
+        try { parsed = JsonNode.Parse(text); } catch { }
+        if (parsed is JsonObject po && NodeString(po["jsonrpc"]) == "2.0") return text;
+        if (parsed is JsonArray pa && pa.Count > 0 && pa.All(n => n is JsonObject o && NodeString(o["jsonrpc"]) == "2.0")) return text;
+        if (!req.ContainsKey("id")) return null;
+        string message = $"Sonos Beam desktop app answered HTTP {status}";
+        if (parsed is JsonObject eo)
+        {
+            string? detail = NodeString(eo["error"]) ?? NodeString(eo["message"]);
+            if (!string.IsNullOrEmpty(detail)) message = $"{detail} (HTTP {status})";
+        }
+        var err = JsonRpcError(req["id"]?.DeepClone(), -32000, message);
+        ((JsonObject)err["error"]!)["data"] = parsed?.DeepClone() ?? JsonValue.Create(text.Length > 2000 ? text[..2000] : text);
+        return err.ToJsonString(CompactJson);
     }
 
     private static async Task<JsonObject?> HandleStandaloneStdioRpcAsync(JsonObject req)

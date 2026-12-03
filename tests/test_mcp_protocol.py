@@ -1,0 +1,147 @@
+"""
+MCP protocol correctness (COR-9).
+
+- The stdio proxies (mcp/sonos_beam_mcp.py and BeamWin.exe --mcp) turn a desktop /mcp answer that is
+  not JSON-RPC (503 agent_mcp_disabled, 401/403 refused credentials) into a JSON-RPC error carrying
+  the request's id, and send nothing for notifications. A fake desktop server on an ephemeral
+  loopback port stands in for :18420; SONOS_BEAM_TOKEN is a placeholder.
+- BeamWin.exe --mcp runs only when BEAMWIN_EXE is set.
+
+Run with:  python -m unittest discover -s tests
+"""
+from __future__ import annotations
+
+import http.server
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+import beamtesting as bt
+
+PLACEHOLDER_TOKEN = "test-token-placeholder"
+
+
+class FakeDesktop:
+    """Answers every POST /mcp with `status` and `body` and records the Authorization headers."""
+
+    def __init__(self, status, body):
+        self.status, self.body, self.auth = status, body, []
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                outer.auth.append(self.headers.get("Authorization"))
+                data = outer.body.encode("utf-8")
+                self.send_response(outer.status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *a):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+DISABLED = '{"ok":false,"error":"agent_mcp_disabled"}'
+FORBIDDEN = '{"ok":false,"error":"loopback_or_token_required"}'
+INIT = {"jsonrpc": "2.0", "id": 7, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}}
+NOTE = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+
+
+class ProxiedReplyTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.mod = bt.load_script("mcp", Path(self._tmp.name) / "config.json")
+
+    def reply(self, req, status, body):
+        out = self.mod.proxied_reply(json.dumps(req), status, body)
+        return None if out is None else json.loads(out)
+
+    def test_jsonrpc_body_passes_through(self):
+        body = '{"jsonrpc":"2.0","id":7,"result":{}}'
+        self.assertEqual(self.mod.proxied_reply(json.dumps(INIT), 200, body), body)
+
+    def test_disabled_body_becomes_jsonrpc_error(self):
+        out = self.reply(INIT, 503, DISABLED)
+        self.assertEqual(out["jsonrpc"], "2.0")
+        self.assertEqual(out["id"], 7)
+        self.assertEqual(out["error"]["code"], -32000)
+        self.assertIn("agent_mcp_disabled", out["error"]["message"])
+        self.assertEqual(out["error"]["data"]["error"], "agent_mcp_disabled")
+
+    def test_forbidden_non_json_body(self):
+        out = self.reply(INIT, 403, "Forbidden")
+        self.assertEqual(out["id"], 7)
+        self.assertIn("403", out["error"]["message"])
+        self.assertEqual(out["error"]["data"], "Forbidden")
+
+    def test_notification_gets_no_reply(self):
+        self.assertIsNone(self.reply(NOTE, 503, DISABLED))
+        self.assertIsNone(self.reply(INIT, 202, ""))
+
+    def test_batch_gets_one_error_per_request(self):
+        out = self.reply([INIT, NOTE, {"jsonrpc": "2.0", "id": "x", "method": "ping"}], 403, FORBIDDEN)
+        self.assertEqual([r["id"] for r in out], [7, "x"])
+
+
+class StdioProxyEndToEnd(unittest.TestCase):
+    """The proxy as an MCP client sees it: one line in, a JSON-RPC line with the same id out."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.path = Path(self._tmp.name) / "config.json"
+        self.path.write_text(json.dumps({"agent_mcp_enabled": True}), encoding="utf-8")
+
+    def env(self, url):
+        env = dict(os.environ)
+        env[bt.CONFIG_ENV] = str(self.path)
+        env["SONOS_BEAM_URL"] = url
+        env["SONOS_BEAM_TOKEN"] = PLACEHOLDER_TOKEN
+        return env
+
+    def run_proxy(self, argv, url):
+        stdin = json.dumps(NOTE) + "\n" + json.dumps(INIT) + "\n"
+        res = subprocess.run(argv, input=stdin, env=self.env(url), capture_output=True, text=True,
+                             timeout=60, encoding="utf-8", errors="replace")
+        return [json.loads(l) for l in res.stdout.splitlines() if l.strip()]
+
+    def check(self, argv):
+        for status, body in ((503, DISABLED), (403, FORBIDDEN)):
+            with self.subTest(status=status), FakeDesktop(status, body) as desk:
+                lines = self.run_proxy(argv, desk.url)
+                self.assertEqual(len(lines), 1, lines)
+                self.assertEqual(lines[0]["jsonrpc"], "2.0")
+                self.assertEqual(lines[0]["id"], 7)
+                self.assertEqual(lines[0]["error"]["code"], -32000)
+                self.assertIn(f"Bearer {PLACEHOLDER_TOKEN}", desk.auth)
+
+    def test_python_proxy(self):
+        self.check([sys.executable, str(bt.PYTHON_SCRIPTS["mcp"])])
+
+    @unittest.skipUnless(bt.beamwin_exe(), "set BEAMWIN_EXE to a built BeamWin.exe to run the C# stdio test")
+    def test_beamwin_proxy(self):
+        self.check([str(bt.beamwin_exe()), "--mcp"])
+
+
+if __name__ == "__main__":
+    unittest.main()
