@@ -40,6 +40,8 @@ public sealed class LocalLosslessStreamServer : IDisposable
     private long _mediaSeq;
     private const string LocalTokenRequiredJson =
         "{\"ok\":false,\"error\":\"local_token_required\",\"hint\":\"Send Authorization: Bearer <contents of local-token next to config.json, e.g. ~/.config/sonos-beam/local-token>. The BeamWin CLI, BeamWin.exe --mcp and mcp/sonos_beam_mcp.py read it automatically; BeamWin.exe --mcp-config prints a client config that includes it.\"}";
+    private const string LanTokenRefusedJson =
+        "{\"ok\":false,\"error\":\"token_refused_on_lan\",\"hint\":\"Tokens travel in cleartext over plain-LAN HTTP, so they are accepted only from loopback and Tailscale (100.64.0.0/10). Connect over Tailscale, or set allow_lan_tokens: true in config.json to accept them on the LAN anyway.\"}";
     private readonly ConcurrentDictionary<long, (NetworkStream Stream, SemaphoreSlim WriteLock)> _sseClients = new();
     private long _sseIdSeq;
 
@@ -408,20 +410,18 @@ public sealed class LocalLosslessStreamServer : IDisposable
                             bearerToken = av["Bearer ".Length..].Trim();
                     }
                 }
-                if (string.IsNullOrEmpty(authToken) && !string.IsNullOrEmpty(queryString))
-                {
-                    foreach (var part in queryString.Split('&', StringSplitOptions.RemoveEmptyEntries))
-                    {
-                        if (part.StartsWith("token=", StringComparison.OrdinalIgnoreCase))
-                        {
-                            authToken = Uri.UnescapeDataString(part[6..]);
-                            break;
-                        }
-                    }
-                }
-
+                // Tokens are accepted in headers only (never ?token=, which leaks into logs and history),
+                // and each header carries one kind: X-Beam-Token the phone's pixel_control_token,
+                // Authorization: Bearer the local secret or agent_remote_token.
                 var remoteIp = (client.Client.RemoteEndPoint as IPEndPoint)?.Address;
                 bool isLoopback = remoteIp != null && IPAddress.IsLoopback(remoteIp);
+
+                // Plain HTTP on the LAN exposes tokens to any on-path observer: by default they count only
+                // from loopback and Tailscale (allow_lan_tokens: true restores LAN use).
+                bool remoteTokensAllowed = LocalControlGuard.RemoteTokensAllowed(remoteIp, BeamConfig.Load().AllowLanTokens);
+                string? pixelToken = remoteTokensAllowed ? authToken : null;
+                string? agentToken = remoteTokensAllowed ? bearerToken : null;
+                bool lanTokenRefused = !remoteTokensAllowed && (!string.IsNullOrEmpty(authToken) || !string.IsNullOrEmpty(bearerToken));
 
                 // DNS-rebinding and cross-site defence for every route, media included: the Host must
                 // name this machine and a browser must not mark the request as coming from another site.
@@ -453,18 +453,18 @@ public sealed class LocalLosslessStreamServer : IDisposable
 
                 if (isAgentRoute && AgentHttpHandler != null)
                 {
-                    string? effectiveAgentToken = bearerToken ?? authToken;
                     // The static discovery documents stay readable from loopback without the secret.
                     bool isDiscoveryDoc = key.Equals("openapi.json", StringComparison.OrdinalIgnoreCase) ||
                                           key.Equals(".well-known/agent.json", StringComparison.OrdinalIgnoreCase);
                     bool agentAllowed = !hasOriginHeader && (localAuthorized || (isLoopback && isDiscoveryDoc) ||
-                        (remoteIp != null && (AgentControlAuthorizer?.Invoke(remoteIp, effectiveAgentToken) ?? false)));
+                        (remoteIp != null && (AgentControlAuthorizer?.Invoke(remoteIp, agentToken) ?? false)));
                     if (!agentAllowed)
                     {
                         bool needLocal = !hasOriginHeader && isLoopback;
                         var errJson = Encoding.UTF8.GetBytes(hasOriginHeader
                             ? "{\"ok\":false,\"error\":\"browser_origin_forbidden\"}"
-                            : needLocal ? LocalTokenRequiredJson : "{\"ok\":false,\"error\":\"loopback_or_token_required\"}");
+                            : needLocal ? LocalTokenRequiredJson
+                            : lanTokenRefused ? LanTokenRefusedJson : "{\"ok\":false,\"error\":\"loopback_or_token_required\"}");
                         var ehdr = Encoding.ASCII.GetBytes($"HTTP/1.1 {(needLocal ? "401 Unauthorized" : "403 Forbidden")}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {errJson.Length}\r\nConnection: close\r\n\r\n");
                         await stream.WriteAsync(ehdr, ct).ConfigureAwait(false);
                         if (method != "HEAD") await stream.WriteAsync(errJson, ct).ConfigureAwait(false);
@@ -526,14 +526,15 @@ public sealed class LocalLosslessStreamServer : IDisposable
                     // the allowlisted phone (same check as /pixel-audio) or an agent token holder.
                     // Agent tokens lose this route too while the agent kill switch is off.
                     bool statusAllowed = !hasOriginHeader && (localAuthorized || (remoteIp != null &&
-                        ((PixelControlAuthorizer?.Invoke(remoteIp, authToken) ?? false) ||
-                         (BeamConfig.Load().AgentMcpEnabled && (AgentControlAuthorizer?.Invoke(remoteIp, bearerToken ?? authToken) ?? false)))));
+                        ((PixelControlAuthorizer?.Invoke(remoteIp, pixelToken) ?? false) ||
+                         (BeamConfig.Load().AgentMcpEnabled && (AgentControlAuthorizer?.Invoke(remoteIp, agentToken) ?? false)))));
                     if (!statusAllowed)
                     {
                         bool needLocal = !hasOriginHeader && isLoopback;
                         var forbidden = Encoding.UTF8.GetBytes(hasOriginHeader
                             ? "{\"ok\":false,\"error\":\"browser_origin_forbidden\"}"
-                            : needLocal ? LocalTokenRequiredJson : "{\"ok\":false,\"error\":\"unauthorized\"}");
+                            : needLocal ? LocalTokenRequiredJson
+                            : lanTokenRefused ? LanTokenRefusedJson : "{\"ok\":false,\"error\":\"unauthorized\"}");
                         var fhdr = Encoding.ASCII.GetBytes($"HTTP/1.1 {(needLocal ? "401 Unauthorized" : "403 Forbidden")}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {forbidden.Length}\r\nConnection: close\r\n\r\n");
                         await stream.WriteAsync(fhdr, ct).ConfigureAwait(false);
                         if (method != "HEAD")
@@ -588,11 +589,12 @@ public sealed class LocalLosslessStreamServer : IDisposable
                 if (string.Equals(key, "pixel-audio", StringComparison.OrdinalIgnoreCase) ||
                     key.StartsWith("pixel-audio/", StringComparison.OrdinalIgnoreCase))
                 {
-                    bool authorized = !hasOriginHeader && (localAuthorized || (remoteIp != null && (PixelControlAuthorizer?.Invoke(remoteIp, authToken) ?? false)));
+                    bool authorized = !hasOriginHeader && (localAuthorized || (remoteIp != null && (PixelControlAuthorizer?.Invoke(remoteIp, pixelToken) ?? false)));
                     if (!authorized)
                     {
                         bool needLocal = !hasOriginHeader && isLoopback;
-                        var forbidden = Encoding.UTF8.GetBytes(needLocal ? LocalTokenRequiredJson : "{\"ok\":false,\"error\":\"unauthorized\"}");
+                        var forbidden = Encoding.UTF8.GetBytes(needLocal ? LocalTokenRequiredJson
+                            : lanTokenRefused ? LanTokenRefusedJson : "{\"ok\":false,\"error\":\"unauthorized\"}");
                         var fhdr = Encoding.ASCII.GetBytes($"HTTP/1.1 {(needLocal ? "401 Unauthorized" : "403 Forbidden")}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {forbidden.Length}\r\nConnection: close\r\n\r\n");
                         await stream.WriteAsync(fhdr, ct).ConfigureAwait(false);
                         if (method != "HEAD")

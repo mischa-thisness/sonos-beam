@@ -78,6 +78,34 @@ public static class LocalControlGuard
     }
 
     // -----------------------------------------------------------------------
+    // Remote tokens: only where they cannot be sniffed
+    // -----------------------------------------------------------------------
+
+    /// <summary>
+    /// True for Tailscale addresses (IPv4 CGNAT 100.64.0.0/10 and IPv6 fd7a:115c:a1e0::/48). Traffic
+    /// from them arrived through the WireGuard tunnel, so a token it carried was not readable on the LAN.
+    /// </summary>
+    public static bool IsTailscaleAddress(IPAddress? ip)
+    {
+        if (ip == null) return false;
+        if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+        var b = ip.GetAddressBytes();
+        if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+            return b[0] == 100 && (b[1] & 0xC0) == 64;
+        if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6)
+            return b[0] == 0xfd && b[1] == 0x7a && b[2] == 0x11 && b[3] == 0x5c && b[4] == 0xa1 && b[5] == 0xe0;
+        return false;
+    }
+
+    /// <summary>
+    /// Whether <c>X-Beam-Token</c> / <c>Authorization: Bearer</c> values from <paramref name="remoteIp"/>
+    /// may be used. Plain HTTP on the LAN exposes them to any on-path observer, so by default they count
+    /// only from loopback and Tailscale; <c>allow_lan_tokens: true</c> restores LAN use.
+    /// </summary>
+    public static bool RemoteTokensAllowed(IPAddress? remoteIp, bool allowLanTokens) =>
+        remoteIp != null && (IPAddress.IsLoopback(remoteIp) || IsTailscaleAddress(remoteIp) || allowLanTokens);
+
+    // -----------------------------------------------------------------------
     // Per-install local secret
     // -----------------------------------------------------------------------
 

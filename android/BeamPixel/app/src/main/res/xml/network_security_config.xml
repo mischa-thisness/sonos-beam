@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <!-- Sonos UPnP (:1400) and BeamHost local control API (:18420) operate over plaintext LAN / Tailscale HTTP -->
+    <!-- Sonos UPnP (:1400) and BeamHost local control API (:18420) operate over plaintext LAN / Tailscale HTTP.
+         The X-Beam-Token is therefore sent only to Tailscale addresses unless the user opts in (ControlTokenPolicy). -->
     <base-config cleartextTrafficPermitted="true" />
 </network-security-config>

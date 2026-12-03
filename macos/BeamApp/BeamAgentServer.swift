@@ -111,6 +111,14 @@ enum BeamHTTPGuard {
         return v != "none" && v != "same-origin"
     }
 
+    /// True for Tailscale IPv4 addresses (CGNAT 100.64.0.0/10). Traffic from them arrived through the
+    /// WireGuard tunnel, so a token it carried was not readable on the LAN. The :18420 listener is IPv4 only.
+    static func isTailscaleAddress(_ ip: String) -> Bool {
+        let parts = ip.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4, let a = Int(parts[0]), let b = Int(parts[1]) else { return false }
+        return a == 100 && (64...127).contains(b)
+    }
+
     // MARK: Per-install local secret
 
     /// File next to config.json that holds the local secret (64 hex characters).

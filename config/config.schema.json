@@ -172,6 +172,11 @@
       "type": "string",
       "default": "",
       "description": "Optional bearer token that lets non-loopback agents use the agent API. Secret: never commit or log it."
+    },
+    "allow_lan_tokens": {
+      "type": "boolean",
+      "default": false,
+      "description": "Accept pixel_control_token and agent_remote_token from plain-LAN addresses. Off: they count only from loopback and Tailscale (100.64.0.0/10), because :18420 is cleartext HTTP and a LAN observer could read them."
     }
   }
 }

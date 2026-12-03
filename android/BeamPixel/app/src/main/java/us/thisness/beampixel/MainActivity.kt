@@ -7,6 +7,7 @@ import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.Bundle
 import android.view.LayoutInflater
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.ImageView
 import android.widget.SeekBar
@@ -393,6 +394,7 @@ class MainActivity : AppCompatActivity() {
         val edWinLan = view.findViewById<EditText>(R.id.edit_win_lan)
         val edWinTs = view.findViewById<EditText>(R.id.edit_win_ts)
         val edToken = view.findViewById<EditText>(R.id.edit_token)
+        val cbTokenOverLan = view.findViewById<CheckBox>(R.id.check_token_over_lan)
 
         edSonos.setText(BeamPrefs.getSonosIp(this))
         edPref.setText(BeamPrefs.getPreferredHost(this))
@@ -401,6 +403,7 @@ class MainActivity : AppCompatActivity() {
         edWinLan.setText(BeamPrefs.getWinLanIp(this))
         edWinTs.setText(BeamPrefs.getWinTsIp(this))
         edToken.setText(BeamPrefs.getControlToken(this))
+        cbTokenOverLan.isChecked = BeamPrefs.getTokenOverLan(this)
 
         AlertDialog.Builder(this)
             .setTitle("Beam Host & Network Settings")
@@ -414,7 +417,8 @@ class MainActivity : AppCompatActivity() {
                     macTs = edMacTs.text.toString(),
                     winLan = edWinLan.text.toString(),
                     winTs = edWinTs.text.toString(),
-                    token = edToken.text.toString()
+                    token = edToken.text.toString(),
+                    tokenOverLan = cbTokenOverLan.isChecked
                 )
                 scope.launch { BeamController.refreshAll(applicationContext) }
             }

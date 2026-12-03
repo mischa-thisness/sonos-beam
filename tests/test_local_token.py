@@ -102,6 +102,55 @@ class McpLocalTokenTests(unittest.TestCase):
         self.assertEqual(seen.get("authorization"), "Bearer test-agent-token")
 
 
+class RemoteTokenTransportTests(unittest.TestCase):
+    """SEC-9: SONOS_BEAM_TOKEN never travels in cleartext to a plain-LAN host."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.mod = bt.load_script("mcp", Path(self._tmp.name) / "cfg" / "config.json")
+
+    def test_allowed_destinations(self):
+        with mock.patch.dict("os.environ", {"SONOS_BEAM_ALLOW_LAN_TOKEN": ""}, clear=False):
+            ok = self.mod.remote_token_allowed
+            self.assertTrue(ok("http://127.0.0.1:18420"))
+            self.assertTrue(ok("http://100.64.0.10:18420"))
+            self.assertTrue(ok("http://desk.example.ts.net:18420"))
+            self.assertTrue(ok("https://192.0.2.40:18420"))
+            self.assertFalse(ok("http://192.0.2.40:18420"))
+            self.assertFalse(ok("http://100.128.0.1:18420"))
+        with mock.patch.dict("os.environ", {"SONOS_BEAM_ALLOW_LAN_TOKEN": "1"}, clear=False):
+            self.assertTrue(self.mod.remote_token_allowed("http://192.0.2.40:18420"))
+
+    def proxy_auth(self, env):
+        seen = {}
+
+        def fake_urlopen(req, timeout=None):
+            seen.update({k.lower(): v for k, v in req.header_items()})
+            raise OSError("no network in tests")
+
+        with mock.patch.dict("os.environ", env, clear=False), \
+                mock.patch.object(self.mod.urllib.request, "urlopen", fake_urlopen), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.mod.proxy_to_desktop_mcp("{}")
+        return seen.get("authorization")
+
+    def test_proxy_drops_token_for_plain_lan(self):
+        env = {"SONOS_BEAM_URL": "http://192.0.2.40:18420", "SONOS_BEAM_TOKEN": "test-agent-token",
+               "SONOS_BEAM_ALLOW_LAN_TOKEN": ""}
+        self.assertIsNone(self.proxy_auth(env))
+
+    def test_proxy_sends_token_over_tailscale(self):
+        env = {"SONOS_BEAM_URL": "http://100.64.0.40:18420", "SONOS_BEAM_TOKEN": "test-agent-token",
+               "SONOS_BEAM_ALLOW_LAN_TOKEN": ""}
+        self.assertEqual(self.proxy_auth(env), "Bearer test-agent-token")
+
+    def test_proxy_lan_opt_in(self):
+        env = {"SONOS_BEAM_URL": "http://192.0.2.40:18420", "SONOS_BEAM_TOKEN": "test-agent-token",
+               "SONOS_BEAM_ALLOW_LAN_TOKEN": "1"}
+        self.assertEqual(self.proxy_auth(env), "Bearer test-agent-token")
+
+
 class CliLocalTokenTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()

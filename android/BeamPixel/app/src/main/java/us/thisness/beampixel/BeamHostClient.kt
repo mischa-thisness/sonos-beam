@@ -27,6 +27,28 @@ data class PixelHostStatus(
     val error: String = ""
 )
 
+/**
+ * Where the X-Beam-Token may go. The desktop control API is plain HTTP, so on the LAN any on-path
+ * observer could read the token: it is sent only to Tailscale addresses (100.64.0.0/10, carried inside
+ * the WireGuard tunnel) unless the user turns on "Also send the token to LAN hosts". The desktop apps
+ * apply the same rule (allow_lan_tokens).
+ */
+object ControlTokenPolicy {
+    fun isTailscaleIp(ip: String): Boolean {
+        val host = ip.trim().removePrefix("[").removeSuffix("]").lowercase()
+        if (host.startsWith("fd7a:115c:a1e0:")) return true
+        val parts = host.split(".")
+        if (parts.size != 4) return false
+        val a = parts[0].toIntOrNull() ?: return false
+        val b = parts[1].toIntOrNull() ?: return false
+        return a == 100 && b in 64..127
+    }
+
+    /** The token to send to [ip], or "" when it must not leave the phone for that address. */
+    fun tokenFor(ip: String, token: String, allowLan: Boolean): String =
+        if (token.isNotEmpty() && (allowLan || isTailscaleIp(ip))) token else ""
+}
+
 object BeamHostClient {
     private const val CONTROL_PORT = 18420
 
@@ -40,8 +62,8 @@ object BeamHostClient {
     ).filter { it.ip.isNotBlank() }.distinctBy { it.ip }
 
     suspend fun discoverBestHost(ctx: Context): HostProbeResult? = coroutineScope {
-        val token = BeamPrefs.getControlToken(ctx)
         val probes = configuredEndpoints(ctx).map { ep ->
+            val token = BeamPrefs.controlTokenFor(ctx, ep.ip)
             async(Dispatchers.IO) { probeEndpoint(ep, token) }
         }.awaitAll().filterNotNull()
         HostSelector.selectBestHost(probes, BeamPrefs.getPreferredHost(ctx))

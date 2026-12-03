@@ -1210,7 +1210,8 @@ public sealed class BeamAgentServer
             pixel_control_token = string.IsNullOrWhiteSpace(cfg.PixelControlToken) ? "" : "***REDACTED***",
             agent_mcp_enabled = cfg.AgentMcpEnabled,
             agent_max_volume = Math.Clamp(cfg.AgentMaxVolume, 10, 100),
-            agent_remote_token = string.IsNullOrWhiteSpace(cfg.AgentRemoteToken) ? "" : "***REDACTED***"
+            agent_remote_token = string.IsNullOrWhiteSpace(cfg.AgentRemoteToken) ? "" : "***REDACTED***",
+            allow_lan_tokens = cfg.AllowLanTokens
         };
     }
 
@@ -1551,6 +1552,20 @@ public sealed class BeamAgentServer
             ?? $"Bearer <start BeamWin once, then paste the contents of {LocalControlGuard.LocalTokenPath}>"
     };
 
+    /// <summary>
+    /// Whether SONOS_BEAM_TOKEN may be sent to <paramref name="baseUri"/>: over HTTPS, to loopback or to a
+    /// Tailscale address / *.ts.net name, or anywhere when SONOS_BEAM_ALLOW_LAN_TOKEN=1.
+    /// </summary>
+    private static bool RemoteTokenAllowed(Uri? baseUri)
+    {
+        if (Environment.GetEnvironmentVariable("SONOS_BEAM_ALLOW_LAN_TOKEN")?.Trim() == "1") return true;
+        if (baseUri == null) return false;
+        if (baseUri.Scheme == Uri.UriSchemeHttps || baseUri.IsLoopback) return true;
+        string host = baseUri.IdnHost.TrimEnd('.').ToLowerInvariant();
+        if (host.EndsWith(".ts.net", StringComparison.Ordinal)) return true;
+        return IPAddress.TryParse(host.Trim('[', ']'), out var ip) && LocalControlGuard.IsTailscaleAddress(ip);
+    }
+
     public static async Task<int> RunStdioMcpAsync()
     {
         using var stdin = new StreamReader(Console.OpenStandardInput(), Encoding.UTF8, detectEncodingFromByteOrderMarks: false);
@@ -1561,6 +1576,13 @@ public sealed class BeamAgentServer
         // secret, which is never sent anywhere but loopback.
         string? remoteToken = Environment.GetEnvironmentVariable("SONOS_BEAM_TOKEN")?.Trim();
         bool baseIsLoopback = Uri.TryCreate(baseUrl, UriKind.Absolute, out var baseUri) && baseUri.IsLoopback;
+        if (!string.IsNullOrEmpty(remoteToken) && !RemoteTokenAllowed(baseUri))
+        {
+            // Plain HTTP to a LAN host would expose the token to any on-path observer (and the desktop
+            // app refuses it there by default).
+            Console.Error.WriteLine($"sonos-beam: not sending SONOS_BEAM_TOKEN over plain HTTP to {baseUrl}; use Tailscale or HTTPS, or set SONOS_BEAM_ALLOW_LAN_TOKEN=1");
+            remoteToken = null;
+        }
         string? authHeader = !string.IsNullOrEmpty(remoteToken) ? "Bearer " + remoteToken
             : baseIsLoopback ? LocalControlGuard.LocalAuthorizationHeader() : null;
         if (authHeader != null) http.DefaultRequestHeaders.TryAddWithoutValidation("Authorization", authHeader);

@@ -369,11 +369,44 @@ def _is_loopback_url(url: str) -> bool:
     return host == "localhost" or host == "::1" or host.startswith("127.")
 
 
+def _is_tailscale_host(host: str) -> bool:
+    """Tailscale IPv4 (100.64.0.0/10), IPv6 (fd7a:115c:a1e0::/48) or a MagicDNS *.ts.net name."""
+    host = host.lower().rstrip(".")
+    if host.endswith(".ts.net"):
+        return True
+    if host.startswith("fd7a:115c:a1e0:"):
+        return True
+    parts = host.split(".")
+    if len(parts) == 4 and all(p.isdigit() for p in parts):
+        return int(parts[0]) == 100 and 64 <= int(parts[1]) <= 127
+    return False
+
+
+_lan_token_warned = False
+
+
+def remote_token_allowed(url: str) -> bool:
+    """Whether SONOS_BEAM_TOKEN may be sent to `url`. Plain HTTP to a LAN host would expose it to any
+    on-path observer (and the desktop app refuses it there by default), so it goes only over HTTPS,
+    to loopback or to Tailscale, unless SONOS_BEAM_ALLOW_LAN_TOKEN=1."""
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme == "https" or _is_loopback_url(url) or _is_tailscale_host(parts.hostname or ""):
+        return True
+    return os.environ.get("SONOS_BEAM_ALLOW_LAN_TOKEN", "").strip() == "1"
+
+
 def proxy_to_desktop_mcp(raw_line: str) -> Optional[Tuple[int, str]]:
     base_url = os.environ.get("SONOS_BEAM_URL", "http://127.0.0.1:18420").rstrip("/")
     # SONOS_BEAM_TOKEN is the agent_remote_token for a remote desktop; local calls use the local secret,
     # which is never sent anywhere but loopback.
     token = os.environ.get("SONOS_BEAM_TOKEN", "").strip()
+    if token and not remote_token_allowed(base_url):
+        global _lan_token_warned
+        if not _lan_token_warned:
+            _lan_token_warned = True
+            print(f"sonos-beam: not sending SONOS_BEAM_TOKEN over plain HTTP to {base_url}; use Tailscale or "
+                  "HTTPS, or set SONOS_BEAM_ALLOW_LAN_TOKEN=1", file=sys.stderr)
+        token = ""
     if not token and _is_loopback_url(base_url):
         token = read_local_token() or ""
     headers = {"Content-Type": "application/json", "Accept": "application/json"}

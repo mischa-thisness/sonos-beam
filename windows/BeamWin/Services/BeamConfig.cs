@@ -101,6 +101,9 @@ public sealed class BeamConfigData
     [JsonPropertyName("agent_remote_token")]
     public string AgentRemoteToken { get; set; } = "";
 
+    [JsonPropertyName("allow_lan_tokens")]
+    public bool AllowLanTokens { get; set; } = false;
+
     /// <summary>
     /// Keys this build does not know (added by a newer build or another platform). They are
     /// read here and written back unchanged, so saving from BeamWin never strips them.

@@ -167,7 +167,7 @@ object BeamController {
             return false
         }
 
-        val token = BeamPrefs.getControlToken(ctx)
+        val token = BeamPrefs.controlTokenFor(ctx, host.ip)
         val shouldStop = host.pixelStreaming || host.pixelConnecting
         if (shouldStop) {
             commitAndNotify(ctx, cur.copy(connecting = false, statusDetail = "Stopping on ${host.hostName}…"))
@@ -196,7 +196,7 @@ object BeamController {
     suspend fun setPixelGain(ctx: Context, gain: Double) {
         val cur = getCachedState(ctx)
         val hostIp = resolveHostIp(ctx, cur) ?: return
-        val res = BeamHostClient.setGain(hostIp, BeamPrefs.getControlToken(ctx), gain)
+        val res = BeamHostClient.setGain(hostIp, BeamPrefs.controlTokenFor(ctx, hostIp), gain)
         if (res != null) {
             commitAndNotify(ctx, cur.copy(pixelGain = res.gain, pixelMuted = res.muted))
         }
@@ -205,7 +205,7 @@ object BeamController {
     suspend fun togglePixelMute(ctx: Context) {
         val cur = getCachedState(ctx)
         val hostIp = resolveHostIp(ctx, cur) ?: return
-        val res = BeamHostClient.setMuted(hostIp, BeamPrefs.getControlToken(ctx), !cur.pixelMuted)
+        val res = BeamHostClient.setMuted(hostIp, BeamPrefs.controlTokenFor(ctx, hostIp), !cur.pixelMuted)
         if (res != null) {
             commitAndNotify(ctx, cur.copy(pixelMuted = res.muted))
         }
@@ -214,7 +214,7 @@ object BeamController {
     suspend fun setPixelBuffer(ctx: Context, ms: Int) {
         val cur = getCachedState(ctx)
         val hostIp = resolveHostIp(ctx, cur) ?: return
-        val res = BeamHostClient.setBufferMs(hostIp, BeamPrefs.getControlToken(ctx), ms)
+        val res = BeamHostClient.setBufferMs(hostIp, BeamPrefs.controlTokenFor(ctx, hostIp), ms)
         if (res != null) {
             commitAndNotify(ctx, cur.copy(bufferMs = res.targetBufferMs))
         }
@@ -223,7 +223,7 @@ object BeamController {
     suspend fun togglePixelDup(ctx: Context) {
         val cur = getCachedState(ctx)
         val hostIp = resolveHostIp(ctx, cur) ?: return
-        val res = BeamHostClient.setDup(hostIp, BeamPrefs.getControlToken(ctx), !cur.duplicateOnPixel)
+        val res = BeamHostClient.setDup(hostIp, BeamPrefs.controlTokenFor(ctx, hostIp), !cur.duplicateOnPixel)
         if (res != null) {
             commitAndNotify(ctx, cur.copy(duplicateOnPixel = res.duplicateOnPixel, statusDetail = res.statusDetail))
         }

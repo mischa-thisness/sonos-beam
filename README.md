@@ -277,11 +277,12 @@ Both `Beam.app` and `BeamWin` share the exact same config schema at `~/.config/s
    BeamLink probes all IPs in `link_peer_ips` (plus `link_peer_ip` if set), automatically selects the lowest-RTT route, and restricts inbound `UDP :18422` / `:18423` strictly to those allowlisted peer IPs.
 3. **Android / Pixel Bridge Setup:**
    - **USB ADB:** Plug in your Android device with USB Debugging enabled; `Beam.app` / `BeamWin` automatically picks the first online USB device (or set `"pixel_usb_serial"` to pin a specific device).
-   - **Wireless ADB / Direct UDP / BeamPixel App Control:** Add your phone's LAN and/or Tailscale IPs to `"pixel_allowed_ips"` (and optionally set `"pixel_lan_ip"` / `"pixel_tailscale_ip"` for Wireless ADB auto-reconnect). For extra authentication on `:18420`, set `"pixel_control_token"` to a shared secret and paste the same token in the Android app's Settings dialog.
+   - **Wireless ADB / Direct UDP / BeamPixel App Control:** Add your phone's LAN and/or Tailscale IPs to `"pixel_allowed_ips"` (and optionally set `"pixel_lan_ip"` / `"pixel_tailscale_ip"` for Wireless ADB auto-reconnect). For extra authentication on `:18420`, set `"pixel_control_token"` to a shared secret and paste the same token in the Android app's Settings dialog. The token is honoured only over Tailscale by default, because `:18420` is plain HTTP; for token auth on the plain LAN set `"allow_lan_tokens": true` and tick **Also send the token to LAN hosts** in the app (or leave the token blank and rely on the IP allowlist there).
 4. **AI Agent & MCP Guardrails:**
    - `"agent_mcp_enabled"` (default `true`): Master kill switch for `/mcp` and `/api/v1/*` (also togglable in the **Hardware** tab).
    - `"agent_max_volume"` (default `50`): Hard volume ceiling enforced on AI agent volume mutations unless `"force": true` is passed (adjustable via the **Max Agent Vol** slider in the **Hardware** tab).
-   - `"agent_remote_token"` (default `""`): Leave blank for loopback-only (`127.0.0.1`), or set a strong secret to allow remote LAN/Tailscale agents via `Authorization: Bearer <token>`.
+   - `"agent_remote_token"` (default `""`): Leave blank for loopback-only (`127.0.0.1`), or set a strong secret to allow remote Tailscale agents via `Authorization: Bearer <token>` (header only).
+   - `"allow_lan_tokens"` (default `false`): Also accept `pixel_control_token` / `agent_remote_token` from plain-LAN addresses. Leave it off unless you accept that anyone on the LAN path can read them.
 
 ### Hand-editing safely
 

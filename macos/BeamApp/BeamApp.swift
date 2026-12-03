@@ -424,17 +424,8 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
     private static let localTokenRequiredJSON =
         "{\"ok\":false,\"error\":\"local_token_required\",\"hint\":\"Send Authorization: Bearer <contents of local-token next to config.json, e.g. ~/.config/sonos-beam/local-token>. The sonos-beam CLI and mcp/sonos_beam_mcp.py read it automatically.\"}"
 
-    private static func extractQueryToken(from rawPath: String) -> String? {
-        guard let qIdx = rawPath.firstIndex(of: "?") else { return nil }
-        let query = rawPath[rawPath.index(after: qIdx)...]
-        for pair in query.split(separator: "&") {
-            let kv = pair.split(separator: "=", maxSplits: 1)
-            if kv.count == 2 && kv[0].lowercased() == "token" {
-                return String(kv[1]).removingPercentEncoding ?? String(kv[1])
-            }
-        }
-        return nil
-    }
+    private static let lanTokenRefusedJSON =
+        "{\"ok\":false,\"error\":\"token_refused_on_lan\",\"hint\":\"Tokens travel in cleartext over plain-LAN HTTP, so they are accepted only from loopback and Tailscale (100.64.0.0/10). Connect over Tailscale, or set allow_lan_tokens: true in config.json to accept them on the LAN anyway.\"}"
 
     func broadcastSseEvent(_ eventName: String, jsonData: String) {
         sseLock.lock()
@@ -554,7 +545,10 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
         var hasOrigin = false
         var hostHeader: String? = nil
         var fetchSite: String? = nil
-        var authToken: String? = Self.extractQueryToken(from: rawPath)
+        // Tokens are accepted in headers only (never ?token=, which leaks into logs and history), and
+        // each header carries one kind: X-Beam-Token the phone's pixel_control_token, Authorization:
+        // Bearer the local secret or agent_remote_token.
+        var authToken: String? = nil
         var bearerToken: String? = nil
         for line in lines.dropFirst() {
             if line.isEmpty { break }
@@ -594,6 +588,15 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
         let localAuthorized = isLoopback && BeamHTTPGuard.matchesLocalToken(bearerToken)
         let localTokenRequired = Data(Self.localTokenRequiredJSON.utf8)
 
+        // Plain HTTP on the LAN exposes tokens to any on-path observer: by default they count only from
+        // loopback and Tailscale (allow_lan_tokens: true restores LAN use).
+        let remoteTokensAllowed = isLoopback || BeamHTTPGuard.isTailscaleAddress(remoteIP)
+            || ((MacAudioHelper.loadConfig()["allow_lan_tokens"] as? Bool) ?? false)
+        let pixelToken = remoteTokensAllowed ? authToken : nil
+        let agentToken = remoteTokensAllowed ? bearerToken : nil
+        let lanTokenRefused = !remoteTokensAllowed && (authToken != nil || bearerToken != nil)
+        let remoteDenied = lanTokenRefused ? Data(Self.lanTokenRefusedJSON.utf8) : nil
+
         // Embedded AI Agent & MCP routes: /mcp, /api/v1/*, /openapi.json, /.well-known/agent.json
         let isAgentRoute = (routeKey == "mcp" || routeKey == "openapi.json" || routeKey == ".well-known/agent.json" || routeKey.hasPrefix("api/v1/"))
         if isAgentRoute, let handler = agentHttpHandler {
@@ -601,16 +604,15 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
                 sendJSON(fd, status: "403 Forbidden", body: Data("{\"ok\":false,\"error\":\"browser_origin_forbidden\"}".utf8), method: method)
                 return
             }
-            let effectiveToken = bearerToken ?? authToken
             // The static discovery documents stay readable from loopback without the secret.
             let isDiscoveryDoc = (routeKey == "openapi.json" || routeKey == ".well-known/agent.json")
             let authorized = localAuthorized || (isLoopback && isDiscoveryDoc)
-                || (agentControlAuthorizer?(remoteIP, effectiveToken) ?? false)
+                || (agentControlAuthorizer?(remoteIP, agentToken) ?? false)
             guard authorized else {
                 if isLoopback {
                     sendJSON(fd, status: "401 Unauthorized", body: localTokenRequired, method: method)
                 } else {
-                    sendJSON(fd, status: "403 Forbidden", body: Data("{\"ok\":false,\"error\":\"loopback_or_token_required\"}".utf8), method: method)
+                    sendJSON(fd, status: "403 Forbidden", body: remoteDenied ?? Data("{\"ok\":false,\"error\":\"loopback_or_token_required\"}".utf8), method: method)
                 }
                 return
             }
@@ -646,21 +648,21 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
         }
 
         if routeKey == "beamlink", let provider = statusProvider {
-            // Telemetry (peer names, peer and phone IPs, playback activity): only for loopback,
-            // the allowlisted phone (same check as /pixel-audio) or an agent token holder.
+            // Telemetry (peer names, peer and phone IPs, playback activity): only for loopback with the
+            // local secret, the allowlisted phone (same check as /pixel-audio) or an agent token holder.
             if hasOrigin {
                 sendJSON(fd, status: "403 Forbidden", body: Data("{\"ok\":false,\"error\":\"browser_origin_forbidden\"}".utf8), method: method)
                 return
             }
             // Agent tokens lose this route too while the agent kill switch is off.
             let authorized = localAuthorized
-                || (pixelControlAuthorizer?(remoteIP, authToken) ?? false)
-                || (BeamAgentServer.isAgentMcpEnabled() && (agentControlAuthorizer?(remoteIP, bearerToken ?? authToken) ?? false))
+                || (pixelControlAuthorizer?(remoteIP, pixelToken) ?? false)
+                || (BeamAgentServer.isAgentMcpEnabled() && (agentControlAuthorizer?(remoteIP, agentToken) ?? false))
             guard authorized else {
                 if isLoopback {
                     sendJSON(fd, status: "401 Unauthorized", body: localTokenRequired, method: method)
                 } else {
-                    sendJSON(fd, status: "403 Forbidden", body: Data("{\"ok\":false,\"error\":\"unauthorized\"}".utf8), method: method)
+                    sendJSON(fd, status: "403 Forbidden", body: remoteDenied ?? Data("{\"ok\":false,\"error\":\"unauthorized\"}".utf8), method: method)
                 }
                 return
             }
@@ -697,12 +699,12 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
                 sendJSON(fd, status: "403 Forbidden", body: Data("{\"ok\":false,\"error\":\"browser_origin_forbidden\"}".utf8), method: method)
                 return
             }
-            let authorized = localAuthorized || (pixelControlAuthorizer?(remoteIP, authToken) ?? false)
+            let authorized = localAuthorized || (pixelControlAuthorizer?(remoteIP, pixelToken) ?? false)
             guard authorized else {
                 if isLoopback {
                     sendJSON(fd, status: "401 Unauthorized", body: localTokenRequired, method: method)
                 } else {
-                    sendJSON(fd, status: "403 Forbidden", body: Data("{\"ok\":false,\"error\":\"unauthorized\"}".utf8), method: method)
+                    sendJSON(fd, status: "403 Forbidden", body: remoteDenied ?? Data("{\"ok\":false,\"error\":\"unauthorized\"}".utf8), method: method)
                 }
                 return
             }

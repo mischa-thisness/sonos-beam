@@ -82,6 +82,14 @@ object BeamPrefs {
     fun getControlToken(ctx: Context): String =
         prefs(ctx).getString("control_token", "")?.trim().orEmpty()
 
+    /** Off by default: the token then goes only to Tailscale addresses (see ControlTokenPolicy). */
+    fun getTokenOverLan(ctx: Context): Boolean =
+        prefs(ctx).getBoolean("token_over_lan", false)
+
+    /** The control token to send to the desktop at [ip], or "" when it must not go there. */
+    fun controlTokenFor(ctx: Context, ip: String): String =
+        ControlTokenPolicy.tokenFor(ip, getControlToken(ctx), getTokenOverLan(ctx))
+
     fun getCaptureMode(ctx: Context): CaptureMode =
         CaptureMode.fromKey(prefs(ctx).getString("capture_mode", CaptureMode.HOST_BRIDGE.key))
 
@@ -104,7 +112,8 @@ object BeamPrefs {
         macTs: String,
         winLan: String,
         winTs: String,
-        token: String
+        token: String,
+        tokenOverLan: Boolean
     ) {
         val rawHost = preferredHost.trim()
         val normHost = when (rawHost.lowercase()) {
@@ -121,6 +130,7 @@ object BeamPrefs {
             .putString("win_lan_ip", winLan.trim())
             .putString("win_ts_ip", winTs.trim())
             .putString("control_token", token.trim())
+            .putBoolean("token_over_lan", tokenOverLan)
             .apply()
     }
 

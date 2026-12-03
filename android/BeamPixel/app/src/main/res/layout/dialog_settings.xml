@@ -128,5 +128,21 @@
             android:hint="Leave blank to use Pixel IP allowlist"
             android:inputType="textNoSuggestions"
             android:textColor="@color/beam_text_primary" />
+
+        <CheckBox
+            android:id="@+id/check_token_over_lan"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="Also send the token to LAN hosts (cleartext; needs allow_lan_tokens on the desktop)"
+            android:textColor="@color/beam_text_secondary"
+            android:textSize="12sp" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="Off: the token goes only to Tailscale IPs (100.64.x.x), where it is encrypted."
+            android:textColor="@color/beam_text_secondary"
+            android:textSize="11sp" />
     </LinearLayout>
 </ScrollView>
