@@ -44,12 +44,11 @@ else
     APK="${PROJECT_DIR}/app/build/outputs/apk/debug/app-debug.apk"
 fi
 
-if command -v gradle >/dev/null 2>&1; then
-    GRADLE_CMD=(gradle)
-elif [[ -x "${PROJECT_DIR}/gradlew" ]]; then
-    GRADLE_CMD=("${PROJECT_DIR}/gradlew")
-else
-    echo "Error: gradle not found. Install via 'brew install gradle' or Android Studio." >&2
+# Always the committed Gradle wrapper (version and distribution checksum pinned in
+# BeamPixel/gradle/wrapper/gradle-wrapper.properties), never whatever gradle is on PATH.
+GRADLE_WRAPPER="${PROJECT_DIR}/gradlew"
+if [[ ! -f "$GRADLE_WRAPPER" ]]; then
+    echo "Error: Gradle wrapper not found: ${GRADLE_WRAPPER}" >&2
     exit 1
 fi
 
@@ -57,7 +56,12 @@ echo "==> Building BeamPixel APK (${GRADLE_TASK})..."
 if [[ "$GRADLE_TASK" == assembleDebug ]]; then
     echo "    Debug build: set BEAMPIXEL_KEYSTORE to build a signed release APK instead (see README)."
 fi
-"${GRADLE_CMD[@]}" -p "${PROJECT_DIR}" "$GRADLE_TASK"
+rm -f "$APK"
+sh "$GRADLE_WRAPPER" -p "${PROJECT_DIR}" "$GRADLE_TASK"
+if [[ ! -f "$APK" ]]; then
+    echo "Error: Gradle finished but ${APK} was not produced." >&2
+    exit 1
+fi
 
 ADB_BIN="$(command -v adb || echo /opt/homebrew/bin/adb)"
 if [[ ! -x "$ADB_BIN" ]]; then
