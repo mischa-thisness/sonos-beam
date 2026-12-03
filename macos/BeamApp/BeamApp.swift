@@ -1605,6 +1605,8 @@ final class BeamViewModel: ObservableObject {
     @Published var sleepTimer: String = ""
     @Published var autoMuteOnSleep: Bool = false
     @Published var captureVolumeKeys: Bool = true
+    /// True while "Capture Volume Keys" is on but macOS has not granted Beam.app Accessibility access.
+    @Published var volumeKeysNeedAccess: Bool = false
     @Published var launchAtLogin: Bool = false
     @Published var agentMcpEnabled: Bool = true
     @Published var agentMaxVolume: Double = 50
@@ -1672,6 +1674,11 @@ final class BeamViewModel: ObservableObject {
     private var bassDebounce: DispatchWorkItem?
     private var trebleDebounce: DispatchWorkItem?
     private var heightDebounce: DispatchWorkItem?
+    let volumeKeyTap: VolumeKeyTap
+    /// Set when Auto-Mute on Sleep muted the Beam, so wake/unlock unmutes only what it muted itself.
+    private var mutedBySleep: Bool = false
+    private var screenLocked: Bool = false
+    private var sleepWakeObservers: [(NotificationCenter, NSObjectProtocol)] = []
 
     var onStatusBarNeedsUpdate: (() -> Void)?
     var onLayoutSizeChanged: (() -> Void)?
@@ -1700,6 +1707,7 @@ final class BeamViewModel: ObservableObject {
 
     init(startEngines: Bool = true) {
         self.pixelAudioBridge = BeamPixelAudioBridge(linkEngine: linkEngine)
+        self.volumeKeyTap = VolumeKeyTap()
         let cfg = MacAudioHelper.loadConfig()
         if let bip = cfg["beam_ip"] as? String, !bip.isEmpty {
             self.ip = bip
@@ -1956,6 +1964,16 @@ final class BeamViewModel: ObservableObject {
             Task { @MainActor in self?.refresh() }
         }
 
+        // Volume keys go to the Beam only while it is the active output (same gate as Windows App.xaml.cs).
+        volumeKeyTap.shouldIntercept = { [weak self] in
+            guard let self = self else { return false }
+            return self.captureVolumeKeys && self.online && !self.isLocalOutputVolumeActive
+        }
+        volumeKeyTap.onVolumeStep = { [weak self] delta in self?.stepBeamVolume(delta) }
+        volumeKeyTap.onToggleMute = { [weak self] in self?.toggleMute() }
+        updateVolumeKeyTap(promptForAccess: false)
+        installSleepWakeObservers()
+
         // A new network (other Wi-Fi, Ethernet plugged in, VPN up) is the one event that makes an
         // immediate rediscovery worthwhile, so it resets the offline backoff.
         pathMonitor.pathUpdateHandler = { [weak self] _ in
@@ -1968,6 +1986,10 @@ final class BeamViewModel: ObservableObject {
         pollTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self = self else { return }
+                // Picks the tap up once the user grants Accessibility in System Settings.
+                if self.captureVolumeKeys && !self.volumeKeyTap.isInstalled {
+                    self.updateVolumeKeyTap(promptForAccess: false)
+                }
                 if self.isPanelOpen {
                     self.idlePollTick = 0
                     self.refresh(full: true)
@@ -2000,6 +2022,9 @@ final class BeamViewModel: ObservableObject {
     }
 
     func shutdown() {
+        volumeKeyTap.uninstall()
+        for (center, token) in sleepWakeObservers { center.removeObserver(token) }
+        sleepWakeObservers.removeAll()
         pathMonitor.cancel()
         pollTimer?.invalidate()
         meterTimer?.invalidate()
@@ -2524,8 +2549,16 @@ final class BeamViewModel: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.03, execute: work)
     }
 
+    /// One volume-key press while the Beam is the active output (1% step, ⌥⇧ 5%), like Windows StepVolume.
+    func stepBeamVolume(_ delta: Int) {
+        if muted && delta > 0 { toggleMute() }
+        setVolume(max(0, min(100, volume + Double(delta))))
+    }
+
     func toggleMute() {
         muted.toggle()
+        // A mute change by the user wins over a pending unmute from Auto-Mute on Sleep.
+        mutedBySleep = false
         lastUserAdjust = Date()
         onStatusBarNeedsUpdate?()
         let m = muted ? 1 : 0
@@ -2901,22 +2934,129 @@ final class BeamViewModel: ObservableObject {
 
     func setAutoMuteOnSleep(_ on: Bool) {
         autoMuteOnSleep = on
+        if !on { mutedBySleep = false }
         MacAudioHelper.updateConfig { cfg in
             cfg["auto_mute_on_sleep"] = on
         }
     }
 
-    func setCaptureVolumeKeys(_ on: Bool) {
+    /// `promptForAccess` is true only when the user flips the switch in the window, so an MCP/REST call
+    /// never pops a system dialog.
+    func setCaptureVolumeKeys(_ on: Bool, promptForAccess: Bool = false) {
         captureVolumeKeys = on
         MacAudioHelper.updateConfig { cfg in
             cfg["capture_volume_keys"] = on
         }
+        updateVolumeKeyTap(promptForAccess: promptForAccess && on)
         DistributedNotificationCenter.default().postNotificationName(
             NSNotification.Name("us.thisness.beam.configChanged"),
             object: nil,
             userInfo: nil,
             deliverImmediately: true
         )
+    }
+
+    /// Installs or removes the volume-key event tap to match `captureVolumeKeys`.
+    func updateVolumeKeyTap(promptForAccess: Bool) {
+        var needsAccess = false
+        if captureVolumeKeys {
+            if !volumeKeyTap.isInstalled {
+                let trusted = VolumeKeyTap.hasAccessibilityPermission(prompt: promptForAccess)
+                needsAccess = !(trusted && volumeKeyTap.install())
+            }
+        } else {
+            volumeKeyTap.uninstall()
+        }
+        if needsAccess != volumeKeysNeedAccess {
+            volumeKeysNeedAccess = needsAccess
+            onLayoutSizeChanged?()
+        }
+    }
+
+    func openAccessibilitySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    // MARK: Auto-Mute on Sleep (twin of Windows OnPowerModeChanged)
+
+    private func installSleepWakeObservers() {
+        let ws = NSWorkspace.shared.notificationCenter
+        sleepWakeObservers.append((ws, ws.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self = self else { return }
+                self.handleSystemWillSleep()
+            }
+        }))
+        sleepWakeObservers.append((ws, ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self = self else { return }
+                self.handleSystemDidWake()
+            }
+        }))
+        // The lock screen after wake: unmute only once the user is back, not while the Mac sits locked.
+        let dist = DistributedNotificationCenter.default()
+        sleepWakeObservers.append((dist, dist.addObserver(forName: NSNotification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self = self else { return }
+                self.screenLocked = true
+            }
+        }))
+        sleepWakeObservers.append((dist, dist.addObserver(forName: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self = self else { return }
+                self.handleScreenUnlocked()
+            }
+        }))
+    }
+
+    private func handleSystemWillSleep() {
+        guard autoMuteOnSleep, online, !muted, !isLocalOutputVolumeActive else { return }
+        mutedBySleep = true
+        muted = true
+        onStatusBarNeedsUpdate?()
+        // Wait briefly so the SetMute leaves the Mac before the network goes down.
+        let c = client
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                _ = try c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetMute",
+                               body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>1</DesiredMute>")
+            } catch {
+                _ = SpeakerErrorLog.shared.record("Mute on sleep", error)
+            }
+            done.signal()
+        }
+        _ = done.wait(timeout: .now() + 1.5)
+    }
+
+    private func handleSystemDidWake() {
+        // Let the lock screen and the network come up first.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            guard let self = self else { return }
+            if self.mutedBySleep && !self.screenLocked {
+                self.unmuteAfterSleep()
+            } else {
+                self.refresh(full: true)
+            }
+        }
+    }
+
+    private func handleScreenUnlocked() {
+        screenLocked = false
+        if mutedBySleep { unmuteAfterSleep() }
+    }
+
+    private func unmuteAfterSleep() {
+        mutedBySleep = false
+        muted = false
+        lastUserAdjust = Date()
+        onStatusBarNeedsUpdate?()
+        sendCommand("Unmute after wake", rollback: { [weak self] in self?.muted = true }, refreshAfter: true) { c in
+            _ = try c.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetMute",
+                           body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>0</DesiredMute>")
+        }
     }
 
     func commitRename() {
@@ -4296,7 +4436,10 @@ struct BeamControlCenterView: View {
                 switchRow("IR Repeater", icon: "dot.radiowaves.right", isOn: Binding(get: { vm.irRepeaterOn }, set: { vm.setIRRepeater($0) }))
                 switchRow("IR LED Feedback", icon: "sparkles", isOn: Binding(get: { vm.irLedFeedbackOn }, set: { vm.setIRLedFeedback($0) }))
                 switchRow("TV Autoplay (Optical)", icon: "play.tv", isOn: Binding(get: { vm.tvAutoplay }, set: { vm.setTVAutoplay($0) }))
-                switchRow("Capture Volume Keys", icon: "keyboard", isOn: Binding(get: { vm.captureVolumeKeys }, set: { vm.setCaptureVolumeKeys($0) }))
+                switchRow("Capture Volume Keys", icon: "keyboard", isOn: Binding(get: { vm.captureVolumeKeys }, set: { vm.setCaptureVolumeKeys($0, promptForAccess: true) }))
+                if vm.captureVolumeKeys && vm.volumeKeysNeedAccess {
+                    settingHint("Volume keys need Accessibility access for Beam", action: "Open Settings") { vm.openAccessibilitySettings() }
+                }
                 switchRow("Auto-Mute on Mac Sleep", icon: "moon.zzz.fill", isOn: Binding(get: { vm.autoMuteOnSleep }, set: { vm.setAutoMuteOnSleep($0) }))
                 switchRow("Launch at Login", icon: "power", isOn: Binding(get: { vm.launchAtLogin }, set: { vm.setLaunchAtLogin($0) }))
             }
@@ -4392,6 +4535,23 @@ struct BeamControlCenterView: View {
             Spacer()
             BeamToggleSwitch(isOn: isOn)
         }
+    }
+
+    /// Small note under a switch that needs something from System Settings.
+    private func settingHint(_ text: String, action: String, perform: @escaping () -> Void) -> some View {
+        HStack(spacing: 6) {
+            Text(text)
+                .font(.system(size: 10))
+                .foregroundStyle(BeamTheme.orange)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            Button(action, action: perform)
+                .buttonStyle(.plain)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(BeamTheme.accentLight)
+        }
+        .padding(.leading, 26)
     }
 
     // MARK: 6. Footer Row

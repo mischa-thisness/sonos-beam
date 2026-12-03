@@ -1319,6 +1319,9 @@ final class BeamAgentServer: @unchecked Sendable {
         if let capKeys = Self.boolArg(args, "capture_volume_keys") {
             DispatchQueue.main.async { vm.setCaptureVolumeKeys(capKeys) }
             applied["capture_volume_keys"] = capKeys
+            if capKeys && !VolumeKeyTap.hasAccessibilityPermission(prompt: false) {
+                applied["capture_volume_keys_note"] = "Beam.app needs Accessibility permission (System Settings > Privacy & Security > Accessibility) before it can capture the volume keys"
+            }
         }
         triggerRefresh()
         return (true, ["ok": true, "applied": applied])

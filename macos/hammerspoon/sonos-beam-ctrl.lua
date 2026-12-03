@@ -1,4 +1,6 @@
--- Extracted from ~/.hammerspoon/init.lua (Section 10)
+-- Optional Hammerspoon alternative to Beam.app's built-in volume keys and Auto-Mute on Sleep.
+-- Self-contained: load it with `dofile(...)` from ~/.hammerspoon/init.lua. While Beam.app is running the
+-- app handles the volume keys and sleep/wake itself, and this script stands aside.
 -- Requires BetterDisplay audio key interception disabled:
 --   defaults write pro.betterdisplay.BetterDisplay audioMediaKeyDisabled -bool true
 --   defaults write pro.betterdisplay.BetterDisplay audioKeyboardControl -bool false
@@ -20,7 +22,19 @@ SonosBeamCtrl = {
   hudCanvas = nil,
   hudHideTimer = nil,
   mutedBySleep = false,
+  screenLocked = false,
 }
+
+local function readJSONFile(path)
+  local ok, data = pcall(hs.json.read, path)
+  if ok and type(data) == "table" then return data end
+  return {}
+end
+
+-- Beam.app (bundle id us.thisness.beam) has the same features built in; never handle a key or a sleep twice.
+local function beamAppRunning()
+  return hs.application.get("us.thisness.beam") ~= nil
+end
 
 local function loadSonosCfg()
   local cfg = readJSONFile(os.getenv("HOME") .. "/.config/sonos-beam/config.json")
@@ -214,7 +228,7 @@ function runSonosBeamCmd(args, hudPrefix, onDone)
     local text = ((out or "") .. "\n" .. (err or "")):gsub("^%s+", ""):gsub("%s+$", "")
     local firstLine = text:match("([^\r\n]+)") or (code == 0 and "Done" or "Failed")
     if hudPrefix then
-      agentHUD(hudPrefix .. firstLine, 2.2)
+      hs.alert.show(hudPrefix .. firstLine, 2.2)
     end
     notifyBeamApp()
     if onDone then onDone(code, text) end
@@ -245,6 +259,7 @@ local function rearmBeamMediaTap()
     if sys.key ~= "SOUND_UP" and sys.key ~= "SOUND_DOWN" and sys.key ~= "MUTE" then
       return false
     end
+    if beamAppRunning() then return false end
     if sys.down then
       local flags = e:getFlags()
       local fast = (flags.alt and flags.shift)
@@ -283,9 +298,17 @@ end):start()
 SonosBeamCtrl.sleepWatcher = hs.caffeinate.watcher.new(function(ev)
   if ev == hs.caffeinate.watcher.systemDidWake then
     hs.timer.doAfter(1.5, rearmBeamMediaTap)
+  elseif ev == hs.caffeinate.watcher.screensDidLock then
+    SonosBeamCtrl.screenLocked = true
+  elseif ev == hs.caffeinate.watcher.screensDidUnlock then
+    SonosBeamCtrl.screenLocked = false
   end
   local cfg = loadSonosCfg()
   if not cfg.auto_mute_on_sleep then return end
+  if beamAppRunning() then
+    SonosBeamCtrl.mutedBySleep = false
+    return
+  end
   if ev == hs.caffeinate.watcher.systemWillSleep or ev == hs.caffeinate.watcher.screensDidLock then
     if isBeamOutputActive() and not SonosBeamCtrl.muted then
       SonosBeamCtrl.mutedBySleep = true
@@ -294,7 +317,8 @@ SonosBeamCtrl.sleepWatcher = hs.caffeinate.watcher.new(function(ev)
         "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>1</DesiredMute>", notifyBeamApp)
     end
   elseif ev == hs.caffeinate.watcher.systemDidWake or ev == hs.caffeinate.watcher.screensDidUnlock then
-    if SonosBeamCtrl.mutedBySleep then
+    -- Waking into the lock screen keeps the speaker muted until the user unlocks.
+    if SonosBeamCtrl.mutedBySleep and not SonosBeamCtrl.screenLocked then
       SonosBeamCtrl.mutedBySleep = false
       SonosBeamCtrl.muted = false
       beamSOAPAsync("/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetMute",
@@ -305,7 +329,11 @@ end):start()
 
 syncBeamVolumeFromSpeaker()
 
-hs.hotkey.bind(hyper, "T", function() sonosBeamToggle() end)
-hs.hotkey.bind(hyper, "]", function() sonosBeamVolume(5) end)
-hs.hotkey.bind(hyper, "[", function() sonosBeamVolume(-5) end)
-hs.hotkey.bind(hyper, "\\", function() sonosBeamMuteToggle() end)
+-- Optional hotkeys: define a global `hyper` modifier table (e.g. {"cmd", "alt", "ctrl", "shift"}) in
+-- init.lua before loading this script to enable them.
+if type(hyper) == "table" then
+  hs.hotkey.bind(hyper, "T", function() sonosBeamToggle() end)
+  hs.hotkey.bind(hyper, "]", function() sonosBeamVolume(5) end)
+  hs.hotkey.bind(hyper, "[", function() sonosBeamVolume(-5) end)
+  hs.hotkey.bind(hyper, "\\", function() sonosBeamMuteToggle() end)
+end

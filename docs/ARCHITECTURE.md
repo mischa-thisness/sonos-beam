@@ -113,7 +113,8 @@ Identical binary + JSON protocol implemented in `macos/BeamApp/BeamLinkEngine.sw
    - Parallelized all 17 UPnP SOAP refresh calls via `DispatchGroup` + thread-safe `SonosPollBox` (drops full-poll latency from ~350 ms to <40 ms).
 7. **macOS Global Volume Keys vs Display Utilities (e.g. BetterDisplay):**
    - Full-access `CGEventTap` utilities can intercept and drop `SOUND_UP`/`SOUND_DOWN`/`MUTE` on display/KVM re-initialization.
-   - Disable third-party audio-key interception (keeping display brightness control intact) and use Hammerspoon (`macos/hammerspoon/sonos-beam-ctrl.lua`) with `appWatcher`/`screenWatcher`/`sleepWatcher` re-arming and `us.thisness.beam.configChanged` live toggle syncing.
+   - `Beam.app` installs its own head-inserted `CGEventTap` on NX_SYSDEFINED volume keys (`VolumeKeyTap.swift`, needs Accessibility permission), gated like Windows on `capture_volume_keys`, speaker online and `!isLocalOutputVolumeActive`, and re-enables the tap when macOS disables it for a timeout. Auto-Mute on Sleep observes `NSWorkspace.willSleepNotification` / `didWakeNotification` and `com.apple.screenIsLocked` / `screenIsUnlocked`, unmuting only what it muted and only after unlock.
+   - Disable third-party audio-key interception (keeping display brightness control intact). The optional Hammerspoon script (`macos/hammerspoon/sonos-beam-ctrl.lua`) offers the same with `appWatcher`/`screenWatcher`/`sleepWatcher` re-arming and `us.thisness.beam.configChanged` live toggle syncing; it stands aside while `Beam.app` is running.
 8. **Android 14+ (`BeamPixel`) MediaProjection & Quick Settings Constraints:**
    - Android 14+ requires `startForeground(..., FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)` **before** calling `MediaProjectionManager.getMediaProjection()`.
    - Android 14+ requires `TileService.startActivityAndCollapse(PendingIntent)` when launching consent from a Quick Settings tile.

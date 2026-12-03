@@ -199,7 +199,7 @@ sonos-beam/
 
 | Platform | Required | Optional (for extra features) |
 |---|---|---|
-| **macOS** | macOS 14+ (Apple Silicon), Xcode Command Line Tools (`swiftc`, only to build from source) | Python 3 (the `sonos-beam` terminal CLI, Raycast/Hammerspoon scripts and the stdio MCP server), `BlackHole 2ch` (silent BeamLink Client send), `SwitchAudioSource` (`brew install switchaudio-osx`), `Hammerspoon` (global volume-key hook), `adb` + `scrcpy` (Android Host Bridge), Raycast |
+| **macOS** | macOS 14+ (Apple Silicon), Xcode Command Line Tools (`swiftc`, only to build from source) | Python 3 (the `sonos-beam` terminal CLI, Raycast/Hammerspoon scripts and the stdio MCP server), `BlackHole 2ch` (silent BeamLink Client send), `SwitchAudioSource` (`brew install switchaudio-osx`), `Hammerspoon` (optional alternative volume-key script; `Beam.app` captures the volume keys itself), `adb` + `scrcpy` (Android Host Bridge), Raycast |
 | **Windows 11** | Windows 11 (x64), [.NET 10 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/10.0) (or the .NET 10 SDK to build from source; `windows\build.ps1 -SelfContained` bundles the runtime instead) | [VB-Cable](https://vb-audio.com/Cable/) (silent BeamLink Client send), Android Platform-Tools (`adb`) + `scrcpy` (Android Host Bridge), Raycast |
 | **Android** | Android 10+ (API 29+), JDK 17+ + Android SDK (API 35) + `adb` (Gradle comes from the committed wrapper) | Wireless Debugging enabled for zero-cable Host Bridge |
 
@@ -221,6 +221,7 @@ cd macos/BeamApp
 open /Applications/Beam.app
 ```
 `Beam.app` is self-contained: speaker discovery (SSDP, then a TCP `:1400` subnet scan), output switching and the optical keep-alive are built in, so the release zip works without anything else installed. The keep-alive runs inside the app (it stops when you quit `Beam.app`); a keep-alive helper started earlier from the CLI still shows as running and can be switched off from the app.
+**Capture Volume Keys** and **Auto-Mute on Mac Sleep** (Hardware tab) are built in as well. Volume keys reach the Beam only while it is the active output (1% step, ⌥⇧ 5%); the first time you switch them on macOS asks for Accessibility access (System Settings → Privacy & Security → Accessibility). Auto-Mute mutes the Beam when the Mac sleeps and unmutes it after wake, once the screen is unlocked. The Hammerspoon script is an optional alternative and stands aside while `Beam.app` runs.
 
 Optional terminal CLI (used by the Raycast scripts and the Hammerspoon volume-key script, not by `Beam.app`):
 ```bash

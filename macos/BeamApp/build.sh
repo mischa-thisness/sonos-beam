@@ -29,6 +29,7 @@ swiftc -O -whole-module-optimization \
   "${DIR}/BeamPixelAudioEngine.swift" \
   "${DIR}/BeamAgentServer.swift" \
   "${DIR}/BeamTrayIconRenderer.swift" \
+  "${DIR}/VolumeKeyTap.swift" \
   "${DIR}/BeamApp.swift" \
   -o "$OUT_BIN"
 
