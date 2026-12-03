@@ -86,11 +86,11 @@ final class BeamPixelAudioBridge: @unchecked Sendable {
         if let s = cfg["pixel_usb_serial"] as? String, !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             usbSerial = s.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        if let l = cfg["pixel_lan_ip"] as? String, !l.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            lanIP = l.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let l = cfg["pixel_lan_ip"] as? String, let ip = Self.ipv4Literal(l) {
+            lanIP = ip
         }
-        if let t = cfg["pixel_tailscale_ip"] as? String, !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            tailscaleIP = t.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let t = cfg["pixel_tailscale_ip"] as? String, let ip = Self.ipv4Literal(t) {
+            tailscaleIP = ip
         }
         loadPixelBridgeConfig()
         linkEngine.onDirectPixelUdpChanged = { [weak self] active in
@@ -111,15 +111,25 @@ final class BeamPixelAudioBridge: @unchecked Sendable {
         if let s = obj["usb_serial"] as? String, !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             usbSerial = s.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        if let ts = obj["tailscale_ip"] as? String, !ts.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            tailscaleIP = ts.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let ts = obj["tailscale_ip"] as? String, let ip = Self.ipv4Literal(ts) {
+            tailscaleIP = ip
         }
-        if let lan = obj["lan_ip"] as? String, !lan.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            lanIP = lan.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let lan = obj["lan_ip"] as? String, let ip = Self.ipv4Literal(lan) {
+            lanIP = ip
         }
         if let port = obj["adb_port"] as? Int, port > 0 && port <= 65535 {
             adbPort = port
         }
+    }
+
+    /// `value` trimmed when it is a dotted-quad IPv4 literal, else nil. The phone addresses come from
+    /// config files and end up in adb arguments, so nothing else (host names, shell text) is used.
+    static func ipv4Literal(_ value: String) -> String? {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.utf8.count <= 15,
+              trimmed.allSatisfy({ $0 == "." || ("0"..."9").contains($0) }) else { return nil }
+        var addr = in_addr()
+        return inet_pton(AF_INET, trimmed, &addr) == 1 ? trimmed : nil
     }
 
     // MARK: - Public Controls
@@ -802,16 +812,18 @@ final class BeamPixelAudioBridge: @unchecked Sendable {
               PORT=$(echo "$LOUT" | sed -n 's/.*can be reached at [^:]*:\\([0-9]*\\).*/\\1/p' | head -n 1)
               if [ -n "$PORT" ]; then
                 CONNECTED=0
-                if [ -n "\(lanIP)" ] && "\(adbPath)" connect "\(lanIP):$PORT" 2>/dev/null | grep -qi "connected"; then
+                if [ -n "$1" ] && "$3" connect "$1:$PORT" 2>/dev/null | grep -qi "connected"; then
                   CONNECTED=1
                 fi
-                if [ "$CONNECTED" -eq 0 ] && [ -n "\(tailscaleIP)" ]; then
-                  "\(adbPath)" connect "\(tailscaleIP):$PORT" >/dev/null 2>&1 || true
+                if [ "$CONNECTED" -eq 0 ] && [ -n "$2" ]; then
+                  "$3" connect "$2:$PORT" >/dev/null 2>&1 || true
                 fi
               fi
             fi
             """
-            _ = runProcess("/bin/zsh", ["-c", script], timeoutSec: 6.0)
+            // The script text is constant: the LAN IP, Tailscale IP and adb path go in as positional
+            // parameters ($1, $2, $3), so nothing read from a config file is ever parsed as shell code.
+            _ = runProcess("/bin/zsh", ["-c", script, "zsh", lanIP, tailscaleIP, adbPath], timeoutSec: 6.0)
             if let found = pickOnlineDevice(adbPath: adbPath) {
                 return found
             }
