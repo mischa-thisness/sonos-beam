@@ -48,3 +48,5 @@ python3 mcp/sonos_beam_mcp.py --self-test
 3. Run `python3 -m py_compile mcp/sonos_beam_mcp.py macos/cli/sonos-beam`, `python3 mcp/sonos_beam_mcp.py --self-test` and `python3 -m unittest discover -s tests` (config tests; they use temporary paths via `SONOS_BEAM_CONFIG`, set `BEAMWIN_EXE` to include the built `BeamWin.exe`) and verify exit code `0`.
 4. Confirm no personal hostnames, IPs, serials, UDNs, hardcoded user paths, or tokens appear in `git diff`.
 5. Update `README.md`, `mcp/README.md`, `llms.txt`, `config/config.schema.json`, and `config/config.example.json` if adding tools, endpoints, or configuration fields.
+
+The pull request template (`.github/pull_request_template.md`) repeats this checklist, and `.github/CODEOWNERS` routes reviews. When editing workflows under `.github/workflows/`, reference every action by its full commit SHA with the release as a comment (`uses: actions/checkout@<sha> # v4.4.0`), use fixed runner images (`ubuntu-24.04`, `windows-2025`, `macos-15`) rather than `*-latest`, and keep the top-level `permissions: contents: read` unless a job needs more, in which case grant it on that job only.
