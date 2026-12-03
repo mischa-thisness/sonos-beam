@@ -39,6 +39,57 @@ struct PixelAudioSnapshot: Equatable {
     var isConnecting: Bool { state == .connecting }
 }
 
+/// Drains a child process's pipe on a background queue, so reading its output never blocks the caller.
+/// `availableData` and `readDataToEndOfFile()` both wait for bytes or EOF, and a child that is still
+/// running (adb shell while scrcpy-server lives) or a grandchild that inherited the pipe holds the
+/// write end open. Draining continuously also keeps a chatty child from stalling on a full pipe.
+private final class PipeCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+    private let maxBytes: Int
+    private let eof = DispatchSemaphore(value: 0)
+    private let handle: FileHandle
+
+    init(_ pipe: Pipe, maxBytes: Int = 262_144) {
+        self.maxBytes = maxBytes
+        handle = pipe.fileHandleForReading
+        // Holds self until EOF (or stop()), which is when the handler removes itself.
+        handle.readabilityHandler = { h in
+            let chunk = h.availableData
+            if chunk.isEmpty {
+                h.readabilityHandler = nil
+                self.eof.signal()
+                return
+            }
+            self.lock.lock()
+            if self.data.count < self.maxBytes {
+                self.data.append(chunk.prefix(self.maxBytes - self.data.count))
+            }
+            self.lock.unlock()
+        }
+    }
+
+    /// Waits at most `timeout` seconds for the writer side to close. True when it has.
+    @discardableResult
+    func waitForEOF(timeout: Double) -> Bool {
+        guard eof.wait(timeout: .now() + timeout) == .success else { return false }
+        eof.signal() // stay signalled for any later caller
+        return true
+    }
+
+    /// What has arrived so far.
+    var text: String {
+        lock.lock()
+        defer { lock.unlock() }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    /// Stops draining; the read end closes when the pipe is released.
+    func stop() {
+        handle.readabilityHandler = nil
+    }
+}
+
 final class BeamPixelAudioBridge: @unchecked Sendable {
     static let changedNotification = NSNotification.Name("us.thisness.beam.pixelAudioChanged")
 
@@ -184,8 +235,18 @@ final class BeamPixelAudioBridge: @unchecked Sendable {
         sessionToken &+= 1
         stateLock.unlock()
         closeActiveSocketOnly()
-        opQueue.sync {
+        // Bounded, so Quit never hangs behind an operation stuck on adb. On timeout the server process
+        // is killed directly; the queued stopSync still runs if the queue frees up before exit.
+        let done = DispatchSemaphore(value: 0)
+        opQueue.async {
             self.stopSync(reason: "Stopped", asError: false, suppressNotify: true)
+            done.signal()
+        }
+        if done.wait(timeout: .now() + 5.0) == .timedOut {
+            stateLock.lock()
+            let proc = serverProc
+            stateLock.unlock()
+            if let p = proc, p.isRunning { p.terminate() }
         }
     }
 
@@ -406,10 +467,14 @@ final class BeamPixelAudioBridge: @unchecked Sendable {
         proc.standardOutput = FileHandle.nullDevice
         let errPipe = Pipe()
         proc.standardError = errPipe
+        // Drained in the background for the life of the process: a blocking read here would wait for
+        // as long as the server keeps adb shell (and so the pipe) open.
+        let errCollector = PipeCollector(errPipe, maxBytes: 16_384)
 
         do {
             try proc.run()
         } catch {
+            errCollector.stop()
             removeForwardSync(adbPath: adbPath)
             if isCurrentSession(myToken) { clearWantsStreamingAndError("Launch failed: \(error.localizedDescription)") }
             return
@@ -438,7 +503,10 @@ final class BeamPixelAudioBridge: @unchecked Sendable {
         guard connectedFD >= 0, isCurrentSession(myToken) else {
             if connectedFD >= 0 { Darwin.close(connectedFD) }
             if isCurrentSession(myToken) {
-                let errText = String(data: errPipe.fileHandleForReading.availableData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                // A server that exited has written all it will; give the drain a moment to reach EOF.
+                // One that is still running is not waited for: whatever it has said so far is used.
+                if !proc.isRunning { errCollector.waitForEOF(timeout: 0.5) }
+                let errText = errCollector.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 // scrcpy-server aborts when the version argument differs from its own
                 // ("The server version (x) does not match the client (y)").
                 if errText.isEmpty {
@@ -972,20 +1040,25 @@ final class BeamPixelAudioBridge: @unchecked Sendable {
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = pipe
+        // Drained while the child runs (a full pipe would stall it), and never read with a blocking call.
+        let collector = PipeCollector(pipe)
+        let sem = DispatchSemaphore(value: 0)
+        p.terminationHandler = { _ in sem.signal() }
         do {
             try p.run()
         } catch {
+            collector.stop()
             return (-1, error.localizedDescription)
         }
-        let sem = DispatchSemaphore(value: 0)
-        p.terminationHandler = { _ in sem.signal() }
         if sem.wait(timeout: .now() + timeoutSec) == .timedOut {
             p.terminate()
+            collector.stop()
             return (-2, "timed out")
         }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        let out = String(data: data, encoding: .utf8) ?? ""
-        return (p.terminationStatus, out)
+        // The output is complete at EOF. A grandchild that inherited the pipe (adb starting its
+        // server daemon) can keep it open, so this wait is bounded.
+        if !collector.waitForEOF(timeout: 1.0) { collector.stop() }
+        return (p.terminationStatus, collector.text)
     }
 
     // MARK: - State Notifications
