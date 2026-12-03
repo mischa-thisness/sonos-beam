@@ -232,7 +232,7 @@ chmod +x ~/.local/bin/sonos-beam
 cc -O2 macos/cli/spdif_keepalive.c -framework CoreAudio -framework AudioToolbox -framework CoreFoundation -o ~/.local/bin/sonos-spdif-keepalive
 ```
 Copy the CLI again after a `git pull` so it matches the app.
-To launch automatically at login, copy `macos/launchagents/us.thisness.beam.plist` to `~/Library/LaunchAgents/` and run:
+To launch automatically at login, switch on **Launch at Login** in the app's Hardware tab. It registers `Beam.app` as a login item (`SMAppService`); if macOS asks, allow Beam in System Settings → General → Login Items (the app shows a shortcut). A LaunchAgent copied earlier from `macos/launchagents/us.thisness.beam.plist` is renamed to `.plist.disabled` when you flip the switch, so Beam never starts twice. The template stays for manual setups (copy it to `~/Library/LaunchAgents/`, then):
 ```bash
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/us.thisness.beam.plist
 ```

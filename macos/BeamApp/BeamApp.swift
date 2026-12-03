@@ -4,6 +4,7 @@ import CoreAudio
 import Darwin
 import Foundation
 import Network
+import ServiceManagement
 import UniformTypeIdentifiers
 import UserNotifications
 
@@ -1348,22 +1349,51 @@ enum MacAudioHelper {
         }
     }
 
-    static func getLaunchAtLogin() -> Bool {
-        FileManager.default.fileExists(atPath: launchAgentPath)
+    enum LaunchAtLoginState { case enabled, requiresApproval, disabled }
+
+    /// What actually starts Beam at login: the SMAppService login item, or a LaunchAgent copied by hand
+    /// from macos/launchagents (older setups).
+    static func launchAtLoginState() -> LaunchAtLoginState {
+        switch SMAppService.mainApp.status {
+        case .enabled: return .enabled
+        case .requiresApproval: return .requiresApproval
+        default: return FileManager.default.fileExists(atPath: launchAgentPath) ? .enabled : .disabled
+        }
     }
 
-    static func setLaunchAtLogin(_ enabled: Bool) {
-        let disabledPath = launchAgentPath + ".disabled"
-        let fm = FileManager.default
-        if enabled {
-            if !fm.fileExists(atPath: launchAgentPath) && fm.fileExists(atPath: disabledPath) {
-                try? fm.moveItem(atPath: disabledPath, toPath: launchAgentPath)
+    /// Registers or removes Beam.app as a login item. Returns an error message when macOS refuses.
+    /// Either way a hand-copied LaunchAgent is parked as `.disabled`, so Beam never starts twice and
+    /// switching off really switches off.
+    @discardableResult
+    static func setLaunchAtLogin(_ enabled: Bool) -> String? {
+        let service = SMAppService.mainApp
+        do {
+            if enabled {
+                if service.status != .enabled && service.status != .requiresApproval {
+                    try service.register()
+                }
+            } else if service.status == .enabled || service.status == .requiresApproval {
+                try service.unregister()
             }
-        } else {
-            if fm.fileExists(atPath: launchAgentPath) {
-                try? fm.moveItem(atPath: launchAgentPath, toPath: disabledPath)
-            }
+        } catch {
+            // Keep a working legacy LaunchAgent when the login item could not be registered.
+            if !enabled { parkLegacyLaunchAgent() }
+            return error.localizedDescription
         }
+        parkLegacyLaunchAgent()
+        return nil
+    }
+
+    private static func parkLegacyLaunchAgent() {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: launchAgentPath) else { return }
+        let parked = launchAgentPath + ".disabled"
+        try? fm.removeItem(atPath: parked)
+        try? fm.moveItem(atPath: launchAgentPath, toPath: parked)
+    }
+
+    static func openLoginItemsSettings() {
+        SMAppService.openSystemSettingsLoginItems()
     }
 
     static func inspect() -> MacAudioState {
@@ -1608,6 +1638,8 @@ final class BeamViewModel: ObservableObject {
     /// True while "Capture Volume Keys" is on but macOS has not granted Beam.app Accessibility access.
     @Published var volumeKeysNeedAccess: Bool = false
     @Published var launchAtLogin: Bool = false
+    /// Non-empty when Launch at Login needs the user (approval in System Settings, or a refusal from macOS).
+    @Published var launchAtLoginNote: String = ""
     @Published var agentMcpEnabled: Bool = true
     @Published var agentMaxVolume: Double = 50
     @Published var copyMcpButtonText: String = "Copy MCP Config"
@@ -1724,7 +1756,9 @@ final class BeamViewModel: ObservableObject {
         self.autoReturnToOptical = (cfg["auto_return_optical"] as? Bool) ?? true
         self.autoPullHeadphones = (cfg["link_auto_pull_headphones"] as? Bool) ?? false
         self.autoPixelOnHeadphones = (cfg["pixel_auto_on_headphones"] as? Bool) ?? false
-        self.launchAtLogin = MacAudioHelper.getLaunchAtLogin()
+        let loginState = MacAudioHelper.launchAtLoginState()
+        self.launchAtLogin = loginState != .disabled
+        self.launchAtLoginNote = loginState == .requiresApproval ? Self.loginApprovalNote : ""
         self.agentMcpEnabled = BeamAgentServer.isAgentMcpEnabled(cfg: cfg)
         self.agentMaxVolume = Double(BeamAgentServer.agentMaxVolume(cfg: cfg))
         self.configProblem = BeamConfigStore.problem ?? ""
@@ -2009,6 +2043,7 @@ final class BeamViewModel: ObservableObject {
         meterTimer?.invalidate()
         meterTimer = nil
         if open {
+            reloadLaunchAtLogin()
             self.link = self.linkEngine.snapshot()
             self.pixelAudio = self.pixelAudioBridge.snapshot()
             meterTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
@@ -2688,9 +2723,28 @@ final class BeamViewModel: ObservableObject {
         MacAudioHelper.updateConfig { cfg in cfg["auto_return_optical"] = on }
     }
 
+    nonisolated static let loginApprovalNote = "Allow Beam in Login Items to start it at login"
+
     func setLaunchAtLogin(_ on: Bool) {
-        launchAtLogin = on
-        MacAudioHelper.setLaunchAtLogin(on)
+        let error = MacAudioHelper.setLaunchAtLogin(on)
+        reloadLaunchAtLogin()
+        if let error = error {
+            setLaunchAtLoginNote("Launch at Login: \(error)")
+        }
+    }
+
+    /// Re-reads the real login-item state, e.g. after the user approved Beam in System Settings.
+    func reloadLaunchAtLogin() {
+        let state = MacAudioHelper.launchAtLoginState()
+        let on = state != .disabled
+        if launchAtLogin != on { launchAtLogin = on }
+        setLaunchAtLoginNote(state == .requiresApproval ? Self.loginApprovalNote : "")
+    }
+
+    private func setLaunchAtLoginNote(_ note: String) {
+        guard note != launchAtLoginNote else { return }
+        launchAtLoginNote = note
+        onLayoutSizeChanged?()
     }
 
     func commitManualIp() {
@@ -4442,6 +4496,9 @@ struct BeamControlCenterView: View {
                 }
                 switchRow("Auto-Mute on Mac Sleep", icon: "moon.zzz.fill", isOn: Binding(get: { vm.autoMuteOnSleep }, set: { vm.setAutoMuteOnSleep($0) }))
                 switchRow("Launch at Login", icon: "power", isOn: Binding(get: { vm.launchAtLogin }, set: { vm.setLaunchAtLogin($0) }))
+                if !vm.launchAtLoginNote.isEmpty {
+                    settingHint(vm.launchAtLoginNote, action: "Login Items") { MacAudioHelper.openLoginItemsSettings() }
+                }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)

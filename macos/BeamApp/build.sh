@@ -21,7 +21,7 @@ swiftc -O -whole-module-optimization \
   -sdk "$SDK_PATH" \
   -framework AppKit -framework SwiftUI -framework Combine -framework Foundation \
   -framework CoreAudio -framework AudioToolbox -framework UniformTypeIdentifiers -framework Network \
-  -framework UserNotifications \
+  -framework UserNotifications -framework ServiceManagement \
   "${DIR}/BeamConfigStore.swift" \
   "${DIR}/SonosDiscovery.swift" \
   "${DIR}/OpticalKeepAlive.swift" \
