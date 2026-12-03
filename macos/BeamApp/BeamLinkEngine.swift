@@ -1,12 +1,16 @@
 import AudioToolbox
 import CoreAudio
+import CryptoKit
 import Darwin
 import Foundation
 
 // MARK: - BeamLink Symmetrical Low-Latency UDP PCM Audio Bridge (macOS CoreAudio)
-// Wire Protocol v1 (identical on macOS Beam.app & Windows BeamWin):
-//   UDP :18422  Audio: 16-byte header ["BLNK"(4), ver=1(1), flags=0(1), frames(u16LE), seq(u32LE), sr(u32LE)] + interleaved int16 LE stereo
-//   UDP :18423  Control/Heartbeat JSON (1 Hz RTT probing across Direct Ethernet > LAN Wi-Fi > Tailscale + remote role swap)
+// Wire Protocol v2 (identical on macOS Beam.app, Windows BeamWin and BeamPixel):
+//   every datagram is AES-256-GCM sealed under the shared link_key (layout at BeamLinkWire below)
+//   UDP :18422  Audio "BLNK": interleaved int16 LE stereo 48 kHz (flags 0 desktop peer, 1 Android Direct UDP)
+//   UDP :18423  Control "BLNC": heartbeat JSON (1 Hz RTT probing across Direct Ethernet > LAN Wi-Fi > Tailscale + remote role swap)
+// Legacy unauthenticated v1 (16-byte "BLNK" ver=1 header, plain JSON control) is spoken only when
+// link_key is empty and the user set link_allow_unauthenticated.
 
 enum BeamLinkMode: String, CaseIterable {
     case auto = "auto"
@@ -390,7 +394,19 @@ final class BeamLinkEngine: @unchecked Sendable {
     private var directPixelUdpSourceIp: String = ""
     private var directPixelUdpPacketsRx: UInt64 = 0
     private var directPixelUdpActiveFlag: Bool = false
-    private var allowedPixelIPs: Set<String> = ["127.0.0.1"]
+    private var allowedPixelIPs: Set<String> = []
+
+    // BeamLink v2 security: datagrams are sealed with the pairing key (link_key). Without a key
+    // BeamLink UDP stays silent unless the user opted into legacy v1 (link_allow_unauthenticated).
+    private var codec: BeamLinkCodec?
+    private var legacyV1 = false
+    private var linkKeyProblem = ""
+    private let audioSender = BeamLinkSender()
+    private let ctrlSender = BeamLinkSender()
+    private let peerAudioReplay = BeamLinkReplayWindow()
+    private let pixelAudioReplay = BeamLinkReplayWindow()
+    private let ctrlReplay = BeamLinkReplayWindow()
+    private var linkUdpEnabled: Bool { codec != nil || legacyV1 }
     private var outAU: AudioUnit?
     private var inAU: AudioUnit?
     private var activeOutDeviceId: AudioDeviceID = 0
@@ -462,11 +478,24 @@ final class BeamLinkEngine: @unchecked Sendable {
         }
         cachedBlackHoleReady = Self.findDevice(matching: "blackhole", isInput: true) != nil
         refreshAllowedPixelIPs(cfg: cfg)
+
+        let rawKey = (cfg["link_key"] as? String) ?? ""
+        if let key = BeamLinkWire.deriveKey(rawKey) {
+            codec = BeamLinkCodec(key: key)
+        } else if !rawKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            linkKeyProblem = "BeamLink off · link_key needs \(BeamLinkWire.minKeyChars)+ characters"
+        } else if (cfg["link_allow_unauthenticated"] as? Bool) ?? false {
+            legacyV1 = true
+        } else {
+            linkKeyProblem = "BeamLink off · set link_key (same on both computers)"
+        }
     }
 
     func refreshAllowedPixelIPs(cfg: [String: Any]? = nil) {
         let config = cfg ?? MacAudioHelper.loadConfig()
-        var ips: Set<String> = ["127.0.0.1"]
+        // No implicit 127.0.0.1: Direct UDP comes from the phone's own address, and the adb bridge
+        // hands its PCM to the mixer in-process (pushPixelPCM), not over UDP.
+        var ips: Set<String> = []
         if let lan = config["pixel_lan_ip"] as? String, !lan.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             ips.insert(lan.trimmingCharacters(in: .whitespacesAndNewlines))
         }
@@ -850,6 +879,7 @@ final class BeamLinkEngine: @unchecked Sendable {
             "pixel_direct_udp_active": pxUdp.active,
             "pixel_direct_udp_ip": pxUdp.sourceIp,
             "pixel_direct_udp_packets": pxUdp.packetsRx,
+            "link_protocol": codec != nil ? "v2-aes-gcm" : (legacyV1 ? "v1-unauthenticated" : "off"),
             "status_detail": s.statusDetail,
         ]
         return (try? JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys])) ?? Data("{}".utf8)
@@ -975,6 +1005,7 @@ final class BeamLinkEngine: @unchecked Sendable {
     /// Status text for the idle role. Caller holds stateLock.
     private func idleStatusLocked(mode m: BeamLinkMode, peerWantsAudio: Bool) -> String {
         if m == .off { return "Disabled" }
+        if !linkUdpEnabled { return linkKeyProblem }
         if m == .client { return "Waiting for \(remotePeerName)…" }
         if peerWantsAudio && !allowRemoteCapture { return "\(remotePeerName) is Primary · choose Secondary to send audio" }
         return "Waiting for peer / USB SPDIF"
@@ -1443,7 +1474,7 @@ final class BeamLinkEngine: @unchecked Sendable {
     }
 
     private func sendAudioPacket(frames: Int) {
-        guard audioSock >= 0 else { return }
+        guard audioSock >= 0, linkUdpEnabled else { return }
         var addr = sockaddr_in()
         os_unfair_lock_lock(&txAddrLock)
         let ok = txAddrValid
@@ -1481,10 +1512,23 @@ final class BeamLinkEngine: @unchecked Sendable {
             }
         }
 
-        _ = txPacketBuf.withUnsafeBytes { raw in
-            withUnsafePointer(to: &addr) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                    Darwin.sendto(audioSock, raw.baseAddress, totalBytes, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+        if let codec = codec {
+            let pcm = Data(txPacketBuf[16..<totalBytes])
+            guard let sealed = codec.seal(magic: BeamLinkWire.audioMagic, flags: 0, frames: UInt16(frames), sender: audioSender,
+                                          plaintext: pcm, unixSeconds: BeamLinkWire.nowUnixSeconds()) else { return }
+            _ = sealed.withUnsafeBytes { raw in
+                withUnsafePointer(to: &addr) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        Darwin.sendto(audioSock, raw.baseAddress, sealed.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+            }
+        } else {
+            _ = txPacketBuf.withUnsafeBytes { raw in
+                withUnsafePointer(to: &addr) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        Darwin.sendto(audioSock, raw.baseAddress, totalBytes, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
                 }
             }
         }
@@ -1573,10 +1617,19 @@ final class BeamLinkEngine: @unchecked Sendable {
         }
     }
 
-    private func isAllowedPeerIP(_ ip: String) -> Bool {
-        if ip == "127.0.0.1" {
-            return true
+    /// Sends one control message: sealed (v2) with a fresh nonce per datagram, or plain JSON in legacy v1.
+    private func sendCtrl(_ json: Data, ip: String) {
+        if let codec = codec {
+            guard let sealed = codec.seal(magic: BeamLinkWire.controlMagic, flags: 0, frames: 0, sender: ctrlSender,
+                                          plaintext: json, unixSeconds: BeamLinkWire.nowUnixSeconds()) else { return }
+            sendUDP(ctrlSock, data: sealed, ip: ip, port: Self.ctrlPort)
+        } else if legacyV1 {
+            sendUDP(ctrlSock, data: json, ip: ip, port: Self.ctrlPort)
         }
+    }
+
+    private func isAllowedPeerIP(_ ip: String) -> Bool {
+        // No implicit 127.0.0.1: every peer, local test setups included, is listed in link_peer_ips.
         stateLock.lock()
         let allowed = candidateIps.contains { $0.ip == ip }
         stateLock.unlock()
@@ -1596,18 +1649,38 @@ final class BeamLinkEngine: @unchecked Sendable {
                 }
             }
             if n < 20 { continue }
-            guard buf[0] == 0x42 && buf[1] == 0x4C && buf[2] == 0x4E && buf[3] == 0x4B && buf[4] == 1 else { continue }
+            guard buf[0] == 0x42 && buf[1] == 0x4C && buf[2] == 0x4E && buf[3] == 0x4B else { continue }
             let flags = buf[5]
-            let frames = Int(UInt16(buf[6]) | (UInt16(buf[7]) << 8))
-            if frames <= 0 || 16 + frames * 4 > n { continue }
 
             var sinAddr = src.sin_addr
             inet_ntop(AF_INET, &sinAddr, &ipBuf, socklen_t(INET_ADDRSTRLEN))
             let srcIp = String(cString: ipBuf)
+            // Cheap source filter first (the header is cleartext), then authentication.
+            guard flags == 1 ? isAllowedPixelIP(srcIp) : isAllowedPeerIP(srcIp) else { continue }
+
+            let frames: Int
+            let pcm: [UInt8]
+            if let codec = codec {
+                let nowSec = BeamLinkWire.nowUnixSeconds()
+                guard let opened = buf.withUnsafeBytes({ raw in
+                    codec.open(magic: BeamLinkWire.audioMagic, datagram: UnsafeRawBufferPointer(rebasing: raw[0..<n]), now: nowSec)
+                }) else { continue }
+                frames = Int(opened.header.frames)
+                guard frames > 0, frames * 4 == opened.header.payloadLength else { continue }
+                let window = flags == 1 ? pixelAudioReplay : peerAudioReplay
+                guard window.accept(opened.header, now: nowSec) else { continue }
+                pcm = [UInt8](opened.plaintext)
+            } else if legacyV1 {
+                guard buf[4] == 1 else { continue }
+                frames = Int(UInt16(buf[6]) | (UInt16(buf[7]) << 8))
+                if frames <= 0 || 16 + frames * 4 > n { continue }
+                pcm = Array(buf[16..<(16 + frames * 4)])
+            } else {
+                continue
+            }
 
             // flags == 1: Direct Pixel UDP stream (BeamPixel Android app -> pixelRing, zero ADB required)
             if flags == 1 {
-                guard isAllowedPixelIP(srcIp) else { continue }
                 let now = Date()
                 var becameActive = false
                 var needHostStart = false
@@ -1630,8 +1703,8 @@ final class BeamLinkEngine: @unchecked Sendable {
                 } else if needClientStart {
                     ensureClientCaptureActive()
                 }
-                buf.withUnsafeBytes { raw in
-                    let pcmPtr = raw.baseAddress!.advanced(by: 16).assumingMemoryBound(to: Int16.self)
+                pcm.withUnsafeBytes { raw in
+                    let pcmPtr = raw.baseAddress!.assumingMemoryBound(to: Int16.self)
                     pixelRing.pushInt16Stereo(pcmPtr, frameCount: frames)
                 }
                 if becameActive {
@@ -1644,7 +1717,6 @@ final class BeamLinkEngine: @unchecked Sendable {
             }
 
             // flags == 0: Symmetrical Peer PC BeamLink UDP audio
-            guard isAllowedPeerIP(srcIp) else { continue }
             if activeRole == .host {
                 stateLock.lock()
                 lastAudioRxTime = Date()
@@ -1653,8 +1725,8 @@ final class BeamLinkEngine: @unchecked Sendable {
                 if needStart {
                     ensureHostReceiverActive()
                 }
-                buf.withUnsafeBytes { raw in
-                    let pcmPtr = raw.baseAddress!.advanced(by: 16).assumingMemoryBound(to: Int16.self)
+                pcm.withUnsafeBytes { raw in
+                    let pcmPtr = raw.baseAddress!.assumingMemoryBound(to: Int16.self)
                     ring.pushInt16Stereo(pcmPtr, frameCount: frames)
                 }
                 packetsRx &+= 1
@@ -1680,7 +1752,19 @@ final class BeamLinkEngine: @unchecked Sendable {
             let srcIp = String(cString: ipBuf)
             guard isAllowedPeerIP(srcIp) else { continue }
 
-            let data = Data(buf[0..<n])
+            let data: Data
+            if let codec = codec {
+                let nowSec = BeamLinkWire.nowUnixSeconds()
+                guard let opened = buf.withUnsafeBytes({ raw in
+                    codec.open(magic: BeamLinkWire.controlMagic, datagram: UnsafeRawBufferPointer(rebasing: raw[0..<n]), now: nowSec)
+                }) else { continue }
+                guard ctrlReplay.accept(opened.header, now: nowSec) else { continue }
+                data = opened.plaintext
+            } else if legacyV1 {
+                data = Data(buf[0..<n])
+            } else {
+                continue
+            }
             guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let kind = json["t"] as? String else { continue }
 
@@ -1716,7 +1800,7 @@ final class BeamLinkEngine: @unchecked Sendable {
                     "echo_ts": ts,
                 ]
                 if let pdata = try? JSONSerialization.data(withJSONObject: pong) {
-                    sendUDP(ctrlSock, data: pdata, ip: srcIp, port: Self.ctrlPort)
+                    sendCtrl(pdata, ip: srcIp)
                 }
                 evaluateRole()
             } else if kind == "pong" {
@@ -1784,7 +1868,7 @@ final class BeamLinkEngine: @unchecked Sendable {
         var targets = Set(candidateIps.map { $0.ip })
         if !activeRouteIp.isEmpty { targets.insert(activeRouteIp) }
         stateLock.unlock()
-        for ip in targets { sendUDP(ctrlSock, data: data, ip: ip, port: Self.ctrlPort) }
+        for ip in targets { sendCtrl(data, ip: ip) }
     }
 
     private func heartbeatLoop() {
@@ -1814,9 +1898,9 @@ final class BeamLinkEngine: @unchecked Sendable {
             pickBestRouteLocked(now: now)
             stateLock.unlock()
 
-            if let data = try? JSONSerialization.data(withJSONObject: hb) {
+            if linkUdpEnabled, let data = try? JSONSerialization.data(withJSONObject: hb) {
                 for ip in cands {
-                    sendUDP(ctrlSock, data: data, ip: ip, port: Self.ctrlPort)
+                    sendCtrl(data, ip: ip)
                 }
             }
             if directUdpExpired {
@@ -1909,5 +1993,182 @@ final class BeamLinkEngine: @unchecked Sendable {
         p.standardError = Pipe()
         try? p.run()
         p.waitUntilExit()
+    }
+}
+
+// MARK: - BeamLink v2 Crypto (byte-for-byte the same as windows/BeamWin/Services/BeamLinkCrypto.cs)
+//
+//   0..3    magic    "BLNK" audio (:18422) | "BLNC" control (:18423)
+//   4       version  2
+//   5       flags    audio: 0 desktop peer, 1 Android Direct UDP; control: 0
+//   6..7    frames   u16 LE, PCM frames in the payload (control: 0)
+//   8..19   nonce    sender id (8 random bytes, new each time a sender starts) + counter u32 LE
+//   20..23  time     u32 LE, sender clock in Unix seconds
+//   24..    payload  AES-256-GCM ciphertext (audio: frames * 4 bytes int16 LE stereo; control: UTF-8 JSON)
+//   last 16 tag      GCM tag; bytes 0..23 are the associated data
+//
+//   key = HMAC-SHA256(key: UTF-8(link_key trimmed), message: "BeamLink v2 AES-256-GCM")
+
+enum BeamLinkWire {
+    static let version: UInt8 = 2
+    static let headerBytes = 24
+    static let tagBytes = 16
+    static let overhead = 40
+    static let minKeyChars = 16
+    static let maxClockSkewSeconds: Int64 = 300
+    static let audioMagic: [UInt8] = [0x42, 0x4C, 0x4E, 0x4B] // "BLNK"
+    static let controlMagic: [UInt8] = [0x42, 0x4C, 0x4E, 0x43] // "BLNC"
+
+    /// AES-256 key for a pairing key, or nil when it is missing or shorter than minKeyChars.
+    static func deriveKey(_ linkKey: String?) -> SymmetricKey? {
+        let trimmed = (linkKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.utf16.count >= minKeyChars else { return nil }
+        let mac = HMAC<SHA256>.authenticationCode(
+            for: Data("BeamLink v2 AES-256-GCM".utf8),
+            using: SymmetricKey(data: Data(trimmed.utf8))
+        )
+        return SymmetricKey(data: Data(mac))
+    }
+
+    static func nowUnixSeconds() -> Int64 { Int64(Date().timeIntervalSince1970) }
+
+    static func readLE(_ b: UnsafeRawBufferPointer, _ offset: Int, _ count: Int) -> UInt64 {
+        var v: UInt64 = 0
+        for i in 0..<count { v |= UInt64(b[offset + i]) << (8 * UInt64(i)) }
+        return v
+    }
+
+    static func writeLE(_ b: inout [UInt8], _ offset: Int, _ value: UInt64, _ count: Int) {
+        for i in 0..<count { b[offset + i] = UInt8(truncatingIfNeeded: value >> (8 * UInt64(i))) }
+    }
+}
+
+struct BeamLinkHeader {
+    let flags: UInt8
+    let frames: UInt16
+    let senderId: UInt64
+    let counter: UInt32
+    let unixSeconds: UInt32
+    let payloadLength: Int
+}
+
+/// Nonce source of one sending socket: random sender id plus a counter that never repeats.
+final class BeamLinkSender: @unchecked Sendable {
+    private let lock = NSLock()
+    private var senderId: UInt64 = UInt64.random(in: UInt64.min...UInt64.max)
+    private var counter: UInt32 = 0
+
+    func nextNonce() -> (senderId: UInt64, counter: UInt32) {
+        lock.lock()
+        defer { lock.unlock() }
+        if counter == UInt32.max {
+            senderId = UInt64.random(in: UInt64.min...UInt64.max)
+            counter = 0
+        }
+        let c = counter
+        counter += 1
+        return (senderId, c)
+    }
+}
+
+/// Seals and opens BeamLink v2 datagrams. Thread-safe (CryptoKit calls are stateless).
+final class BeamLinkCodec: @unchecked Sendable {
+    private let key: SymmetricKey
+
+    init(key: SymmetricKey) {
+        self.key = key
+    }
+
+    func seal(magic: [UInt8], flags: UInt8, frames: UInt16, sender: BeamLinkSender, plaintext: Data, unixSeconds: Int64) -> Data? {
+        var header = [UInt8](repeating: 0, count: BeamLinkWire.headerBytes)
+        for i in 0..<4 { header[i] = magic[i] }
+        header[4] = BeamLinkWire.version
+        header[5] = flags
+        BeamLinkWire.writeLE(&header, 6, UInt64(frames), 2)
+        let n = sender.nextNonce()
+        BeamLinkWire.writeLE(&header, 8, n.senderId, 8)
+        BeamLinkWire.writeLE(&header, 16, UInt64(n.counter), 4)
+        BeamLinkWire.writeLE(&header, 20, UInt64(truncatingIfNeeded: unixSeconds), 4)
+        guard let nonce = try? AES.GCM.Nonce(data: Data(header[8..<20])),
+              let box = try? AES.GCM.seal(plaintext, using: key, nonce: nonce, authenticating: Data(header)) else {
+            return nil
+        }
+        var out = Data(header)
+        out.append(box.ciphertext)
+        out.append(box.tag)
+        return out
+    }
+
+    /// Authenticates and decrypts a datagram. nil for a wrong magic or version, a timestamp more
+    /// than maxClockSkewSeconds from now, or a failed tag.
+    func open(magic: [UInt8], datagram: UnsafeRawBufferPointer, now: Int64) -> (header: BeamLinkHeader, plaintext: Data)? {
+        let n = datagram.count
+        guard n >= BeamLinkWire.overhead else { return nil }
+        for i in 0..<4 where datagram[i] != magic[i] { return nil }
+        guard datagram[4] == BeamLinkWire.version else { return nil }
+        let ts = UInt32(BeamLinkWire.readLE(datagram, 20, 4))
+        guard abs(now - Int64(ts)) <= BeamLinkWire.maxClockSkewSeconds else { return nil }
+        let len = n - BeamLinkWire.overhead
+        let headerData = Data(datagram[0..<BeamLinkWire.headerBytes])
+        guard let nonce = try? AES.GCM.Nonce(data: Data(datagram[8..<20])),
+              let box = try? AES.GCM.SealedBox(
+                nonce: nonce,
+                ciphertext: Data(datagram[BeamLinkWire.headerBytes..<(BeamLinkWire.headerBytes + len)]),
+                tag: Data(datagram[(BeamLinkWire.headerBytes + len)..<n])
+              ),
+              let plain = try? AES.GCM.open(box, using: key, authenticating: headerData) else {
+            return nil
+        }
+        let header = BeamLinkHeader(
+            flags: datagram[5],
+            frames: UInt16(BeamLinkWire.readLE(datagram, 6, 2)),
+            senderId: BeamLinkWire.readLE(datagram, 8, 8),
+            counter: UInt32(BeamLinkWire.readLE(datagram, 16, 4)),
+            unixSeconds: ts,
+            payloadLength: len
+        )
+        return (header, plain)
+    }
+}
+
+/// Replay filter for one authenticated stream (peer audio, phone audio or control): a 64-counter
+/// sliding window per sender id; a new sender id (restart) is accepted only with a newer timestamp
+/// than the current one, or after the current one has been silent longer than the clock-skew window.
+/// Not thread-safe: each receive loop owns its windows.
+final class BeamLinkReplayWindow {
+    private var has = false
+    private var senderId: UInt64 = 0
+    private var highest: UInt32 = 0
+    private var seen: UInt64 = 0 // bit i set: counter (highest - i) was accepted
+    private var lastTs: UInt32 = 0
+    private var lastAcceptLocal: Int64 = 0
+
+    func accept(_ h: BeamLinkHeader, now: Int64) -> Bool {
+        if !has || h.senderId != senderId {
+            if has && h.unixSeconds <= lastTs && now - lastAcceptLocal <= BeamLinkWire.maxClockSkewSeconds {
+                return false
+            }
+            has = true
+            senderId = h.senderId
+            highest = h.counter
+            seen = 1
+            lastTs = h.unixSeconds
+            lastAcceptLocal = now
+            return true
+        }
+        if h.counter > highest {
+            let shift = h.counter - highest
+            seen = shift >= 64 ? 1 : ((seen << UInt64(shift)) | 1)
+            highest = h.counter
+        } else {
+            let back = highest - h.counter
+            if back >= 64 { return false }
+            let bit: UInt64 = 1 << UInt64(back)
+            if seen & bit != 0 { return false }
+            seen |= bit
+        }
+        if h.unixSeconds > lastTs { lastTs = h.unixSeconds }
+        lastAcceptLocal = now
+        return true
     }
 }

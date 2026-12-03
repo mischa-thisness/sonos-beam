@@ -259,7 +259,7 @@ class MainActivity : AppCompatActivity() {
         txtModeHint.text = if (isHost) {
             "Host Bridge triggers Mac / Windows scrcpy raw PCM: zero popups, mutes phone speaker, captures all apps."
         } else {
-            "Direct UDP streams 48 kHz BLNK packets straight from Android to UDP :18422 — works even when Wireless ADB is off."
+            "Direct UDP streams encrypted 48 kHz BLNK packets (BeamLink pairing key in Settings) straight from Android to UDP :18422 — works even when Wireless ADB is off."
         }
 
         val forceBeam = BeamPrefs.getRouteToBeamOnStart(applicationContext)
@@ -395,6 +395,7 @@ class MainActivity : AppCompatActivity() {
         val edWinTs = view.findViewById<EditText>(R.id.edit_win_ts)
         val edToken = view.findViewById<EditText>(R.id.edit_token)
         val cbTokenOverLan = view.findViewById<CheckBox>(R.id.check_token_over_lan)
+        val edLinkKey = view.findViewById<EditText>(R.id.edit_link_key)
 
         edSonos.setText(BeamPrefs.getSonosIp(this))
         edPref.setText(BeamPrefs.getPreferredHost(this))
@@ -404,6 +405,7 @@ class MainActivity : AppCompatActivity() {
         edWinTs.setText(BeamPrefs.getWinTsIp(this))
         edToken.setText(BeamPrefs.getControlToken(this))
         cbTokenOverLan.isChecked = BeamPrefs.getTokenOverLan(this)
+        edLinkKey.setText(BeamPrefs.getLinkKey(this))
 
         AlertDialog.Builder(this)
             .setTitle("Beam Host & Network Settings")
@@ -418,7 +420,8 @@ class MainActivity : AppCompatActivity() {
                     winLan = edWinLan.text.toString(),
                     winTs = edWinTs.text.toString(),
                     token = edToken.text.toString(),
-                    tokenOverLan = cbTokenOverLan.isChecked
+                    tokenOverLan = cbTokenOverLan.isChecked,
+                    linkKey = edLinkKey.text.toString()
                 )
                 scope.launch { BeamController.refreshAll(applicationContext) }
             }

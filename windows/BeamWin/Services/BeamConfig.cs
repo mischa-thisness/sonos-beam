@@ -65,6 +65,12 @@ public sealed class BeamConfigData
     [JsonPropertyName("link_allow_remote_capture")]
     public bool LinkAllowRemoteCapture { get; set; } = false;
 
+    [JsonPropertyName("link_key")]
+    public string LinkKey { get; set; } = "";
+
+    [JsonPropertyName("link_allow_unauthenticated")]
+    public bool LinkAllowUnauthenticated { get; set; } = false;
+
     [JsonPropertyName("pixel_gain")]
     public double PixelGain { get; set; } = 1.0;
 

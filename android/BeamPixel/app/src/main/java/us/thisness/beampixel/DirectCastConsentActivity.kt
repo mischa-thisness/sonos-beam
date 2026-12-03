@@ -68,6 +68,13 @@ class DirectCastConsentActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (!BeamPrefs.hasUsableLinkKey(applicationContext)) {
+            // BeamLink v2: Direct UDP packets are encrypted with the pairing key, so ask for it
+            // before Android's capture consent instead of streaming something the desktop drops.
+            Toast.makeText(this, "Set the BeamLink pairing key (link_key) in Settings first", Toast.LENGTH_LONG).show()
+            finish()
+            return
+        }
         val passedIp = intent?.getStringExtra(EXTRA_TARGET_IP).orEmpty()
         val passedHost = intent?.getStringExtra(EXTRA_TARGET_HOST).orEmpty()
 

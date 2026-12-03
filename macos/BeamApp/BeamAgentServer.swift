@@ -1394,7 +1394,7 @@ final class BeamAgentServer: @unchecked Sendable {
 
     private func buildSanitizedConfig() -> [String: Any] {
         var cfg = MacAudioHelper.loadConfig()
-        for secretKey in ["pixel_control_token", "agent_remote_token"] {
+        for secretKey in ["pixel_control_token", "agent_remote_token", "link_key"] {
             if let s = cfg[secretKey] as? String, !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 cfg[secretKey] = "***REDACTED***"
             }

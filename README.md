@@ -263,7 +263,7 @@ Both `Beam.app` and `BeamWin` share the exact same config schema at `~/.config/s
 1. **Single-PC Sonos Control (Zero Config):** On first launch with an empty `beam_ip`, both apps automatically discover your Sonos Beam on the local LAN via SSDP + TCP `:1400` scan and save `beam_ip`, `beam_rincon`, `beam_room`, and `beam_model`. You can also click the IP subtitle in the header (or run `--set-ip <ip>`) to pin an IP manually.
    Once `beam_rincon` is set, automatic rediscovery (speaker offline, Rescan, `sonos-beam discover`, `beam_discover` without `pin`) only follows that same speaker to a new IP; it never switches to another Sonos room that happens to answer while the Beam is unplugged. To switch speakers, pin an IP, run `sonos-beam discover --pin`, or call `beam_discover` with `pin: true` (`pin: false` / `discover --list` only lists).
    While the speaker is offline, automatic retries use SSDP only and back off (BeamWin: 20 s, 1 min, 5 min, then every 15 min; Beam.app: 15 s doubling up to 10 min); a network change or the speaker coming back resets the backoff. The TCP `:1400` subnet sweep runs only on an explicit Rescan or on first launch with no speaker configured.
-2. **Dual-PC BeamLink Setup:** Add the other computer's IP address(es) on both machines:
+2. **Dual-PC BeamLink Setup:** Add the other computer's IP address(es) and the same pairing key on both machines:
    ```json
    {
      "link_local_name": "Studio-Mac",
@@ -271,9 +271,11 @@ Both `Beam.app` and `BeamWin` share the exact same config schema at `~/.config/s
      "link_peer_ips": [
        "192.168.1.20",
        "100.64.0.20"
-     ]
+     ],
+     "link_key": "<64 random hex characters, identical on both computers and in BeamPixel>"
    }
    ```
+   Generate the key once (for example `python3 -c "import secrets; print(secrets.token_hex(32))"`), paste it into `config.json` on both computers and into **BeamLink pairing key** in BeamPixel's Settings (needed for Direct UDP), then restart the apps. All BeamLink UDP traffic is encrypted and authenticated with it (AES-256-GCM, protocol v2); without a key BeamLink UDP stays off. **Upgrading from an older build:** v2 does not talk to v1, so update both computers and the phone together; `"link_allow_unauthenticated": true` (only while `link_key` is empty) keeps the old unencrypted protocol running as a temporary bridge.
    BeamLink probes all IPs in `link_peer_ips` (plus `link_peer_ip` if set), automatically selects the lowest-RTT route, and restricts inbound `UDP :18422` / `:18423` strictly to those allowlisted peer IPs.
    Secondary (client) streams **everything the computer plays** to the peer (on Windows the default output is switched to VB-Cable or captured by loopback; on macOS whatever plays to BlackHole). By default only you start it, by choosing **Secondary** in the app, the CLI or Raycast: `Auto` mode no longer follows a peer that has the Beam into Secondary, a peer's **Swap Roles** / `set_mode client` request is refused (the status line says the peer asked), and agents get `capture_needs_user`. Set `"link_allow_remote_capture": true` to restore the old hands-free behaviour. Every start of Secondary shows a notification, and the tray / menu bar tooltip reads `Sending … audio → <peer>` while it lasts.
 3. **Android / Pixel Bridge Setup:**
@@ -301,9 +303,9 @@ Both `Beam.app` and `BeamWin` share the exact same config schema at `~/.config/s
 ## Security Model
 
 - **Zero Cloud:** All Sonos UPnP, BeamLink UDP, Android bridge, and MCP/REST/SSE traffic stays strictly on your local network (or private Tailscale mesh).
-- **Strict IP Allowlists:** `UDP :18422` (audio) and `UDP :18423` (control) drop packets from any IP not in your configured `link_peer_ips` / `pixel_allowed_ips`.
+- **Encrypted BeamLink + IP Allowlists:** `UDP :18422` (audio) and `UDP :18423` (control) are AES-256-GCM encrypted and authenticated with your `link_key` pairing key (replays and stale packets are dropped), and packets from any IP not in your configured `link_peer_ips` / `pixel_allowed_ips` are dropped before that.
 - **Browser CSRF / DNS-Rebinding Defense:** All control endpoints on `TCP :18420` reject any request carrying a browser `Origin:` header (`403`) and return `Cache-Control: no-store`. State-changing routes accept `POST` only, every request must carry a `Host:` naming this machine (no DNS rebinding), and browser `Sec-Fetch-Site: cross-site` requests are refused. BeamLink role-control routes are loopback-only (`127.0.0.1`), MCP/REST routes require loopback or a constant-time `Authorization: Bearer <agent_remote_token>`, and Android remote control requires either an allowlisted IP or a constant-time `X-Beam-Token` match.
-- **Secret Redaction & Agent Volume Cap:** `beam://config` and `GET /api/v1/config` automatically redact `agent_remote_token` and `pixel_control_token`, and `agent_max_volume` protects against runaway volume commands.
+- **Secret Redaction & Agent Volume Cap:** `beam://config` and `GET /api/v1/config` automatically redact `agent_remote_token`, `pixel_control_token` and `link_key`, and `agent_max_volume` protects against runaway volume commands.
 
 ---
 

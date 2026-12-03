@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using NAudio.CoreAudioApi;
@@ -11,9 +12,12 @@ using NAudio.Wave;
 namespace BeamWin.Services;
 
 // Symmetrical Low-Latency UDP PCM Audio Bridge (Windows WASAPI)
-// Exact 1:1 Wire Protocol v1 parity with macOS Beam.app (BeamLinkEngine.swift):
-//   UDP :18422 Audio: 16-byte header ["BLNK"(4), ver=1(1), flags=0(1), frames(u16LE), seq(u32LE), sr(u32LE)] + interleaved int16 LE stereo
-//   UDP :18423 Control/Heartbeat JSON (1 Hz RTT probing across Direct Ethernet > LAN Wi-Fi > Tailscale + remote role swap)
+// Exact 1:1 Wire Protocol v2 parity with macOS Beam.app (BeamLinkEngine.swift) and BeamPixel:
+//   every datagram is AES-256-GCM sealed under the shared link_key (layout in BeamLinkCrypto.cs)
+//   UDP :18422 Audio "BLNK": interleaved int16 LE stereo 48 kHz (flags 0 desktop peer, 1 Android Direct UDP)
+//   UDP :18423 Control "BLNC": heartbeat JSON (1 Hz RTT probing across Direct Ethernet > LAN Wi-Fi > Tailscale + remote role swap)
+// Legacy unauthenticated v1 (16-byte "BLNK" ver=1 header, plain JSON control) is spoken only when
+// link_key is empty and the user set link_allow_unauthenticated.
 
 public sealed class BeamLinkSnapshot
 {
@@ -453,10 +457,19 @@ public sealed class BeamLinkEngine : IDisposable
     private long _directPixelUdpPacketsRx;
     private volatile bool _directPixelUdpActiveFlag;
     private DateTime _lastAudioRxTime = DateTime.MinValue;
-    private readonly HashSet<string> _allowedPixelIps = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "127.0.0.1"
-    };
+    private readonly HashSet<string> _allowedPixelIps = new(StringComparer.OrdinalIgnoreCase);
+
+    // BeamLink v2 security: datagrams are sealed with the pairing key (link_key). Without a key
+    // BeamLink UDP stays silent unless the user opted into legacy v1 (link_allow_unauthenticated).
+    private readonly BeamLinkCodec? _codec;
+    private readonly bool _legacyV1;
+    private readonly string _linkKeyProblem = "";
+    private readonly BeamLinkSender _audioSender = new();
+    private readonly BeamLinkSender _ctrlSender = new();
+    private readonly BeamLinkReplayWindow _peerAudioReplay = new();
+    private readonly BeamLinkReplayWindow _pixelAudioReplay = new();
+    private readonly BeamLinkReplayWindow _ctrlReplay = new();
+    private bool LinkUdpEnabled => _codec != null || _legacyV1;
 
     private Socket? _audioSock;
     private Socket? _ctrlSock;
@@ -508,6 +521,7 @@ public sealed class BeamLinkEngine : IDisposable
     // Packetizer + resampler state (owned exclusively by WASAPI DataAvailable callback)
     private readonly short[] _txAccum = new short[PacketFrames * 2];
     private readonly byte[] _txPacketBuf = new byte[16 + PacketFrames * 4];
+    private readonly byte[] _txSealBuf = new byte[BeamLinkWire.Overhead + PacketFrames * 4];
     private float[] _txFloatBuf = new float[2048];
     private int _txAccumFrames;
     private int _txSilentFrames;
@@ -561,15 +575,34 @@ public sealed class BeamLinkEngine : IDisposable
         }
 
         RefreshAllowedPixelIps(cfg);
+
+        var key = BeamLinkWire.DeriveKey(cfg.LinkKey);
+        if (key != null)
+        {
+            try { _codec = new BeamLinkCodec(key); }
+            catch (Exception ex) { _linkKeyProblem = $"BeamLink off · AES-GCM unavailable ({ex.GetType().Name})"; }
+            CryptographicOperations.ZeroMemory(key);
+        }
+        else if (!string.IsNullOrWhiteSpace(cfg.LinkKey))
+        {
+            _linkKeyProblem = $"BeamLink off · link_key needs {BeamLinkWire.MinKeyChars}+ characters";
+        }
+        else if (cfg.LinkAllowUnauthenticated)
+        {
+            _legacyV1 = true;
+        }
+        else
+        {
+            _linkKeyProblem = "BeamLink off · set link_key (same on both computers)";
+        }
     }
 
     public void RefreshAllowedPixelIps(BeamConfigData? cfg = null)
     {
         cfg ??= BeamConfig.Load();
-        var ips = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-        {
-            "127.0.0.1"
-        };
+        // No implicit 127.0.0.1: Direct UDP comes from the phone's own address, and the adb bridge
+        // hands its PCM to the mixer in-process (PushPixelPcm), not over UDP.
+        var ips = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         if (!string.IsNullOrWhiteSpace(cfg.PixelLanIp)) ips.Add(cfg.PixelLanIp.Trim());
         if (!string.IsNullOrWhiteSpace(cfg.PixelTailscaleIp)) ips.Add(cfg.PixelTailscaleIp.Trim());
         if (cfg.PixelAllowedIps != null)
@@ -989,6 +1022,7 @@ public sealed class BeamLinkEngine : IDisposable
             pixel_direct_udp_active = pxUdpActive,
             pixel_direct_udp_ip = pxUdpIp,
             pixel_direct_udp_packets = pxUdpPkts,
+            link_protocol = _codec != null ? "v2-aes-gcm" : (_legacyV1 ? "v1-unauthenticated" : "off"),
             status_detail = s.StatusDetail
         };
         return JsonSerializer.SerializeToUtf8Bytes(payload);
@@ -1208,6 +1242,7 @@ public sealed class BeamLinkEngine : IDisposable
     private string IdleStatusLocked(string mode, bool peerWantsAudio)
     {
         if (mode == "off") return "Disabled";
+        if (!LinkUdpEnabled) return _linkKeyProblem;
         if (mode == "client") return $"Waiting for {RemotePeerName}…";
         if (peerWantsAudio && !_allowRemoteCapture) return $"{RemotePeerName} is Primary · choose Secondary to send audio";
         return "Waiting for peer / USB SPDIF";
@@ -1598,7 +1633,7 @@ public sealed class BeamLinkEngine : IDisposable
     {
         var sock = _audioSock;
         var ep = _txAudioEndPoint;
-        if (sock == null || ep == null) return;
+        if (sock == null || ep == null || !LinkUdpEnabled) return;
 
         int totalBytes = 16 + frames * 4;
         _txPacketBuf[0] = 0x42; _txPacketBuf[1] = 0x4C; _txPacketBuf[2] = 0x4E; _txPacketBuf[3] = 0x4B; // "BLNK"
@@ -1615,7 +1650,16 @@ public sealed class BeamLinkEngine : IDisposable
 
         try
         {
-            sock.SendTo(_txPacketBuf, 0, totalBytes, SocketFlags.None, ep);
+            if (_codec != null)
+            {
+                int sealedBytes = _codec.Seal(BeamLinkWire.AudioMagic, 0, (ushort)frames, _audioSender,
+                    _txPacketBuf.AsSpan(16, frames * 4), _txSealBuf, BeamLinkWire.NowUnixSeconds());
+                sock.SendTo(_txSealBuf, 0, sealedBytes, SocketFlags.None, ep);
+            }
+            else
+            {
+                sock.SendTo(_txPacketBuf, 0, totalBytes, SocketFlags.None, ep);
+            }
             Interlocked.Increment(ref _packetsTx);
         }
         catch { }
@@ -1686,8 +1730,7 @@ public sealed class BeamLinkEngine : IDisposable
 
     private bool IsAllowedPeerIp(string ip)
     {
-        if (ip == "127.0.0.1")
-            return true;
+        // No implicit 127.0.0.1: every peer, local test setups included, is listed in link_peer_ips.
         lock (_stateLock)
         {
             foreach (var c in _candidateIps)
@@ -1702,6 +1745,7 @@ public sealed class BeamLinkEngine : IDisposable
     private void AudioRecvLoop(CancellationToken ct)
     {
         var buf = new byte[4096];
+        var plain = new byte[4096];
         EndPoint remote = new IPEndPoint(IPAddress.Any, 0);
         while (!ct.IsCancellationRequested)
         {
@@ -1723,17 +1767,41 @@ public sealed class BeamLinkEngine : IDisposable
             }
 
             if (n < 20 || remote is not IPEndPoint srcEp) continue;
-            if (buf[0] != 0x42 || buf[1] != 0x4C || buf[2] != 0x4E || buf[3] != 0x4B || buf[4] != 1) continue;
+            if (buf[0] != 0x42 || buf[1] != 0x4C || buf[2] != 0x4E || buf[3] != 0x4B) continue;
             byte flags = buf[5];
-            int frames = BinaryPrimitives.ReadUInt16LittleEndian(buf.AsSpan(6, 2));
-            if (frames <= 0 || 16 + frames * 4 > n) continue;
-
             string srcIp = srcEp.Address.ToString();
+            // Cheap source filter first (the header is cleartext), then authentication.
+            if (flags == 1 ? !IsAllowedPixelIp(srcIp) : !IsAllowedPeerIp(srcIp)) continue;
+
+            int frames;
+            byte[] pcmBuf;
+            int pcmOffset;
+            if (_codec != null)
+            {
+                long now = BeamLinkWire.NowUnixSeconds();
+                if (!_codec.TryOpen(BeamLinkWire.AudioMagic, buf.AsSpan(0, n), plain, now, out var hdr)) continue;
+                frames = hdr.Frames;
+                if (frames <= 0 || frames * 4 != hdr.PayloadLength) continue;
+                if (!(flags == 1 ? _pixelAudioReplay : _peerAudioReplay).Accept(hdr, now)) continue;
+                pcmBuf = plain;
+                pcmOffset = 0;
+            }
+            else if (_legacyV1)
+            {
+                if (buf[4] != 1) continue;
+                frames = BinaryPrimitives.ReadUInt16LittleEndian(buf.AsSpan(6, 2));
+                if (frames <= 0 || 16 + frames * 4 > n) continue;
+                pcmBuf = buf;
+                pcmOffset = 16;
+            }
+            else
+            {
+                continue;
+            }
 
             // flags == 1: Direct Pixel UDP stream (BeamPixel Android app -> pixelRing, zero ADB required)
             if (flags == 1)
             {
-                if (!IsAllowedPixelIp(srcIp)) continue;
                 bool becameActive = false;
                 bool needHostStart = false;
                 bool needClientKeepAlive = false;
@@ -1759,7 +1827,7 @@ public sealed class BeamLinkEngine : IDisposable
                 {
                     EvaluateRoleAsync();
                 }
-                _pixelRing.PushInt16Stereo(buf.AsSpan(16, frames * 4), frames);
+                _pixelRing.PushInt16Stereo(pcmBuf.AsSpan(pcmOffset, frames * 4), frames);
                 Interlocked.Increment(ref _directPixelUdpPacketsRx);
                 if (becameActive)
                 {
@@ -1770,7 +1838,6 @@ public sealed class BeamLinkEngine : IDisposable
             }
 
             // flags == 0: Symmetrical Peer PC BeamLink UDP audio
-            if (!IsAllowedPeerIp(srcIp)) continue;
 
             string role;
             bool needStart = false;
@@ -1786,7 +1853,7 @@ public sealed class BeamLinkEngine : IDisposable
             if (role == "host")
             {
                 if (needStart) EnsureHostReceiverActiveAsync(allowWhenIdle: false);
-                _ring.PushInt16Stereo(buf.AsSpan(16, frames * 4), frames);
+                _ring.PushInt16Stereo(pcmBuf.AsSpan(pcmOffset, frames * 4), frames);
                 Interlocked.Increment(ref _packetsRx);
             }
         }
@@ -1795,6 +1862,7 @@ public sealed class BeamLinkEngine : IDisposable
     private void CtrlRecvLoop(CancellationToken ct)
     {
         var buf = new byte[2048];
+        var plain = new byte[2048];
         EndPoint remote = new IPEndPoint(IPAddress.Any, 0);
         while (!ct.IsCancellationRequested)
         {
@@ -1818,9 +1886,26 @@ public sealed class BeamLinkEngine : IDisposable
             string srcIp = srcEp.Address.ToString();
             if (!IsAllowedPeerIp(srcIp)) continue;
 
+            ReadOnlyMemory<byte> json;
+            if (_codec != null)
+            {
+                long nowSec = BeamLinkWire.NowUnixSeconds();
+                if (!_codec.TryOpen(BeamLinkWire.ControlMagic, buf.AsSpan(0, n), plain, nowSec, out var hdr)) continue;
+                if (!_ctrlReplay.Accept(hdr, nowSec)) continue;
+                json = plain.AsMemory(0, hdr.PayloadLength);
+            }
+            else if (_legacyV1)
+            {
+                json = buf.AsMemory(0, n);
+            }
+            else
+            {
+                continue;
+            }
+
             try
             {
-                using var doc = JsonDocument.Parse(buf.AsMemory(0, n));
+                using var doc = JsonDocument.Parse(json);
                 var root = doc.RootElement;
                 if (!root.TryGetProperty("t", out var tEl)) continue;
                 var kind = tEl.GetString();
@@ -1865,7 +1950,7 @@ public sealed class BeamLinkEngine : IDisposable
                         mode = localMode,
                         echo_ts = ts
                     });
-                    SendUdp(sock, pong, srcIp, CtrlPort);
+                    SendCtrl(sock, pong, srcIp);
                     if (roleInputsChanged) EvaluateRoleAsync();
                     else if (_uiActive) EmitSnapshot();
                 }
@@ -1971,7 +2056,7 @@ public sealed class BeamLinkEngine : IDisposable
                     targets.Add(c.Ip);
             }
         }
-        foreach (var ip in targets) SendUdp(sock, data, ip, CtrlPort);
+        foreach (var ip in targets) SendCtrl(sock, data, ip);
     }
 
     private void HeartbeatLoop(CancellationToken ct)
@@ -2026,7 +2111,10 @@ public sealed class BeamLinkEngine : IDisposable
                     _lastHbPeerAlive = peerAliveNow;
                     sleepMs = (_uiActive || peerAliveNow || _wasapiOut != null || _loopback != null || pxAny) ? 1000 : 3000;
                 }
-                foreach (var ip in cands) SendUdp(sock, hb, ip, CtrlPort);
+                if (LinkUdpEnabled)
+                {
+                    foreach (var ip in cands) SendCtrl(sock, hb, ip);
+                }
                 if (directUdpExpired)
                 {
                     try { DirectPixelUdpChanged?.Invoke(false); } catch { }
@@ -2034,6 +2122,22 @@ public sealed class BeamLinkEngine : IDisposable
                 if (shouldEvaluate) EvaluateRoleAsync();
             }
             ct.WaitHandle.WaitOne(sleepMs);
+        }
+    }
+
+    /// <summary>Sends one control message: sealed (v2) with a fresh nonce per datagram, or plain JSON in legacy v1.</summary>
+    private void SendCtrl(Socket sock, byte[] json, string ip)
+    {
+        if (_codec != null)
+        {
+            byte[] sealedMsg;
+            try { sealedMsg = _codec.SealControl(_ctrlSender, json, BeamLinkWire.NowUnixSeconds()); }
+            catch { return; }
+            SendUdp(sock, sealedMsg, ip, CtrlPort);
+        }
+        else if (_legacyV1)
+        {
+            SendUdp(sock, json, ip, CtrlPort);
         }
     }
 
@@ -2050,5 +2154,6 @@ public sealed class BeamLinkEngine : IDisposable
     public void Dispose()
     {
         Stop();
+        _codec?.Dispose();
     }
 }

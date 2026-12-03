@@ -22,24 +22,32 @@ Measured via `macos/cli/measure_latency.swift` (3-chirp acoustic loopback benchm
   - **Total Secondary → Beam:** **~46–56 ms** over Wi-Fi (**~42–50 ms** over Direct Ethernet)
 - **Verified Live Stress Test:** 1.54 s continuous harmonic chord from Secondary → Primary: **`385 / 385` packets delivered (`0%` loss)**, **0 mid-stream dropouts** (`underruns: 1` strictly for clean end-of-clip fade-out).
 
-## 3. `BeamLink` v1 Symmetrical Wire Protocol (Extended for Android Direct UDP)
-Identical binary + JSON protocol implemented in `macos/BeamApp/BeamLinkEngine.swift`, `windows/BeamWin/Services/BeamLinkEngine.cs`, and `android/BeamPixel/.../BeamLinkUdpPacket.kt`:
+## 3. `BeamLink` v2 Symmetrical Wire Protocol (Extended for Android Direct UDP)
+Identical binary + JSON protocol implemented in `macos/BeamApp/BeamLinkEngine.swift`, `windows/BeamWin/Services/BeamLinkEngine.cs` + `BeamLinkCrypto.cs`, and `android/BeamPixel/.../BeamLinkUdpPacket.kt`. Every datagram on both ports is encrypted and authenticated with **AES-256-GCM** under a key derived from the shared pairing key `link_key` (same string on both computers and in BeamPixel's Settings, 16+ characters; 64 random hex characters recommended, e.g. `python3 -c "import secrets; print(secrets.token_hex(32))"`).
 
-### Audio Stream — `UDP :18422`
-- **Packet Size:** `784 bytes` total (safely below Tailscale's 1280 MTU — zero fragmentation)
-- **16-byte Little-Endian Header:**
-  - Bytes `0..3`: Magic `"BLNK"` (`0x42, 0x4C, 0x4E, 0x4B`)
-  - Byte `4`: Protocol version (`1`)
-  - Byte `5`: Flags:
+### Envelope (both ports)
+- **Key:** `HMAC-SHA256(key = UTF-8(link_key trimmed), message = "BeamLink v2 AES-256-GCM")` → 32-byte AES key.
+- **24-byte Little-Endian Header** (sent in clear, authenticated as GCM associated data):
+  - Bytes `0..3`: Magic `"BLNK"` (`0x42, 0x4C, 0x4E, 0x4B`) on `:18422` audio, `"BLNC"` (`0x42, 0x4C, 0x4E, 0x43`) on `:18423` control
+  - Byte `4`: Protocol version (`2`; the version field lets receivers tell v2 from legacy v1)
+  - Byte `5`: Flags (audio only, `0` on control):
     - `0` = Desktop Peer interleaved `int16 LE` stereo PCM → fed to `ring` (must originate from allowlisted peer IP in `link_peer_ip` / `link_peer_ips`)
     - `1` = **Android Direct UDP** interleaved `int16 LE` stereo PCM → fed to `pixelRing` (must originate from allowlisted IP in `pixel_allowed_ips` / `pixel_lan_ip` / `pixel_tailscale_ip` / optional `~/.config/pixel-bridge/config.json`; 3.5 s inactivity auto-timeout)
-  - Bytes `6..7`: `frames` (`uint16 LE`, `192` frames = `4.0 ms` @ 48 kHz)
-  - Bytes `8..11`: `seq` (`uint32 LE`, monotonic sequence counter)
-  - Bytes `12..15`: `sr` (`uint32 LE`, `48000`)
-- **Payload (`16..783`):** `192 * 4 = 768 bytes` interleaved `int16 LE` stereo PCM.
+  - Bytes `6..7`: `frames` (`uint16 LE`, `192` frames = `4.0 ms` @ 48 kHz; `0` on control)
+  - Bytes `8..19`: GCM nonce = sender id (8 random bytes, new each time a sender starts) + counter (`uint32 LE`, never repeats per sender id)
+  - Bytes `20..23`: sender clock (`uint32 LE`, Unix seconds)
+- **Payload:** GCM ciphertext (audio: `frames * 4` bytes interleaved `int16 LE` stereo at 48 kHz; control: UTF-8 JSON below), followed by the **16-byte GCM tag**.
+- **Receiver checks, in order:** magic for the port, version `2`, source IP on the allowlist (no implicit `127.0.0.1`), timestamp within `±300 s` of the receiver's clock (keep both computers and the phone on network time), GCM tag, then a replay window per stream (peer audio, phone audio, control): a 64-counter sliding window per sender id, and a new sender id is accepted only with a newer timestamp than the current one (or after the current one has been silent for 300 s). Anything else is dropped silently.
+
+### Audio Stream — `UDP :18422`
+- **Packet Size:** `808 bytes` total (24 header + 768 ciphertext + 16 tag; safely below Tailscale's 1280 MTU — zero fragmentation)
 - **Silence Gate:** Stops transmitting after `1.5 s` of `< 1e-4` peak silence; wakes immediately on first non-zero sample. Both macOS and Windows Host receivers tear down their output engine after `8 s` idle (lazy 0%-CPU standby) and wake instantaneously on first peer or Android packet.
 
-### Control & Multi-Route RTT Probe — `UDP :18423` (UTF-8 JSON, Peer-IP Allowlisted)
+### Compatibility and legacy v1
+- v1 (`"BLNK"`, version `1`, 16-byte header `frames, seq, sr=48000`, plain PCM; plain JSON on `:18423`) had no authentication: anyone able to spoof an allowlisted source IP could inject audio and role commands, and anyone on the path could listen.
+- v2 builds speak v2 only when `link_key` is set. With `link_key` empty BeamLink UDP stays off (status `BeamLink off · set link_key …`, `GET /beamlink` reports `link_protocol: "off"`), unless `link_allow_unauthenticated` is `true`, which keeps speaking v1 as a temporary bridge to a peer or phone that has not been upgraded yet (`link_protocol: "v1-unauthenticated"`). A v1 and a v2 device never interoperate: upgrade both computers and BeamPixel, set the same `link_key` everywhere, restart the apps.
+
+### Control & Multi-Route RTT Probe — `UDP :18423` (UTF-8 JSON inside the sealed `BLNC` envelope, Peer-IP Allowlisted)
 - **Heartbeat (1 Hz to all configured candidate peer IPs):**
   ```json
   {"t":"hb","peer":"studio-mac","has_spdif":true,"role":"host","mode":"auto","ts":1764200000000}

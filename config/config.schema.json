@@ -106,6 +106,16 @@
       "default": false,
       "description": "Let something other than you start BeamLink Secondary (capture of all of this computer's audio): Auto mode following the peer, a peer's Swap / set_mode request, and AI agents. Off: only choosing Secondary in the app, CLI or Raycast starts capture."
     },
+    "link_key": {
+      "type": "string",
+      "default": "",
+      "description": "BeamLink pairing key: the same string (16 or more characters; 64 random hex characters recommended) on both computers and in BeamPixel. Every BeamLink UDP datagram (:18422 audio, :18423 control) is encrypted and authenticated with AES-256-GCM under a key derived from it. Empty: BeamLink UDP is off unless link_allow_unauthenticated is true. Read at start-up. Secret: never commit or log it."
+    },
+    "link_allow_unauthenticated": {
+      "type": "boolean",
+      "default": false,
+      "description": "Only while link_key is empty: speak the old unauthenticated BeamLink v1 (plain PCM and JSON, source-IP allowlist only) so a not-yet-upgraded peer or phone keeps working. Anyone on the network path can listen to and inject audio and role commands; use only as a temporary bridge."
+    },
     "pixel_gain": {
       "type": "number",
       "minimum": 0,

@@ -1261,6 +1261,8 @@ public sealed class BeamAgentServer
             link_peer_ip = cfg.LinkPeerIp,
             link_peer_ips = cfg.LinkPeerIps,
             link_allow_remote_capture = cfg.LinkAllowRemoteCapture,
+            link_key = string.IsNullOrWhiteSpace(cfg.LinkKey) ? "" : "***REDACTED***",
+            link_allow_unauthenticated = cfg.LinkAllowUnauthenticated,
             pixel_gain = cfg.PixelGain,
             pixel_muted = cfg.PixelMuted,
             pixel_buffer_ms = cfg.PixelBufferMs,

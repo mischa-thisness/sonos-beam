@@ -33,6 +33,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Uses Android's MediaProjection + AudioPlaybackCaptureConfiguration to capture 48 kHz
  * 16-bit stereo PCM directly on the device and stream 4 ms (192-frame) BLNK UDP packets
  * with flags=1 to the active BeamLink Primary host (Mac or Windows) on UDP :18422.
+ * Every packet is AES-256-GCM sealed with the BeamLink pairing key (BeamLink v2); without a
+ * key the service does not start.
  */
 class DirectUdpAudioService : Service() {
 
@@ -95,8 +97,13 @@ class DirectUdpAudioService : Service() {
                     stopSelf()
                     return START_NOT_STICKY
                 }
+                val linkKey = BeamLinkUdpPacket.deriveKey(BeamPrefs.getLinkKey(this))
+                if (linkKey == null) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
 
-                startCapture(resultCode, resultData, targetIp, targetHost)
+                startCapture(resultCode, resultData, targetIp, targetHost, linkKey)
                 return START_STICKY
             }
             else -> {
@@ -144,7 +151,7 @@ class DirectUdpAudioService : Service() {
             .build()
     }
 
-    private fun startCapture(resultCode: Int, resultData: Intent, targetIp: String, targetHost: String) {
+    private fun startCapture(resultCode: Int, resultData: Intent, targetIp: String, targetHost: String, linkKey: ByteArray) {
         tearDownResources()
         stopping.set(false)
 
@@ -206,10 +213,11 @@ class DirectUdpAudioService : Service() {
 
             BeamController.onDirectUdpStateChanged(applicationContext, running = true, hostName = targetHost, hostIp = targetIp)
 
+            val sealer = BeamLinkUdpPacket.Sealer(linkKey)
             recorder.startRecording()
             workerThread = Thread({
                 Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-                streamLoop(recorder, sock, targetAddr)
+                streamLoop(recorder, sock, targetAddr, sealer)
             }, "BeamPixelDirectUdp").apply {
                 isDaemon = true
                 start()
@@ -219,10 +227,10 @@ class DirectUdpAudioService : Service() {
         }
     }
 
-    private fun streamLoop(recorder: AudioRecord, sock: DatagramSocket, targetAddr: InetAddress) {
+    private fun streamLoop(recorder: AudioRecord, sock: DatagramSocket, targetAddr: InetAddress, sealer: BeamLinkUdpPacket.Sealer) {
+        val pcmBuf = ByteArray(BeamLinkUdpPacket.PAYLOAD_BYTES)
         val packetBuf = ByteArray(BeamLinkUdpPacket.TOTAL_BYTES)
         val dp = DatagramPacket(packetBuf, packetBuf.size, targetAddr, BeamLinkUdpPacket.AUDIO_PORT)
-        var seq = 0
         var silentFrames = 0
         val silenceCutoffFrames = BeamLinkUdpPacket.SAMPLE_RATE * 3 / 2 // 1.5s silence gate (matches Mac/Win Client)
 
@@ -230,8 +238,8 @@ class DirectUdpAudioService : Service() {
             var filled = 0
             while (filled < BeamLinkUdpPacket.PAYLOAD_BYTES && !stopping.get()) {
                 val n = recorder.read(
-                    packetBuf,
-                    BeamLinkUdpPacket.HEADER_BYTES + filled,
+                    pcmBuf,
+                    filled,
                     BeamLinkUdpPacket.PAYLOAD_BYTES - filled
                 )
                 if (n <= 0) break
@@ -240,8 +248,8 @@ class DirectUdpAudioService : Service() {
             if (filled < BeamLinkUdpPacket.PAYLOAD_BYTES || stopping.get()) break
 
             val active = BeamLinkUdpPacket.hasAudioActivity(
-                packetBuf,
-                BeamLinkUdpPacket.HEADER_BYTES,
+                pcmBuf,
+                0,
                 BeamLinkUdpPacket.PAYLOAD_BYTES
             )
             if (active) {
@@ -254,14 +262,16 @@ class DirectUdpAudioService : Service() {
                 }
             }
 
-            BeamLinkUdpPacket.writeHeader(
-                dst = packetBuf,
-                frames = BeamLinkUdpPacket.PACKET_FRAMES,
-                seq = seq++,
-                sampleRate = BeamLinkUdpPacket.SAMPLE_RATE,
-                flags = BeamLinkUdpPacket.FLAG_PIXEL_DIRECT
-            )
             try {
+                val len = sealer.seal(
+                    pcm = pcmBuf,
+                    pcmOffset = 0,
+                    payloadLength = BeamLinkUdpPacket.PAYLOAD_BYTES,
+                    dst = packetBuf,
+                    frames = BeamLinkUdpPacket.PACKET_FRAMES,
+                    flags = BeamLinkUdpPacket.FLAG_PIXEL_DIRECT
+                )
+                dp.setData(packetBuf, 0, len)
                 sock.send(dp)
             } catch (_: Exception) {
                 if (stopping.get()) break

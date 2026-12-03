@@ -90,6 +90,13 @@ object BeamPrefs {
     fun controlTokenFor(ctx: Context, ip: String): String =
         ControlTokenPolicy.tokenFor(ip, getControlToken(ctx), getTokenOverLan(ctx))
 
+    /** BeamLink pairing key (desktop link_key); Direct UDP seals every packet with it and does not start without it. */
+    fun getLinkKey(ctx: Context): String =
+        prefs(ctx).getString("link_key", "")?.trim().orEmpty()
+
+    fun hasUsableLinkKey(ctx: Context): Boolean =
+        getLinkKey(ctx).length >= BeamLinkUdpPacket.MIN_KEY_CHARS
+
     fun getCaptureMode(ctx: Context): CaptureMode =
         CaptureMode.fromKey(prefs(ctx).getString("capture_mode", CaptureMode.HOST_BRIDGE.key))
 
@@ -113,7 +120,8 @@ object BeamPrefs {
         winLan: String,
         winTs: String,
         token: String,
-        tokenOverLan: Boolean
+        tokenOverLan: Boolean,
+        linkKey: String
     ) {
         val rawHost = preferredHost.trim()
         val normHost = when (rawHost.lowercase()) {
@@ -131,6 +139,7 @@ object BeamPrefs {
             .putString("win_ts_ip", winTs.trim())
             .putString("control_token", token.trim())
             .putBoolean("token_over_lan", tokenOverLan)
+            .putString("link_key", linkKey.trim())
             .apply()
     }
 

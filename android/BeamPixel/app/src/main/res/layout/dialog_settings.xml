@@ -144,5 +144,29 @@
             android:text="Off: the token goes only to Tailscale IPs (100.64.x.x), where it is encrypted."
             android:textColor="@color/beam_text_secondary"
             android:textSize="11sp" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="BeamLink pairing key (Direct UDP)"
+            android:textColor="@color/beam_text_secondary"
+            android:textSize="12sp" />
+
+        <EditText
+            android:id="@+id/edit_link_key"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:fontFamily="monospace"
+            android:hint="Same as link_key on the desktops (16+ characters)"
+            android:inputType="textNoSuggestions|textPassword"
+            android:textColor="@color/beam_text_primary" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="Direct UDP audio is encrypted with this key and does not start without it."
+            android:textColor="@color/beam_text_secondary"
+            android:textSize="11sp" />
     </LinearLayout>
 </ScrollView>

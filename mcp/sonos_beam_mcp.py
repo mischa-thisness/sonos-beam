@@ -941,7 +941,7 @@ def handle_standalone_rpc(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             txt = json.dumps(standalone_status(), indent=2)
         elif uri == "beam://config":
             cfg = load_config()
-            for k in ("pixel_control_token", "agent_remote_token"):
+            for k in ("pixel_control_token", "agent_remote_token", "link_key"):
                 if cfg.get(k):
                     cfg[k] = "***REDACTED***"
             txt = json.dumps(cfg, indent=2)
