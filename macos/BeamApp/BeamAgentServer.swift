@@ -332,6 +332,27 @@ final class BeamAgentServer: @unchecked Sendable {
     /// Agents may set BeamLink / Android mix gain up to unity; above that only the user (UI, CLI).
     static let agentMaxGainPercent = 100
 
+    /// Absolute path of the stdio MCP server: the copy build.sh puts in Beam.app/Contents/Resources/mcp,
+    /// else the checkout a development binary was built in (macos/BeamApp/Beam -> ../../mcp).
+    /// nil when neither exists. MCP clients start the server from their own working directory, so a
+    /// relative path would not resolve.
+    static func mcpScriptPath() -> String? {
+        var candidates: [URL] = []
+        if let resources = Bundle.main.resourceURL {
+            candidates.append(resources.appendingPathComponent("mcp").appendingPathComponent("sonos_beam_mcp.py"))
+        }
+        if let exe = Bundle.main.executableURL?.resolvingSymlinksInPath() {
+            candidates.append(exe.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+                .appendingPathComponent("mcp").appendingPathComponent("sonos_beam_mcp.py"))
+        }
+        return candidates.map { $0.standardizedFileURL.path }.first { FileManager.default.isReadableFile(atPath: $0) }
+    }
+
+    /// `python3 <absolute script path>`, with a placeholder path when the script cannot be found.
+    static func stdioMcpCommand() -> [String] {
+        return ["python3", mcpScriptPath() ?? "<absolute path to sonos-beam>/mcp/sonos_beam_mcp.py"]
+    }
+
     static func formatMcpClientConfig(client: String = "http") -> String {
         let c = client.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         // HTTP clients must send the per-install local secret; the stdio configs need none.
@@ -352,11 +373,12 @@ final class BeamAgentServer: @unchecked Sendable {
                 ]
             ]
         case "stdio", "claude", "python":
+            let stdioCommand = stdioMcpCommand()
             obj = [
                 "mcpServers": [
                     "sonos-beam": [
-                        "command": "python3",
-                        "args": ["mcp/sonos_beam_mcp.py"],
+                        "command": stdioCommand[0],
+                        "args": Array(stdioCommand.dropFirst()),
                     ]
                 ]
             ]
@@ -1584,7 +1606,7 @@ final class BeamAgentServer: @unchecked Sendable {
             "mcp": [
                 "streamable_http": "http://127.0.0.1:\(port)/mcp",
                 "transport": "streamable-http",
-                "stdio_command": ["python3", "mcp/sonos_beam_mcp.py"],
+                "stdio_command": Self.stdioMcpCommand(),
                 "enabled": Self.isAgentMcpEnabled(cfg: cfg),
                 "protocols": Array(Self.supportedProtocols).sorted(),
             ],

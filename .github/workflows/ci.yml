@@ -68,7 +68,13 @@ jobs:
               ("non_example_tailscale_fqdn", re.compile(r"\b[a-z0-9-]+\.(?!example\.ts\.net\b)[a-z0-9-]+\.ts\.net\b", re.IGNORECASE)),
               ("bearer_literal_secret", re.compile(r"Authorization:\s*Bearer\s+(?!<|test-|wrong-|\$)[A-Za-z0-9._-]{16,}")),
               ("sonos_real_rincon", re.compile(r"\bRINCON_[0-9A-F]{17}\b")),
+              # Paths that only work for one clone location (scripts, generated MCP configs).
+              ("checkout_location_path", re.compile(r"Projects[/\\]+sonos-beam", re.IGNORECASE)),
           ]
+          # In code, a bare relative script path in an MCP client config resolves against the
+          # client's working directory; generators must emit an absolute path.
+          code_suffixes = {".cs", ".swift", ".py", ".kt", ".ps1", ".sh"}
+          relative_mcp = re.compile(r"[\"']mcp[/\\]+sonos_beam_mcp\.py[\"']")
           hits = []
           for p in root.rglob("*"):
               if not p.is_file() or any(part in skip_dirs for part in p.parts):
@@ -87,6 +93,9 @@ jobs:
                       if label == "sonos_real_rincon" and val.upper() == "RINCON_000E58A1B2C301400":
                           continue
                       hits.append(f"{p}: [{label}] {val}")
+              if p.suffix.lower() in code_suffixes or p.as_posix() == "macos/cli/sonos-beam":
+                  for m in relative_mcp.finditer(text):
+                      hits.append(f"{p}: [relative_mcp_script_path] {m.group(0)}")
           if hits:
               print("Hygiene violations found:\n" + "\n".join(hits), file=sys.stderr)
               sys.exit(1)

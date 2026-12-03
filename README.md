@@ -91,7 +91,7 @@ The app creates `local-token` next to `config.json` on first start, and every co
   ```json
   { "mcpServers": { "sonos-beam": { "command": "C:\\path\\to\\BeamWin.exe", "args": ["--mcp"] } } }
   ```
-- **CLI Config Generators:** Run `sonos-beam mcp-config [http|claude|cursor|antigravity|codex|vscode|stdio]` (macOS) or `BeamWin.exe --mcp-config [http|claude|stdio|vscode|python]` (Windows).
+- **CLI Config Generators:** Run `sonos-beam mcp-config [http|claude|cursor|antigravity|codex|vscode|stdio]` (macOS), `BeamWin.exe --mcp-config [http|claude|stdio|vscode|python]` (Windows) or `python3 mcp/sonos_beam_mcp.py --print-config stdio`. The stdio configs name the interpreter and `sonos_beam_mcp.py` by absolute path, so they work wherever the repository was cloned and whatever directory the MCP client starts in: the macOS CLI looks in its own checkout, then in the copy bundled in `Beam.app` (set `SONOS_BEAM_MCP_SCRIPT` to override); `BeamWin.exe --mcp-config python` uses the copy published next to `BeamWin.exe` and the `py` launcher (else `python`), since `python3` is usually not on PATH on Windows.
 
 ### MCP Tools, Resources & Prompts
 
@@ -231,7 +231,7 @@ chmod +x ~/.local/bin/sonos-beam
 # Only for `sonos-beam keepalive`: the CLI's native optical keep-alive helper
 cc -O2 macos/cli/spdif_keepalive.c -framework CoreAudio -framework AudioToolbox -framework CoreFoundation -o ~/.local/bin/sonos-spdif-keepalive
 ```
-Copy the CLI again after a `git pull` so it matches the app.
+Copy the CLI again after a `git pull` so it matches the app. A copied CLI's `mcp-config claude|stdio` points at the `sonos_beam_mcp.py` bundled in `/Applications/Beam.app` (installed by `build.sh`); set `SONOS_BEAM_MCP_SCRIPT` to use another copy.
 To launch automatically at login, switch on **Launch at Login** in the app's Hardware tab. It registers `Beam.app` as a login item (`SMAppService`); if macOS asks, allow Beam in System Settings → General → Login Items (the app shows a shortcut). A LaunchAgent copied earlier from `macos/launchagents/us.thisness.beam.plist` is renamed to `.plist.disabled` when you flip the switch, so Beam never starts twice. The template stays for manual setups (copy it to `~/Library/LaunchAgents/`, then):
 ```bash
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/us.thisness.beam.plist

@@ -12,7 +12,7 @@ Pure Python 3 stdlib (supported releases, 3.11+) (zero pip packages required). W
 
 Usage:
   python3 mcp/sonos_beam_mcp.py                      # Start MCP stdio server
-  python3 mcp/sonos_beam_mcp.py --print-config http  # Print MCP client JSON snippet
+  python3 mcp/sonos_beam_mcp.py --print-config http  # Print MCP client JSON snippet (stdio: absolute paths)
   python3 mcp/sonos_beam_mcp.py --self-test          # Verify live/standalone MCP handshake
 """
 from __future__ import annotations
@@ -1224,15 +1224,22 @@ def handle_standalone_rpc(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"Method not found: {method}"}}
 
 
+def stdio_command() -> List[str]:
+    """Absolute interpreter + absolute script path, so the config works from any working directory
+    and on Windows, where `python3` is usually not on PATH."""
+    interpreter = sys.executable or ("python" if os.name == "nt" else "python3")
+    return [interpreter, str(Path(__file__).resolve())]
+
+
 def print_client_config(client: str) -> None:
-    script_path = str(Path(__file__).resolve())
+    command = stdio_command()
     c = client.lower()
     # HTTP clients must send the per-install local secret; the stdio config reads it by itself.
     headers = {"Authorization": local_auth_header_value()}
     if c == "vscode":
         out = {"servers": {"sonos-beam": {"type": "http", "url": "http://127.0.0.1:18420/mcp", "headers": headers}}}
     elif c in ("claude", "stdio"):
-        out = {"mcpServers": {"sonos-beam": {"command": "python3", "args": [script_path]}}}
+        out = {"mcpServers": {"sonos-beam": {"command": command[0], "args": command[1:]}}}
     else:
         out = {"mcpServers": {"sonos-beam": {"url": "http://127.0.0.1:18420/mcp", "headers": headers}}}
     print(json.dumps(out, indent=2))

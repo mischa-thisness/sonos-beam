@@ -55,6 +55,10 @@ mkdir -p "${APP_BUNDLE}/Contents/MacOS"
 cp "$OUT_BIN" "${APP_BUNDLE}/Contents/MacOS/Beam"
 cp "${DIR}/Info.plist" "${APP_BUNDLE}/Contents/Info.plist"
 chmod +x "${APP_BUNDLE}/Contents/MacOS/Beam"
+# The stdio MCP server travels with the app, so "Copy MCP Config" (stdio) can name an absolute path
+# that does not depend on where the repository was cloned. Copied before signing.
+mkdir -p "${APP_BUNDLE}/Contents/Resources/mcp"
+cp "${DIR}/../../mcp/sonos_beam_mcp.py" "${APP_BUNDLE}/Contents/Resources/mcp/sonos_beam_mcp.py"
 rm -f "$OUT_BIN"
 
 # macOS keys Microphone, Accessibility and Local Network grants to the code signature. An ad-hoc

@@ -40,6 +40,13 @@
     <PathMap>$(MSBuildProjectDirectory)\=/_/</PathMap>
   </PropertyGroup>
 
+  <!-- The stdio MCP server ships next to BeamWin.exe (mcp\sonos_beam_mcp.py) in the build output and
+       publish folder, so the "python" MCP client config prints an absolute path that does not
+       depend on where the repository was cloned. -->
+  <ItemGroup>
+    <None Include="..\..\mcp\sonos_beam_mcp.py" Link="mcp\sonos_beam_mcp.py" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
   <ItemGroup>
     <PackageReference Include="NAudio.Wasapi" Version="2.2.1" />
     <PackageReference Include="System.Speech" Version="10.0.15" />

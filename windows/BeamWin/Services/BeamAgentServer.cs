@@ -1666,7 +1666,7 @@ public sealed class BeamAgentServer
             {
                 mcpServers = new Dictionary<string, object>
                 {
-                    ["sonos-beam"] = new { command = "python3", args = new[] { "mcp/sonos_beam_mcp.py" } }
+                    ["sonos-beam"] = PythonStdioServer()
                 }
             }, PrettyJson),
             "vscode" => JsonSerializer.Serialize(new
@@ -1684,6 +1684,49 @@ public sealed class BeamAgentServer
                 }
             }, PrettyJson)
         };
+    }
+
+    /// <summary>
+    /// The `python` stdio config: an absolute path to mcp\sonos_beam_mcp.py (MCP clients start servers in
+    /// their own working directory, so a relative path does not resolve) and the `py` launcher when it is
+    /// on PATH (`python3` usually is not on Windows), else `python`.
+    /// </summary>
+    private static object PythonStdioServer()
+    {
+        string script = FindMcpScript() ?? @"<absolute path to sonos-beam>\mcp\sonos_beam_mcp.py";
+        return FindOnPath("py.exe") != null
+            ? new { command = "py", args = new[] { "-3", script } }
+            : new { command = "python", args = new[] { script } };
+    }
+
+    /// <summary>
+    /// mcp\sonos_beam_mcp.py next to BeamWin.exe (copied there by the build and publish), else the
+    /// checkout a development build runs from (bin\Release\net10.0-windows or publish under
+    /// windows\BeamWin). Null when neither exists.
+    /// </summary>
+    internal static string? FindMcpScript()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        for (int depth = 0; dir != null && depth < 6; depth++, dir = dir.Parent)
+        {
+            var candidate = Path.Combine(dir.FullName, "mcp", "sonos_beam_mcp.py");
+            if (File.Exists(candidate)) return candidate;
+        }
+        return null;
+    }
+
+    private static string? FindOnPath(string fileName)
+    {
+        foreach (var part in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        {
+            try
+            {
+                var candidate = Path.Combine(part.Trim().Trim('"'), fileName);
+                if (File.Exists(candidate)) return candidate;
+            }
+            catch (ArgumentException) { }
+        }
+        return null;
     }
 
     /// <summary>

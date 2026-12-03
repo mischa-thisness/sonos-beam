@@ -43,6 +43,26 @@ from typing import Any, Dict, Optional, Tuple
 KEEPALIVE_BIN = Path.home() / ".local" / "bin" / "sonos-spdif-keepalive"
 SWITCH_AUDIO = shutil.which("SwitchAudioSource") or "/opt/homebrew/bin/SwitchAudioSource"
 
+# `mcp-config claude|stdio` points MCP clients at the stdio server by absolute path. Looked up in
+# this order: $SONOS_BEAM_MCP_SCRIPT, the checkout this CLI lives in (macos/cli/sonos-beam, also
+# through a ~/.local/bin symlink), then the copy bundled in Beam.app.
+MCP_SCRIPT_ENV = "SONOS_BEAM_MCP_SCRIPT"
+BUNDLED_MCP_SCRIPT = Path("/Applications/Beam.app/Contents/Resources/mcp/sonos_beam_mcp.py")
+
+
+def find_mcp_script() -> Optional[Path]:
+    candidates = []
+    override = os.environ.get(MCP_SCRIPT_ENV, "").strip()
+    if override:
+        candidates.append(Path(os.path.expanduser(override)))
+    candidates.append(Path(__file__).resolve().parent.parent.parent / "mcp" / "sonos_beam_mcp.py")
+    candidates.append(BUNDLED_MCP_SCRIPT)
+    for c in candidates:
+        if c.is_file():
+            return c.resolve()
+    return None
+
+
 # Last resort for `speakers` when CoreAudio reports no built-in output and nothing matches.
 DEFAULT_SPEAKERS_NAME = "MacBook Pro Speakers"
 
@@ -1687,7 +1707,13 @@ def main():
         if c == "vscode":
             cfg_out = {"servers": {"sonos-beam": {"type": "http", "url": "http://127.0.0.1:18420/mcp", "headers": headers}}}
         elif c in ("claude", "stdio"):
-            cfg_out = {"mcpServers": {"sonos-beam": {"command": "python3", "args": [str(Path.home() / "Projects/sonos-beam/mcp/sonos_beam_mcp.py")]}}}
+            script = find_mcp_script()
+            if script is None:
+                print(f"Warning: mcp/sonos_beam_mcp.py not found next to this CLI or in Beam.app; set {MCP_SCRIPT_ENV} "
+                      "to its absolute path and run this again, or edit the path below.", file=sys.stderr)
+            cfg_out = {"mcpServers": {"sonos-beam": {
+                "command": sys.executable or "python3",
+                "args": [str(script) if script else "<absolute path to sonos-beam>/mcp/sonos_beam_mcp.py"]}}}
         else:
             cfg_out = {"mcpServers": {"sonos-beam": {"url": "http://127.0.0.1:18420/mcp", "headers": headers}}}
         print(json.dumps(cfg_out, indent=2))
