@@ -150,14 +150,46 @@ final class SonosUPnPClient: @unchecked Sendable {
             throw NSError(domain: "SonosSocket", code: -1)
         }
 
+        // SO_SNDTIMEO does not bound connect() on Darwin: a powered-off speaker or a routed path that
+        // drops SYNs would block here until TCP gives up (up to about 75 s). Connect non-blocking and
+        // wait in poll() for at most timeoutSec, then go back to blocking I/O for send/recv, which the
+        // SO_RCVTIMEO/SO_SNDTIMEO values above do bound.
+        let flags = fcntl(fd, F_GETFL, 0)
+        _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
         let cres = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
-        guard cres == 0 else {
-            throw unreachable("connect to \(ip):1400 failed: \(String(cString: strerror(errno)))")
+        if cres != 0 {
+            let cerr = errno
+            guard cerr == EINPROGRESS || cerr == EINTR else {
+                throw unreachable("connect to \(ip):1400 failed: \(String(cString: strerror(cerr)))")
+            }
+            let connectDeadline = Date().addingTimeInterval(TimeInterval(max(1, timeoutSec)))
+            var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+            var ready: Int32 = 0
+            while true {
+                let remainingMs = Int32(max(0, connectDeadline.timeIntervalSinceNow * 1000))
+                pfd.revents = 0
+                ready = Darwin.poll(&pfd, 1, remainingMs)
+                if ready < 0 && errno == EINTR && connectDeadline.timeIntervalSinceNow > 0 { continue }
+                break
+            }
+            if ready == 0 || (ready < 0 && errno == EINTR) {
+                throw unreachable("connect to \(ip):1400 did not complete within \(max(1, timeoutSec)) s")
+            }
+            if ready < 0 {
+                throw unreachable("connect to \(ip):1400 failed: \(String(cString: strerror(errno)))")
+            }
+            var soErr: Int32 = 0
+            var soLen = socklen_t(MemoryLayout<Int32>.size)
+            if getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &soLen) != 0 { soErr = errno }
+            guard soErr == 0 else {
+                throw unreachable("connect to \(ip):1400 failed: \(String(cString: strerror(soErr)))")
+            }
         }
+        _ = fcntl(fd, F_SETFL, flags)
 
         var req = "\(method) \(path) HTTP/1.1\r\nHost: \(ip):1400\r\nConnection: close\r\n"
         for (k, v) in headers {
@@ -1720,6 +1752,11 @@ final class BeamViewModel: ObservableObject {
     private var pathMonitorPrimed: Bool = false
     private var lastUserAdjust: Date = .distantPast
     private var isDiscovering: Bool = false
+    /// Single-flight guard for refresh() (like BeamViewModel.RefreshAsync's _isRefreshing on
+    /// Windows): one poll at a time. Requests that arrive while one runs fold into a single
+    /// follow-up poll, which is full if any of them asked for a full one.
+    private var refreshInFlight: Bool = false
+    private var pendingRefreshFull: Bool? = nil
     private var wasHeadphonesSelected: Bool = false
     private var autoPulledHeadphones: Bool = false
     private var modeBeforeAutoPull: BeamLinkMode = .auto
@@ -2275,6 +2312,11 @@ final class BeamViewModel: ObservableObject {
     }
 
     func refresh(full: Bool = true) {
+        if refreshInFlight {
+            pendingRefreshFull = (pendingRefreshFull ?? false) || full
+            return
+        }
+        refreshInFlight = true
         let currentClient = self.client
         DispatchQueue.global(qos: .userInitiated).async {
             let mac = MacAudioHelper.inspect()
@@ -2419,6 +2461,13 @@ final class BeamViewModel: ObservableObject {
             }
 
             DispatchQueue.main.async {
+                self.refreshInFlight = false
+                defer {
+                    if let nextFull = self.pendingRefreshFull {
+                        self.pendingRefreshFull = nil
+                        self.refresh(full: nextFull)
+                    }
+                }
                 let recentlyAdjusted = Date().timeIntervalSince(self.lastUserAdjust) < 1.5
                 if self.macAudio != mac { self.macAudio = mac }
                 self.handleHeadphoneStateChange(mac.isHeadphonesSelected)
