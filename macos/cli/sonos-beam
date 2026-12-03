@@ -635,13 +635,36 @@ class _BoundHTTPConnection(http.client.HTTPConnection):
         self.sock = s
 
 
+# Largest Sonos response accepted, and the longest one may take. Anything on the LAN can answer on
+# :1400, and http.client's timeout applies to each socket read, so a slow trickle or an endless body
+# would otherwise be buffered until memory runs out. Mirrors read_capped in mcp/sonos_beam_mcp.py,
+# SonosUpnpClient.MaxResponseBytes (C#) and SonosUPnPClient.maxResponseBytes (Swift).
+SONOS_MAX_RESPONSE_BYTES = 1024 * 1024
+
+
+def read_capped(resp: object, timeout: float, limit: int = SONOS_MAX_RESPONSE_BYTES) -> bytes:
+    """The body of an http.client response, refusing more than `limit` bytes or 2 x `timeout` seconds."""
+    deadline = time.monotonic() + max(1.0, timeout) * 2
+    reader = getattr(resp, "read1", None) or resp.read
+    buf = bytearray()
+    while True:
+        chunk = reader(65536)
+        if not chunk:
+            return bytes(buf)
+        buf += chunk
+        if len(buf) > limit:
+            raise ValueError(f"Sonos response exceeds {limit // 1024} KB")
+        if time.monotonic() > deadline:
+            raise TimeoutError("Sonos response took too long")
+
+
 def _http_request(ip: str, method: str, path: str, body: bytes | None = None, headers: dict | None = None, timeout: float = 3.0) -> tuple[int, str]:
     iface = _iface_for_ip(ip)
     conn = _BoundHTTPConnection(ip, 1400, timeout=timeout, iface=iface)
     try:
         conn.request(method, path, body=body, headers=headers or {})
         resp = conn.getresponse()
-        data = resp.read().decode("utf-8", errors="replace")
+        data = read_capped(resp, timeout).decode("utf-8", errors="replace")
         return resp.status, data
     finally:
         conn.close()

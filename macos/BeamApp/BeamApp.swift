@@ -20,6 +20,11 @@ final class SonosUPnPClient: @unchecked Sendable {
         self.rincon = rincon
     }
 
+    /// Largest speaker response accepted (headers and body). Anything on the LAN can answer on
+    /// :1400, so reads are capped in size and in total time instead of buffering whatever is sent
+    /// until the peer stops (SO_RCVTIMEO alone lets a slow trickle run forever).
+    static let maxResponseBytes = 1024 * 1024
+
     private func sendHTTP(method: String, path: String, headers: [(String, String)], body: Data?, timeoutSec: Int = 2) throws -> String {
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw NSError(domain: "SonosSocket", code: Int(errno)) }
@@ -80,10 +85,19 @@ final class SonosUPnPClient: @unchecked Sendable {
 
         var resp = Data()
         var buf = [UInt8](repeating: 0, count: 4096)
+        let readDeadline = Date().addingTimeInterval(TimeInterval(max(1, timeoutSec) * 2))
         while true {
             let n = Darwin.recv(fd, &buf, buf.count, 0)
             if n > 0 {
+                if resp.count + n > Self.maxResponseBytes {
+                    throw NSError(domain: "SonosSocket", code: Int(EMSGSIZE),
+                                  userInfo: [NSLocalizedDescriptionKey: "Sonos response exceeds \(Self.maxResponseBytes / 1024) KB"])
+                }
                 resp.append(contentsOf: buf[0..<n])
+                if Date() > readDeadline {
+                    throw NSError(domain: "SonosSocket", code: Int(ETIMEDOUT),
+                                  userInfo: [NSLocalizedDescriptionKey: "Sonos response took longer than \(max(1, timeoutSec) * 2) s"])
+                }
             } else {
                 break
             }

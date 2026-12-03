@@ -549,6 +549,29 @@ def xml_tag(tag: str, text: str) -> Optional[str]:
     return m.group(1) if m else None
 
 
+# Largest Sonos response accepted, and the longest one may take. Anything on the LAN can answer on
+# :1400, and http.client's timeout applies to each socket read, so a slow trickle or an endless body
+# would otherwise be buffered until memory runs out. Mirrors SonosUpnpClient.MaxResponseBytes (C#)
+# and SonosUPnPClient.maxResponseBytes (Swift).
+SONOS_MAX_RESPONSE_BYTES = 1024 * 1024
+
+
+def read_capped(resp: Any, timeout: float, limit: int = SONOS_MAX_RESPONSE_BYTES) -> bytes:
+    """The body of an http.client response, refusing more than `limit` bytes or 2 x `timeout` seconds."""
+    deadline = time.monotonic() + max(1.0, timeout) * 2
+    reader = getattr(resp, "read1", None) or resp.read
+    buf = bytearray()
+    while True:
+        chunk = reader(65536)
+        if not chunk:
+            return bytes(buf)
+        buf += chunk
+        if len(buf) > limit:
+            raise ValueError(f"Sonos response exceeds {limit // 1024} KB")
+        if time.monotonic() > deadline:
+            raise TimeoutError("Sonos response took too long")
+
+
 def sonos_get(ip: str, path: str, timeout: float = 2.0) -> Optional[str]:
     if not ip:
         return None
@@ -556,7 +579,7 @@ def sonos_get(ip: str, path: str, timeout: float = 2.0) -> Optional[str]:
     try:
         conn.request("GET", path)
         resp = conn.getresponse()
-        return resp.read().decode("utf-8", errors="replace")
+        return read_capped(resp, timeout).decode("utf-8", errors="replace")
     except Exception:
         return None
     finally:
@@ -585,7 +608,7 @@ def sonos_soap(ip: str, path: str, service: str, action: str, body: str = "", ti
             },
         )
         resp = conn.getresponse()
-        return resp.read().decode("utf-8", errors="replace")
+        return read_capped(resp, timeout).decode("utf-8", errors="replace")
     except Exception:
         return None
     finally:

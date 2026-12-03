@@ -49,6 +49,13 @@ public sealed class SonosUpnpClient
     public string Ip { get; set; }
     public string Rincon { get; set; }
 
+    /// <summary>
+    /// Largest speaker response accepted (headers and body). Real Sonos replies are a few KB to a
+    /// few hundred KB; anything on the LAN can answer on :1400, so the read is capped instead of
+    /// buffering whatever is sent until the timeout. The whole exchange is bounded by the timeout.
+    /// </summary>
+    public const int MaxResponseBytes = 1024 * 1024;
+
     public SonosUpnpClient(string ip = "", string rincon = "")
     {
         Ip = ip;
@@ -110,6 +117,8 @@ public sealed class SonosUpnpClient
                 break;
             }
             if (n <= 0) break;
+            if (ms.Length + n > MaxResponseBytes)
+                throw new InvalidDataException($"Sonos response from {Ip} exceeds {MaxResponseBytes / 1024} KB.");
             ms.Write(buf, 0, n);
         }
 
