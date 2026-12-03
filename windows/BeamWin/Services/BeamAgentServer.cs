@@ -403,7 +403,8 @@ public sealed class BeamAgentServer
         }
         catch (Exception ex)
         {
-            SpeakerErrorLog.Record($"agent {name}", ex);
+            // A wrong argument type is the caller's mistake, not something the speaker refused.
+            if (ex is not ToolArgumentException) SpeakerErrorLog.Record($"agent {name}", ex);
             return (false, ToolFailure(name, ex));
         }
     }
@@ -1124,7 +1125,7 @@ public sealed class BeamAgentServer
             try { (ok, payload) = await run().ConfigureAwait(false); }
             catch (Exception ex)
             {
-                SpeakerErrorLog.Record($"agent beam_scene {scene} / {stepName}", ex);
+                if (ex is not ToolArgumentException) SpeakerErrorLog.Record($"agent beam_scene {scene} / {stepName}", ex);
                 ok = false;
                 payload = ToolFailure(stepName, ex);
             }
@@ -1859,7 +1860,7 @@ public sealed class BeamAgentServer
                 try { (ok, payload) = await ExecuteStandaloneToolAsync(toolName, args).ConfigureAwait(false); }
                 catch (Exception ex)
                 {
-                    SpeakerErrorLog.Record($"agent {toolName}", ex);
+                    if (ex is not ToolArgumentException) SpeakerErrorLog.Record($"agent {toolName}", ex);
                     (ok, payload) = (false, ToolFailure(toolName, ex));
                 }
                 var node = JsonSerializer.SerializeToNode(payload, CompactJson);
