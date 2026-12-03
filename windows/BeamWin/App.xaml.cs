@@ -299,6 +299,9 @@ public partial class App : System.Windows.Application
         }
         _wasSendingAudio = sendingAudio;
 
+        if (_vm.HasListenerProblem)
+            tip = $"Port {_vm.StreamServer.Port} in use: MCP/REST off · {tip}";
+
         if (_lastIconKey != nextKey)
         {
             _lastIconKey = nextKey;

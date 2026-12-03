@@ -218,6 +218,24 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
     var sseInitialStatusProvider: (() -> String)?
     private var sseClients: [Int32] = []
     private let sseLock = NSLock()
+    /// Called (on a background queue) whenever `bindError` changes.
+    var onBindErrorChanged: ((String?) -> Void)?
+    private var bindErrorValue: String?
+    /// Why the listener is not running on `port` (for example another program holds it), or nil while it
+    /// is listening. Every client uses the fixed port, so the server never moves; it keeps retrying.
+    var bindError: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return bindErrorValue
+    }
+
+    private static let bindRetrySeconds = 5
+    // Deadlines per connection: the whole request must arrive within requestReadSeconds, and each send
+    // must make progress within its timeout, so idle, slow-drip or half-open clients are dropped.
+    private static let requestReadSeconds: TimeInterval = 15
+    private static let sendTimeoutSeconds = 15
+    private static let mediaSendTimeoutSeconds = 600 // a paused speaker stops reading for a while
+    private static let sseSendTimeoutSeconds = 5
 
     init(port: UInt16 = 18420) {
         self.port = port
@@ -359,14 +377,29 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
         return entry
     }
 
-    private func serveLoop() {
-        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { return }
-        listenFD = fd
+    private func setBindError(_ error: String?) {
+        lock.lock()
+        let changed = bindErrorValue != error
+        bindErrorValue = error
+        let callback = onBindErrorChanged
+        lock.unlock()
+        guard changed else { return }
+        if let error = error { NSLog("LocalLosslessStreamServer: %@", error) }
+        callback?(error)
+    }
 
+    /// Binds and listens on `port`, or records why it could not and returns nil.
+    private func bindListener() -> Int32? {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            setBindError("Could not create the :\(port) listener socket (errno \(errno)), so MCP, REST, phone control and media push are off. Beam keeps retrying.")
+            return nil
+        }
+
+        // SO_REUSEADDR only lets a restart bind while old connections sit in TIME_WAIT. No SO_REUSEPORT:
+        // it would let another process co-bind the port and split or capture requests, tokens and media.
         var yes: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
-        setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &yes, socklen_t(MemoryLayout<Int32>.size))
 
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
@@ -379,11 +412,41 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
                 Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
-        guard bres == 0, Darwin.listen(fd, 16) == 0 else {
+        let listening = bres == 0 && Darwin.listen(fd, 16) == 0
+        let err = errno
+        guard listening else {
             Darwin.close(fd)
-            return
+            if err == EADDRINUSE {
+                setBindError("Port \(port) is in use by another program, so MCP, REST, phone control and media push are off. Find it with: lsof -nP -iTCP:\(port) -sTCP:LISTEN. Beam keeps retrying.")
+            } else {
+                setBindError("Could not listen on port \(port) (\(String(cString: strerror(err)))), so MCP, REST, phone control and media push are off. Beam keeps retrying.")
+            }
+            return nil
         }
+        setBindError(nil)
+        return fd
+    }
 
+    private static func setSendTimeout(_ fd: Int32, seconds: Int) {
+        var tv = timeval(tv_sec: seconds, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    }
+
+    private func serveLoop() {
+        // Port taken (or still in TIME_WAIT after a restart): keep retrying, and say so meanwhile.
+        var bound: Int32? = nil
+        while running {
+            bound = bindListener()
+            if bound != nil { break }
+            for _ in 0..<Self.bindRetrySeconds {
+                if !running { return }
+                usleep(1_000_000)
+            }
+        }
+        guard let fd = bound else { return }
+        listenFD = fd
+
+        var acceptFailures = 0
         while running {
             var cli = sockaddr_in()
             var cliLen = socklen_t(MemoryLayout<sockaddr_in>.size)
@@ -392,7 +455,15 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
                     Darwin.accept(fd, $0, &cliLen)
                 }
             }
-            if cfd < 0 { continue }
+            if cfd < 0 {
+                let err = errno
+                if err == EINTR || err == ECONNABORTED { continue }
+                // Persistent errors (EMFILE, ENFILE, ENOBUFS): back off instead of spinning a core.
+                acceptFailures += 1
+                usleep(useconds_t(min(2_000_000, 50_000 * acceptFailures)))
+                continue
+            }
+            acceptFailures = 0
             var addrCopy = cli.sin_addr
             var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
             let remoteIP = inet_ntop(AF_INET, &addrCopy, &ipBuf, socklen_t(INET_ADDRSTRLEN)).map { String(cString: $0) } ?? ""
@@ -450,6 +521,8 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
     }
 
     private func handleSseClient(_ fd: Int32) {
+        // Broadcasts write to every client from one thread: a stalled client must fail fast.
+        Self.setSendTimeout(fd, seconds: Self.sseSendTimeoutSeconds)
         sseLock.lock()
         let tooMany = sseClients.count >= 16
         if !tooMany { sseClients.append(fd) }
@@ -495,8 +568,10 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
         defer { Darwin.close(fd) }
         var noSigPipe: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
-        var tv = timeval(tv_sec: 10, tv_usec: 0)
+        var tv = timeval(tv_sec: 5, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        Self.setSendTimeout(fd, seconds: Self.sendTimeoutSeconds)
+        let readDeadline = Date().addingTimeInterval(Self.requestReadSeconds)
 
         // Read HTTP headers + full Content-Length body (capped safely at 256 KB)
         let maxRequestBytes = 262_144
@@ -507,6 +582,8 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
         var contentLength = 0
 
         while rawReq.count < maxRequestBytes {
+            // SO_RCVTIMEO bounds each recv(); this bounds the whole request against slow-drip clients.
+            if Date() > readDeadline { return }
             let n = Darwin.recv(fd, &chunk, chunk.count, 0)
             if n <= 0 { break }
             rawReq.append(contentsOf: chunk[0..<n])
@@ -736,6 +813,10 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
         }
 
         let mediaEntry = lookupMedia(key, remoteIP: remoteIP, isLoopback: isLoopback)
+        if mediaEntry != nil {
+            // Media sends may pause while the speaker's buffer is full, so they get a long timeout.
+            Self.setSendTimeout(fd, seconds: Self.mediaSendTimeoutSeconds)
+        }
         let fileEntry: (url: URL, mime: String)? = mediaEntry.flatMap { e in e.url.map { (url: $0, mime: e.mime) } }
         let memEntry: (data: Data, mime: String)? = mediaEntry.flatMap { e in e.data.map { (data: $0, mime: e.mime) } }
 
@@ -1248,6 +1329,8 @@ final class BeamViewModel: ObservableObject {
     @Published var statusNote: String = ""
     /// Non-empty while config.json cannot be parsed or read (settings are not saved then).
     @Published var configProblem: String = ""
+    /// Non-empty while the :18420 listener cannot bind its port (another program holds it).
+    @Published var listenerProblem: String = ""
     @Published var isRenaming: Bool = false
     @Published var renameDraft: String = ""
     @Published var isEditingIp: Bool = false
@@ -1506,6 +1589,9 @@ final class BeamViewModel: ObservableObject {
                 }
                 return (400, Data("{\"ok\":false,\"error\":\"unknown_route\"}".utf8))
             }
+        }
+        streamServer.onBindErrorChanged = { [weak self] err in
+            DispatchQueue.main.async { self?.listenerProblem = err ?? "" }
         }
         streamServer.start()
 
@@ -2857,6 +2943,9 @@ struct BeamControlCenterView: View {
             if !vm.configProblem.isEmpty {
                 configProblemBanner
             }
+            if !vm.listenerProblem.isEmpty {
+                listenerProblemBanner
+            }
             outputRow
             volumeCard
             tabBar
@@ -3000,6 +3089,19 @@ struct BeamControlCenterView: View {
             .padding(.vertical, 6)
             .background(BeamTheme.dangerSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             .help(vm.configProblem)
+    }
+
+    // Shown while another program holds port 18420 (MCP, REST, phone control and media push are off).
+    private var listenerProblemBanner: some View {
+        Text(vm.listenerProblem)
+            .font(.system(size: 10.5))
+            .foregroundStyle(BeamTheme.danger)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(BeamTheme.dangerSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .help(vm.listenerProblem)
     }
 
     // MARK: 2. Output Capsule Row
@@ -3841,14 +3943,15 @@ struct BeamControlCenterView: View {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
                     Circle()
-                        .fill(vm.agentMcpEnabled ? BeamTheme.green : BeamTheme.textSecondary.opacity(0.6))
+                        .fill(!vm.listenerProblem.isEmpty ? BeamTheme.danger : (vm.agentMcpEnabled ? BeamTheme.green : BeamTheme.textSecondary.opacity(0.6)))
                         .frame(width: 7, height: 7)
                     Text("AI Agent / MCP")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(BeamTheme.textPrimary)
-                    Text("· :18420/mcp")
+                    Text(vm.listenerProblem.isEmpty ? "· :18420/mcp" : "· :18420 in use")
                         .font(.system(size: 9.5, design: .monospaced))
-                        .foregroundStyle(BeamTheme.textSecondary)
+                        .foregroundStyle(vm.listenerProblem.isEmpty ? BeamTheme.textSecondary : BeamTheme.danger)
+                        .help(vm.listenerProblem)
                     Spacer()
                     BeamToggleSwitch(isOn: Binding(get: { vm.agentMcpEnabled }, set: { vm.setAgentMcpEnabled($0) }))
                 }

@@ -18,7 +18,7 @@ public sealed class LocalLosslessStreamServer : IDisposable
     public Func<IPAddress, string?, bool>? AgentControlAuthorizer { get; set; }
     public Func<string, string, string, byte[], Dictionary<string, string>, Task<(int StatusCode, string ContentType, byte[] Body, Dictionary<string, string>? ExtraHeaders)>>? AgentHttpHandler { get; set; }
     public Func<string>? SseInitialStatusProvider { get; set; }
-    private TcpListener? _listener;
+    private volatile TcpListener? _listener;
     private CancellationTokenSource? _cts;
     // Media published for the speaker. Keys are 128-bit random, entries are bound to the
     // speaker they were registered for, and expire (see RegisterFile / RegisterData).
@@ -50,27 +50,82 @@ public sealed class LocalLosslessStreamServer : IDisposable
         Port = preferredPort;
     }
 
+    /// <summary>
+    /// Why the listener is not running on <see cref="Port"/> (for example another program holds it),
+    /// or null while it is listening. Every client (CLI, MCP configs, Python proxy, phone) uses the
+    /// fixed port, so the server never moves to another one; it keeps retrying instead.
+    /// </summary>
+    public string? BindError { get; private set; }
+    /// <summary>Raised (on a background thread) whenever <see cref="BindError"/> changes.</summary>
+    public event Action<string?>? BindErrorChanged;
+
+    private const int BindRetryMs = 5000;
+    // Deadlines per connection. Socket.ReceiveTimeout/SendTimeout do not apply to ReadAsync/WriteAsync,
+    // so they are enforced with a per-connection CancellationTokenSource instead.
+    private const int RequestReadTimeoutMs = 15000;   // whole request (headers and body)
+    private const int SendIdleTimeoutMs = 15000;      // each control response write
+    private const int MediaSendIdleTimeoutMs = 600000; // each media chunk (a paused speaker stops reading)
+    private const int SseWriteTimeoutMs = 5000;
+
     public void Start()
     {
-        if (_listener != null) return;
+        if (_cts != null) return;
         // Control routes require the per-install local secret even from loopback (see LocalControlGuard).
         LocalControlGuard.EnsureLocalToken();
         _cts = new CancellationTokenSource();
+        var ct = _cts.Token;
+        if (TryBind())
+        {
+            _ = Task.Run(() => AcceptLoopAsync(ct));
+            return;
+        }
+        // Port taken (or still in TIME_WAIT after a restart): keep retrying, and say so meanwhile.
+        _ = Task.Run(async () =>
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                try { await Task.Delay(BindRetryMs, ct).ConfigureAwait(false); }
+                catch (OperationCanceledException) { return; }
+                if (TryBind())
+                {
+                    await AcceptLoopAsync(ct).ConfigureAwait(false);
+                    return;
+                }
+            }
+        });
+    }
+
+    private bool TryBind()
+    {
+        var listener = new TcpListener(IPAddress.Any, Port);
         try
         {
-            _listener = new TcpListener(IPAddress.Any, Port);
-            _listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
-            _listener.Start(16);
-            Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            // Exclusive use: no other socket may co-bind this port (or one address on it) and split or
+            // capture requests, tokens and media meant for this server.
+            listener.ExclusiveAddressUse = true;
+            listener.Start(16);
         }
-        catch
+        catch (SocketException ex) when (Port != 0)
         {
-            _listener = new TcpListener(IPAddress.Any, 0);
-            _listener.Start(16);
-            Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            try { listener.Stop(); } catch { }
+            SetBindError(ex.SocketErrorCode is SocketError.AddressAlreadyInUse or SocketError.AccessDenied
+                ? $"Port {Port} is in use by another program, so MCP, REST, phone control and media push are off. " +
+                  $"Find it with: netstat -ano | findstr :{Port}. BeamWin keeps retrying."
+                : $"Could not listen on port {Port} ({ex.SocketErrorCode}), so MCP, REST, phone control and media push are off. BeamWin keeps retrying.");
+            return false;
         }
+        Port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        _listener = listener;
+        SetBindError(null);
+        return true;
+    }
 
-        _ = Task.Run(() => AcceptLoopAsync(_cts.Token));
+    private void SetBindError(string? error)
+    {
+        if (BindError == error) return;
+        BindError = error;
+        if (error != null) System.Diagnostics.Trace.WriteLine($"LocalLosslessStreamServer: {error}");
+        try { BindErrorChanged?.Invoke(error); } catch { }
     }
 
     public static string GetLocalIpForPeer(string peerIp)
@@ -211,18 +266,30 @@ public sealed class LocalLosslessStreamServer : IDisposable
 
     private async Task AcceptLoopAsync(CancellationToken ct)
     {
-        while (!ct.IsCancellationRequested && _listener != null)
+        int failures = 0;
+        while (!ct.IsCancellationRequested && _listener is { } listener)
         {
             TcpClient client;
             try
             {
-                client = await _listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
+                client = await listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
+                failures = 0;
             }
-            catch
+            catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
             {
                 break;
             }
-            _ = Task.Run(() => HandleClientAsync(client, ct), ct);
+            catch (Exception ex)
+            {
+                // Transient accept errors (resource exhaustion, aborted handshakes): back off and keep
+                // serving instead of stopping the server or spinning.
+                failures++;
+                System.Diagnostics.Trace.WriteLine($"LocalLosslessStreamServer: accept failed ({ex.Message})");
+                try { await Task.Delay(Math.Min(2000, 50 * failures), ct).ConfigureAwait(false); }
+                catch (OperationCanceledException) { break; }
+                continue;
+            }
+            _ = Task.Run(() => HandleClientAsync(client, ct));
         }
     }
 
@@ -239,8 +306,10 @@ public sealed class LocalLosslessStreamServer : IDisposable
                 if (!await wlock.WaitAsync(1500).ConfigureAwait(false)) return;
                 try
                 {
-                    await stream.WriteAsync(payload).ConfigureAwait(false);
-                    await stream.FlushAsync().ConfigureAwait(false);
+                    // A stalled client must not hold the write lock forever.
+                    using var wcts = new CancellationTokenSource(SseWriteTimeoutMs);
+                    await stream.WriteAsync(payload, wcts.Token).ConfigureAwait(false);
+                    await stream.FlushAsync(wcts.Token).ConfigureAwait(false);
                 }
                 catch
                 {
@@ -255,8 +324,11 @@ public sealed class LocalLosslessStreamServer : IDisposable
         }
     }
 
-    private async Task HandleSseClientAsync(NetworkStream stream, CancellationToken ct)
+    private async Task HandleSseClientAsync(NetworkStream stream, CancellationTokenSource connCts)
     {
+        // The connection token has no deadline while idle; each write arms a short one.
+        var ct = connCts.Token;
+        connCts.CancelAfter(SseWriteTimeoutMs);
         if (_sseClients.Count >= 16)
         {
             var full = Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"too_many_sse_clients\"}");
@@ -282,6 +354,7 @@ public sealed class LocalLosslessStreamServer : IDisposable
             await stream.WriteAsync(initBytes, ct).ConfigureAwait(false);
         }
         await stream.FlushAsync(ct).ConfigureAwait(false);
+        connCts.CancelAfter(Timeout.Infinite);
 
         long id = Interlocked.Increment(ref _sseIdSeq);
         var wlock = new SemaphoreSlim(1, 1);
@@ -295,8 +368,10 @@ public sealed class LocalLosslessStreamServer : IDisposable
                 if (!await wlock.WaitAsync(2000, ct).ConfigureAwait(false)) break;
                 try
                 {
+                    connCts.CancelAfter(SseWriteTimeoutMs);
                     await stream.WriteAsync(ping, ct).ConfigureAwait(false);
                     await stream.FlushAsync(ct).ConfigureAwait(false);
+                    connCts.CancelAfter(Timeout.Infinite);
                 }
                 finally
                 {
@@ -308,7 +383,8 @@ public sealed class LocalLosslessStreamServer : IDisposable
         finally
         {
             _sseClients.TryRemove(id, out _);
-            wlock.Dispose();
+            // wlock is deliberately not disposed: a broadcast task may still hold it and call Release().
+            // SemaphoreSlim owns no unmanaged handle unless AvailableWaitHandle is used.
         }
     }
 
@@ -322,10 +398,16 @@ public sealed class LocalLosslessStreamServer : IDisposable
         return -1;
     }
 
-    private async Task HandleClientAsync(TcpClient client, CancellationToken ct)
+    private async Task HandleClientAsync(TcpClient client, CancellationToken serverCt)
     {
         using (client)
         {
+            // All reads and writes below use this per-connection token. Its deadline is re-armed for each
+            // phase: the whole request must arrive within RequestReadTimeoutMs, and each response write
+            // must make progress within its idle timeout, so idle or half-open clients are dropped.
+            using var connCts = CancellationTokenSource.CreateLinkedTokenSource(serverCt);
+            var ct = connCts.Token;
+            connCts.CancelAfter(RequestReadTimeoutMs);
             try
             {
                 client.ReceiveTimeout = 10000;
@@ -368,6 +450,7 @@ public sealed class LocalLosslessStreamServer : IDisposable
                 }
 
                 if (headerEnd < 0) return;
+                connCts.CancelAfter(SendIdleTimeoutMs);
                 var fullBuf = reqMs.ToArray();
                 var headerText = Encoding.UTF8.GetString(fullBuf, 0, headerEnd);
                 var bodyOffset = headerEnd + 4;
@@ -485,11 +568,15 @@ public sealed class LocalLosslessStreamServer : IDisposable
                         }
                         client.ReceiveTimeout = Timeout.Infinite;
                         client.SendTimeout = 5000;
-                        await HandleSseClientAsync(stream, ct).ConfigureAwait(false);
+                        await HandleSseClientAsync(stream, connCts).ConfigureAwait(false);
                         return;
                     }
 
+                    // Tool calls may take a while (volume ramps, speaker round trips): no deadline while the
+                    // handler runs, then a fresh one for writing the response.
+                    connCts.CancelAfter(Timeout.Infinite);
                     var (code, contentType, body, extraHeaders) = await AgentHttpHandler(method, key.ToLowerInvariant(), queryString, reqBody, reqHeaders).ConfigureAwait(false);
+                    connCts.CancelAfter(SendIdleTimeoutMs);
                     string statusText = code switch
                     {
                         200 => "200 OK",
@@ -569,7 +656,9 @@ public sealed class LocalLosslessStreamServer : IDisposable
 
                     if (BeamLinkHandler != null)
                     {
+                        connCts.CancelAfter(Timeout.Infinite);
                         var (code, body) = BeamLinkHandler(method, key.ToLowerInvariant());
+                        connCts.CancelAfter(SendIdleTimeoutMs);
                         string statusText = code switch
                         {
                             200 => "200 OK",
@@ -605,7 +694,9 @@ public sealed class LocalLosslessStreamServer : IDisposable
 
                     if (PixelAudioHandler != null)
                     {
+                        connCts.CancelAfter(Timeout.Infinite);
                         var (code, body) = PixelAudioHandler(method, key.ToLowerInvariant());
+                        connCts.CancelAfter(SendIdleTimeoutMs);
                         string statusText = code switch
                         {
                             200 => "200 OK",
@@ -645,6 +736,8 @@ public sealed class LocalLosslessStreamServer : IDisposable
                 }
 
                 var media = LookupMedia(key, remoteIp);
+                // Media writes may pause while the speaker's buffer is full, so they get a long idle timeout.
+                connCts.CancelAfter(MediaSendIdleTimeoutMs);
 
                 if (media?.Data is { } memData)
                 {
@@ -683,6 +776,7 @@ public sealed class LocalLosslessStreamServer : IDisposable
                             var toRead = (int)Math.Min(chunk.Length, remaining);
                             var n = await fs.ReadAsync(chunk.AsMemory(0, toRead), ct).ConfigureAwait(false);
                             if (n <= 0) break;
+                            connCts.CancelAfter(MediaSendIdleTimeoutMs);
                             await stream.WriteAsync(chunk.AsMemory(0, n), ct).ConfigureAwait(false);
                             remaining -= n;
                         }

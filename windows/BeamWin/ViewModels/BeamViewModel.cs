@@ -718,6 +718,25 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
     private void OnConfigProblemChanged(string? problem) =>
         _dispatcher.BeginInvoke(() => ConfigProblem = problem);
 
+    private string? _listenerProblem;
+    /// <summary>
+    /// Set while the :18420 listener cannot bind its port (another program holds it): MCP, REST, phone
+    /// control and media push are then unavailable, so the flyout and tray say so. Null while listening.
+    /// </summary>
+    public string? ListenerProblem
+    {
+        get => _listenerProblem;
+        private set
+        {
+            if (SetField(ref _listenerProblem, value))
+            {
+                OnPropertyChanged(nameof(HasListenerProblem));
+                TrayNeedsUpdate?.Invoke();
+            }
+        }
+    }
+    public bool HasListenerProblem => !string.IsNullOrEmpty(_listenerProblem);
+
     // AI Agent / MCP Server settings (Hardware tab)
     private bool _agentMcpEnabled = true;
     public bool AgentMcpEnabled
@@ -1000,7 +1019,9 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
         StreamServer.AgentControlAuthorizer = BeamAgentServer.AuthorizeAgentRequest;
         StreamServer.AgentHttpHandler = AgentServer.HandleHttpAsync;
         StreamServer.SseInitialStatusProvider = () => AgentServer.BuildSseStatusJson();
+        StreamServer.BindErrorChanged += err => _dispatcher.BeginInvoke(() => ListenerProblem = err);
         StreamServer.Start();
+        _listenerProblem = StreamServer.BindError;
 
         LinkEngine.StateChanged += snap => _dispatcher.BeginInvoke(() =>
         {
