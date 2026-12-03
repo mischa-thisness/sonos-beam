@@ -2,6 +2,7 @@ package us.thisness.beampixel
 
 import android.Manifest
 import android.app.Activity
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -26,11 +27,35 @@ class DirectCastConsentActivity : AppCompatActivity() {
         const val EXTRA_TARGET_IP = "target_ip"
         const val EXTRA_TARGET_HOST = "target_host"
 
+        /** Set by the widgets' Play/Stop: toggle Direct UDP (stop it if running, else ask for consent). */
+        const val EXTRA_TOGGLE = "toggle"
+
         fun createIntent(ctx: Context, targetIp: String = "", targetHost: String = ""): Intent =
             Intent(ctx, DirectCastConsentActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 putExtra(EXTRA_TARGET_IP, targetIp)
                 putExtra(EXTRA_TARGET_HOST, targetHost)
+            }
+
+        /**
+         * Play/Stop for home-screen widgets in Direct UDP mode. A widget click that opens this activity
+         * directly is a foreground launch; a broadcast receiver that starts it later (after network
+         * I/O) is a background activity start, which Android 10+ may silently block.
+         */
+        fun togglePendingIntent(ctx: Context, requestCode: Int): PendingIntent =
+            PendingIntent.getActivity(
+                ctx,
+                requestCode,
+                createIntent(ctx).putExtra(EXTRA_TOGGLE, true),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+        /** The Play/Stop PendingIntent for the current capture mode. */
+        fun streamTogglePendingIntent(ctx: Context, requestCode: Int): PendingIntent =
+            if (BeamPrefs.getCaptureMode(ctx) == CaptureMode.DIRECT_UDP) {
+                togglePendingIntent(ctx, requestCode)
+            } else {
+                BeamActionReceiver.pendingAction(ctx, BeamActionReceiver.ACTION_TOGGLE_STREAM, requestCode)
             }
     }
 
@@ -62,12 +87,36 @@ class DirectCastConsentActivity : AppCompatActivity() {
                 putExtra(DirectUdpAudioService.EXTRA_TARGET_HOST, resolvedTargetHost)
             }
             ContextCompat.startForegroundService(this, svcIntent)
+            if (BeamPrefs.getRouteToBeamOnStart(applicationContext)) {
+                // Switch the Beam to Optical TV only once capture was granted.
+                val appCtx = applicationContext
+                CoroutineScope(Dispatchers.IO).launch {
+                    SonosUpnpClient.switchToOpticalTv(
+                        BeamPrefs.getSonosIp(appCtx),
+                        BeamController.getCachedState(appCtx).sonosRincon
+                    )
+                }
+            }
         }
         finish()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (intent?.getBooleanExtra(EXTRA_TOGGLE, false) == true) {
+            // Widget Play/Stop. The widget may be stale (stream already running, or mode changed).
+            val appCtx = applicationContext
+            if (DirectUdpAudioService.isRunning.get()) {
+                DirectUdpAudioService.stop(appCtx)
+                finish()
+                return
+            }
+            if (BeamPrefs.getCaptureMode(appCtx) != CaptureMode.DIRECT_UDP) {
+                CoroutineScope(Dispatchers.IO).launch { BeamController.toggleStream(appCtx) }
+                finish()
+                return
+            }
+        }
         if (!BeamPrefs.hasUsableLinkKey(applicationContext)) {
             // BeamLink v2: Direct UDP packets are encrypted with the pairing key, so ask for it
             // before Android's capture consent instead of streaming something the desktop drops.

@@ -68,8 +68,8 @@ class BeamToggleWidgetProvider : AppWidgetProvider() {
             views.setInt(R.id.widget_toggle_badge, "setBackgroundResource", badgeBg)
             views.setTextColor(R.id.widget_toggle_badge, badgeColor)
 
-            // Root & badge tap -> 1-tap toggle Pixel -> Sonos Beam
-            val togglePi = BeamActionReceiver.pendingAction(ctx, BeamActionReceiver.ACTION_TOGGLE_STREAM, 201)
+            // Root & badge tap -> 1-tap toggle Pixel -> Sonos Beam (opens the consent screen directly in Direct UDP mode)
+            val togglePi = DirectCastConsentActivity.streamTogglePendingIntent(ctx, 201)
             views.setOnClickPendingIntent(R.id.widget_toggle_root, togglePi)
             views.setOnClickPendingIntent(R.id.widget_toggle_badge, togglePi)
 

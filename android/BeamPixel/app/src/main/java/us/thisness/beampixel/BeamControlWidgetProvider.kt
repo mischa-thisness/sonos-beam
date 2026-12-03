@@ -113,9 +113,10 @@ class BeamControlWidgetProvider : AppWidgetProvider() {
             views.setOnClickPendingIntent(R.id.widget_ctrl_open, openPi)
             views.setOnClickPendingIntent(R.id.widget_ctrl_vol_label, openPi)
 
+            // Opens the consent screen directly in Direct UDP mode (no background activity start).
             views.setOnClickPendingIntent(
                 R.id.widget_ctrl_stream_btn,
-                BeamActionReceiver.pendingAction(ctx, BeamActionReceiver.ACTION_TOGGLE_STREAM, 301)
+                DirectCastConsentActivity.streamTogglePendingIntent(ctx, 301)
             )
             views.setOnClickPendingIntent(
                 R.id.widget_ctrl_refresh,

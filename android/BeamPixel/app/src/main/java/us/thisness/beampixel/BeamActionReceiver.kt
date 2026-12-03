@@ -48,7 +48,12 @@ class BeamActionReceiver : BroadcastReceiver() {
                     ACTION_TOGGLE_STREAM -> {
                         val needsConsent = BeamController.toggleStream(appCtx)
                         if (needsConsent) {
+                            // Only a widget built before the switch to Direct UDP gets here: start
+                            // the consent screen at once (toggleStream does no I/O in this mode)
+                            // and rebuild the widgets so their Play opens it directly next time.
                             appCtx.startActivity(DirectCastConsentActivity.createIntent(appCtx))
+                            BeamToggleWidgetProvider.updateAll(appCtx)
+                            BeamControlWidgetProvider.updateAll(appCtx)
                         }
                     }
                     ACTION_REFRESH -> BeamController.refreshAll(appCtx)

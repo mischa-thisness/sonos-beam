@@ -141,6 +141,12 @@ class MainActivity : AppCompatActivity() {
         btnToggleSpeech = findViewById(R.id.btn_toggle_speech)
     }
 
+    /** The widgets' Play/Stop target depends on the capture mode, so rebuild them when it changes. */
+    private fun refreshWidgetActions() {
+        BeamToggleWidgetProvider.updateAll(applicationContext)
+        BeamControlWidgetProvider.updateAll(applicationContext)
+    }
+
     private fun wireControls() {
         findViewById<TextView>(R.id.btn_refresh).setOnClickListener {
             scope.launch { BeamController.refreshAll(applicationContext) }
@@ -162,10 +168,12 @@ class MainActivity : AppCompatActivity() {
         btnModeHost.setOnClickListener {
             BeamPrefs.setCaptureMode(applicationContext, CaptureMode.HOST_BRIDGE)
             renderModeSelector()
+            refreshWidgetActions()
         }
         btnModeUdp.setOnClickListener {
             BeamPrefs.setCaptureMode(applicationContext, CaptureMode.DIRECT_UDP)
             renderModeSelector()
+            refreshWidgetActions()
         }
 
         btnPixelMute.setOnClickListener {

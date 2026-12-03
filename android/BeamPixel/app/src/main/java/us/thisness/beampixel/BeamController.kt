@@ -160,12 +160,9 @@ object BeamController {
 
         val mode = BeamPrefs.getCaptureMode(ctx)
         if (mode == CaptureMode.DIRECT_UDP) {
-            // Ensure Beam switches to Optical TV if requested
-            if (BeamPrefs.getRouteToBeamOnStart(ctx)) {
-                val sonosIp = BeamPrefs.getSonosIp(ctx)
-                SonosUpnpClient.switchToOpticalTv(sonosIp, cur.sonosRincon)
-            }
-            return true // caller opens DirectCastConsentActivity
+            // No network I/O here: the caller must open DirectCastConsentActivity at once, while it
+            // may still start an activity. The activity switches the Beam to Optical TV after consent.
+            return true
         }
 
         // Host Bridge Mode (All Apps, zero popups, mutes Pixel speaker)
