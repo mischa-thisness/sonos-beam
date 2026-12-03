@@ -1771,7 +1771,8 @@ final class BeamViewModel: ObservableObject {
         self.configProblem = BeamConfigStore.problem ?? ""
 
         // An earlier run that was killed or crashed while Secondary may have left the Mac on BlackHole.
-        BeamLinkEngine.restoreOutputLeftByPreviousRun()
+        // Not for --render-preview (startEngines false): a running Beam.app may be Secondary right now.
+        if startEngines { BeamLinkEngine.restoreOutputLeftByPreviousRun() }
         let initialMac = MacAudioHelper.inspect()
         self.macAudio = initialMac
         self.wasHeadphonesSelected = initialMac.isHeadphonesSelected
