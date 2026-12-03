@@ -1586,8 +1586,8 @@ def main():
         return
 
     if cmd == "autoplay":
-        uuid = beam["rincon"] if args.state == "on" else ""
-        soap_call(ip, "/DeviceProperties/Control", "DeviceProperties", "SetAutoplayRoomUUID", f"<RoomUUID>{uuid}</RoomUUID><Source>TV</Source>")
+        room_uuid = beam["rincon"] if args.state == "on" else ""
+        soap_call(ip, "/DeviceProperties/Control", "DeviceProperties", "SetAutoplayRoomUUID", f"<RoomUUID>{room_uuid}</RoomUUID><Source>TV</Source>")
         emit({"tv_autoplay": args.state == "on"}, [f"Sonos {beam['room']} TV Autoplay -> {args.state.upper()}"])
         return
 
@@ -1694,10 +1694,13 @@ def main():
         if not msg:
             emit({"ok": False, "error": "Empty TTS text"}, ["✗ Provide text to speak"])
             sys.exit(1)
-        tmp_path = Path(tempfile.gettempdir()) / f"beam-tts-{uuid.uuid4().hex}.wav"
+        tmp_dir = Path(tempfile.mkdtemp(prefix="beam-tts-"))  # private 0700 directory
+        tmp_path = tmp_dir / "announcement.wav"
         try:
             r = subprocess.run(
-                ["/usr/bin/say", "-v", "Samantha", "-r", "190", "-o", str(tmp_path), "--file-format=WAVE", "--data-format=LEI16@48000", msg],
+                # Text goes to say on stdin ("-f -"), never on argv, so it cannot be parsed as an option.
+                ["/usr/bin/say", "-v", "Samantha", "-r", "190", "-o", str(tmp_path), "--file-format=WAVE", "--data-format=LEI16@48000", "-f", "-"],
+                input=msg,
                 capture_output=True,
                 text=True,
                 check=False,
@@ -1709,6 +1712,7 @@ def main():
         finally:
             try:
                 tmp_path.unlink(missing_ok=True)
+                tmp_dir.rmdir()
             except Exception:
                 pass
         res = _push_audio_to_beam(beam, title="Announcement", data=wav_bytes, auto_return=True, max_wait_sec=60.0)

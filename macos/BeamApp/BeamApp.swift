@@ -2208,12 +2208,22 @@ final class BeamViewModel: ObservableObject {
         let targetPeerIP = self.ip
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
-            let tmpPath = "/tmp/beam-tts-\(UUID().uuidString).wav"
+            // Per-user temp dir (not shared /tmp). The text never goes on argv: say reads it from
+            // stdin ("-f -"), so agent-supplied text cannot be parsed as a say option.
+            let tmpPath = FileManager.default.temporaryDirectory
+                .appendingPathComponent("beam-tts-\(UUID().uuidString).wav").path
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/say")
-            p.arguments = ["-v", "Samantha", "-r", "190", "-o", tmpPath, "--file-format=WAVE", "--data-format=LEI16@48000", clean]
-            try? p.run()
-            p.waitUntilExit()
+            p.arguments = ["-v", "Samantha", "-r", "190", "-o", tmpPath, "--file-format=WAVE", "--data-format=LEI16@48000", "-f", "-"]
+            let stdin = Pipe()
+            p.standardInput = stdin
+            // If say exits early, a write must fail with EPIPE instead of raising SIGPIPE in the app.
+            _ = fcntl(stdin.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+            if (try? p.run()) != nil {
+                try? stdin.fileHandleForWriting.write(contentsOf: Data(clean.utf8))
+                try? stdin.fileHandleForWriting.close()
+                p.waitUntilExit()
+            }
             if let data = try? Data(contentsOf: URL(fileURLWithPath: tmpPath)) {
                 try? FileManager.default.removeItem(atPath: tmpPath)
                 let streamURL = self.streamServer.registerData(data, peerIP: targetPeerIP, ext: "wav", mime: "audio/wav")
