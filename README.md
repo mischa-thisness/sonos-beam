@@ -4,7 +4,7 @@
 </p>
 <!-- sovereign-studio:hero:end -->
 
-# Sonos Beam Control Suite, BeamLink & BeamPixel (v1.5.0)
+# Sonos Beam Control Suite, BeamLink & BeamPixel (v1.6.0)
 
 [![Release](https://img.shields.io/github/v/release/mischa-thisness/sonos-beam?style=flat-square)](https://github.com/mischa-thisness/sonos-beam/releases)
 [![CI](https://github.com/mischa-thisness/sonos-beam/actions/workflows/ci.yml/badge.svg)](https://github.com/mischa-thisness/sonos-beam/actions/workflows/ci.yml)
@@ -211,7 +211,7 @@ sonos-beam/
 ### 2. Build & Run (or Download Prebuilt Releases)
 
 #### macOS
-Download `Beam-v1.5.0-macos-arm64.zip` from [GitHub Releases](https://github.com/mischa-thisness/sonos-beam/releases) (drag `Beam.app` to `/Applications`), or build from source:
+Download the latest `Beam-v<version>-macos-arm64.zip` from [GitHub Releases](https://github.com/mischa-thisness/sonos-beam/releases) (drag `Beam.app` to `/Applications`), or build from source:
 ```bash
 git clone https://github.com/mischa-thisness/sonos-beam.git
 cd sonos-beam
@@ -239,7 +239,7 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/us.thisness.beam.plist
 ```
 
 #### Windows 11
-Download `BeamWin-v1.5.0-win-x64.zip` from [GitHub Releases](https://github.com/mischa-thisness/sonos-beam/releases), extract it, and run `BeamWin.exe --tray` — or build from source:
+Download the latest `BeamWin-v<version>-win-x64.zip` from [GitHub Releases](https://github.com/mischa-thisness/sonos-beam/releases), extract it, and run `BeamWin.exe --tray` — or build from source:
 ```powershell
 git clone https://github.com/mischa-thisness/sonos-beam.git
 cd sonos-beam\windows

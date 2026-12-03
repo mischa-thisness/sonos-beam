@@ -1,0 +1,10 @@
+<Project>
+  <!-- One version for every component: the repository's VERSION file (see CHANGELOG.md). BeamWin.exe
+       and BeamCli.exe get it as their assembly/file/product version. The SDK appends the git commit
+       to the informational version, which the BeamWin version flag prints, so builds from HEAD and
+       from a release tag can be told apart. -->
+  <PropertyGroup>
+    <BeamVersionFile>$(MSBuildThisFileDirectory)..\VERSION</BeamVersionFile>
+    <Version>$([System.IO.File]::ReadAllText('$(BeamVersionFile)').Trim())</Version>
+  </PropertyGroup>
+</Project>

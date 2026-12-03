@@ -1,4 +1,4 @@
-# BeamWin — Native Windows 11 Sonos Beam Tray Applet, CLI & MCP Server (v1.5.0)
+# BeamWin — Native Windows 11 Sonos Beam Tray Applet, CLI & MCP Server (v1.6.0)
 
 Native `.NET 10` WPF + Win32 system-tray control center for Sonos Beam Gen 2 (and compatible Sonos soundbars) with 1:1 feature parity with macOS `Beam.app` — direct UPnP/SOAP on port `1400` over Wi-Fi/LAN or direct Ethernet, zero cloud dependency.
 
@@ -39,6 +39,7 @@ Native `.NET 10` WPF + Win32 system-tray control center for Sonos Beam Gen 2 (an
   BeamWin.exe --keepalive [status|on|off|toggle] [--json]  # optical keep-alive in the running tray
   BeamWin.exe --scene <cinema|music|late_night|focus_headphones|meeting_mute|stealth_hardware|tv_reset> [--volume N] [--json]
   BeamWin.exe --doctor [--json]                            # read-only health check; exit 1 when a check fails
+  BeamWin.exe --version                                    # version from the repo's VERSION file, plus the git commit
   BeamWin.exe --chime
   BeamWin.exe --tts "Dinner is ready"
   BeamWin.exe --push "C:\Music\track.flac"

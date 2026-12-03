@@ -75,6 +75,7 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
+        findViewById<TextView>(R.id.txt_footer).text = getString(R.string.footer_text, BuildConfig.VERSION_NAME)
 
         bindViews()
         wireControls()

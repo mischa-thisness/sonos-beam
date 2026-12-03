@@ -1,4 +1,4 @@
-# Sonos Beam Control Suite, BeamLink & BeamPixel (v1.5.0)
+# Sonos Beam Control Suite, BeamLink & BeamPixel (v1.6.0)
 
 > Zero-cloud, ultra-low-latency Sonos Beam control center, symmetrical dual-PC audio bridge (BeamLink), native Android companion (BeamPixel), and embedded MCP/REST/SSE AI agent server across macOS, Windows 11, and Android.
 

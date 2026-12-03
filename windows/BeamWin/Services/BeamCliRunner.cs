@@ -38,7 +38,7 @@ public static class BeamCliRunner
             or "--pixel-audio" or "--pixel"
             or "--beamlink" or "--link"
             or "--mcp" or "--mcp-config" or "--config" or "--devices"
-            or "--help" or "-h";
+            or "--help" or "-h" or "--version";
     }
 
     public static int Run(string[] args)
@@ -245,6 +245,12 @@ public static class BeamCliRunner
         string cmd = filtered[0].ToLowerInvariant();
         string? arg1 = filtered.Count > 1 ? filtered[1] : null;
 
+        if (cmd == "--version")
+        {
+            Console.WriteLine("BeamWin " + BeamAgentServer.ProductVersion);
+            return 0;
+        }
+
         if (cmd is "--help" or "-h")
         {
             Console.WriteLine(
@@ -260,7 +266,7 @@ public static class BeamCliRunner
                 "--pixel-audio [status|on|off|start|beam|stop|toggle|gain <0..150>|mute [on|off|toggle]|buffer <35|50|80>|dup [on|off|toggle]] [--json] | " +
                 "--mcp (stdio MCP server) | --mcp-config [http|claude|stdio|vscode|python] | " +
                 "--config [check|path|get <key>|set <key> <value>] [--json] | " +
-                "--devices [list|classify] [--json]");
+                "--devices [list|classify] [--json] | --version");
             return 0;
         }
 

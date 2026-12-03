@@ -271,7 +271,9 @@ enum BeamHTTPGuard {
 }
 
 final class BeamAgentServer: @unchecked Sendable {
-    static let serverVersion = "1.5.0"
+    /// CFBundleShortVersionString, which build.sh sets from the repository's VERSION file.
+    static let serverVersion: String =
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.0.0-dev"
     static let supportedProtocols: Set<String> = [
         "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-01-26"
     ]

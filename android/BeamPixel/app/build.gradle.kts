@@ -10,6 +10,19 @@ plugins {
 // the repository; without the variables the debug APK is built as before.
 val releaseKeystore: String? = System.getenv("BEAMPIXEL_KEYSTORE")?.trim()?.takeIf { it.isNotEmpty() }
 
+// One version for every component: the repository's VERSION file (MAJOR.MINOR.PATCH, see CHANGELOG.md).
+// versionCode is derived from it (MAJOR * 10000 + MINOR * 100 + PATCH), so it rises with every release.
+val beamVersion: String = rootProject.file("../../VERSION").readText().trim()
+val beamVersionCode: Int = run {
+    val parts = beamVersion.split(".")
+    require(parts.size == 3 && parts.all { p -> p.isNotEmpty() && p.all { it.isDigit() } }) {
+        "VERSION must be MAJOR.MINOR.PATCH, got '$beamVersion'"
+    }
+    val (major, minor, patch) = parts.map { it.toInt() }
+    require(minor < 100 && patch < 100) { "VERSION minor and patch must be below 100 for versionCode" }
+    major * 10000 + minor * 100 + patch
+}
+
 android {
     namespace = "us.thisness.beampixel"
     compileSdk = 35
@@ -18,8 +31,13 @@ android {
         applicationId = "us.thisness.beampixel"
         minSdk = 29
         targetSdk = 35
-        versionCode = 4
-        versionName = "1.4.0"
+        versionCode = beamVersionCode
+        versionName = beamVersion
+    }
+
+    buildFeatures {
+        // BuildConfig.VERSION_NAME is shown in the main screen footer.
+        buildConfig = true
     }
 
     signingConfigs {

@@ -1,6 +1,7 @@
 using System.IO;
 using System.Net;
 using System.Net.Http;
+using System.Reflection;
 using System.Security;
 using System.Text;
 using System.Text.Json;
@@ -21,7 +22,16 @@ namespace BeamWin.Services;
 /// </summary>
 public sealed class BeamAgentServer
 {
-    public const string ServerVersion = "1.5.0";
+    /// <summary>Product version from the repository's VERSION file (windows/Directory.Build.props), without the
+    /// "+commit" suffix the SDK adds to the informational version.</summary>
+    public static readonly string ServerVersion = ProductVersion.Split('+')[0];
+
+    /// <summary>Full informational version, e.g. "1.6.0+&lt;commit&gt;", printed by <c>BeamWin.exe --version</c>.</summary>
+    public static string ProductVersion =>
+        typeof(BeamAgentServer).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
+        ?? typeof(BeamAgentServer).Assembly.GetName().Version?.ToString(3)
+        ?? "0.0.0";
+
     private static readonly HashSet<string> SupportedProtocols = new(StringComparer.Ordinal)
     {
         "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-01-26"

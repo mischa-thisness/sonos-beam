@@ -60,6 +60,7 @@ WINDOWS_ONLY = {
     "--mcp": "stdio MCP server built into BeamWin.exe; on macOS it is mcp/sonos_beam_mcp.py",
     "--help": "argparse provides -h/--help on macOS",
     "-h": "argparse provides -h/--help on macOS",
+    "--version": "argparse provides --version on macOS",
     "--volume": "alias of --vol (macOS: alias `volume`)",
     "--tv": "alias of --optical (macOS: `tv`)",
     "--pixel": "alias of --pixel-audio (macOS: `pixel`)",

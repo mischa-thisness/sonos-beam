@@ -1,4 +1,4 @@
-# MCP & AI Agent Integration (`sonos-beam` v1.5.0)
+# MCP & AI Agent Integration (`sonos-beam` v1.6.0)
 
 `sonos-beam` ships as a **first-class, AI-agent-native audio platform** with zero cloud dependencies. Whenever `Beam.app` (macOS) or `BeamWin.exe` (Windows) is running, it exposes:
 

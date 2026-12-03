@@ -617,7 +617,6 @@
             android:layout_marginTop="12dp"
             android:fontFamily="monospace"
             android:gravity="center"
-            android:text="BeamPixel v1.4.0 · UDP :18422 / HTTP :18420 / UPnP :1400"
             android:textColor="@color/beam_text_secondary"
             android:textSize="10.5sp" />
     </LinearLayout>

@@ -1,4 +1,4 @@
-# Sonos Beam, BeamLink, BeamPixel & Embedded MCP — Technical Architecture (v1.5.0)
+# Sonos Beam, BeamLink, BeamPixel & Embedded MCP — Technical Architecture (v1.6.0)
 
 ## 1. Example Hardware & Network Topology
 All IPs, room names, peer hostnames, and device serials are configured at runtime in `~/.config/sonos-beam/config.json` (with automatic SSDP discovery for Sonos speakers):

@@ -13,7 +13,6 @@
     <RootNamespace>BeamCli</RootNamespace>
     <InvariantGlobalization>true</InvariantGlobalization>
     <ApplicationIcon Condition="Exists('..\BeamWin\Assets\beam.ico')">..\BeamWin\Assets\beam.ico</ApplicationIcon>
-    <Version>1.5.0</Version>
     <Product>BeamWin — Sonos Beam Control Center (console CLI)</Product>
     <ContinuousIntegrationBuild Condition="'$(CI)' == 'true'">true</ContinuousIntegrationBuild>
   </PropertyGroup>

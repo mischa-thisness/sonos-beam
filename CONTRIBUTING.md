@@ -44,6 +44,10 @@ python3 mcp/sonos_beam_mcp.py --self-test
 - **Zero-Cloud Architecture:** All Sonos UPnP, BeamLink UDP, Android audio, and AI agent traffic must remain strictly local or over your private network.
 - **Zero-PII Hygiene:** Never commit personal hostnames, private Tailscale domains, LAN/Tailscale IPs, Sonos UDNs, device serial numbers, tokens, emails, or hardcoded user home directories. Use RFC 5737 / RFC 6598 documentation placeholders (`192.168.1.20`, `100.64.0.20`, `Studio-Mac`, `Desk-PC`) in examples and docs.
 
+## Versioning & Releases
+
+`VERSION` at the repository root is the only place to change the version (`MAJOR.MINOR.PATCH`). BeamWin and BeamCli read it in `windows/Directory.Build.props`, `macos/BeamApp/build.sh` stamps it into the installed `Info.plist`, and BeamPixel's Gradle build derives `versionName` and `versionCode` (`MAJOR * 10000 + MINOR * 100 + PATCH`) from it. The copies that cannot read the file at run time (`SERVER_VERSION` in `mcp/sonos_beam_mcp.py`, `VERSION` in `macos/cli/sonos-beam`, `CFBundleShortVersionString` in `macos/BeamApp/Info.plist` and the `(vX.Y.Z)` document headers) are checked by `tests/test_version_sync.py`, so update them in the same commit. Record user-visible changes under the top section of `CHANGELOG.md`; at release time give that section its date and tag the commit `vX.Y.Z`.
+
 ## Pull Request Checklist
 
 1. Confirm `dotnet build windows/BeamWin/BeamWin.csproj -c Release` succeeds with 0 errors (when editing C#).

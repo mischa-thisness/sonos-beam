@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-sonos_beam_mcp.py — Universal Zero-Dependency Stdio MCP Server for Sonos Beam, BeamLink & Android Audio (v1.5.0).
+sonos_beam_mcp.py — Universal Zero-Dependency Stdio MCP Server for Sonos Beam, BeamLink & Android Audio (v1.6.0).
 
 Pure Python 3 stdlib (supported releases, 3.11+) (zero pip packages required). Works on macOS, Windows, and Linux:
   1. Fast Path (Live Desktop App): Proxies MCP JSON-RPC 2.0 to the embedded Streamable HTTP MCP
@@ -42,7 +42,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from xml.sax.saxutils import escape as xml_escape
 
-SERVER_VERSION = "1.5.0"
+# Kept equal to the repository's VERSION file by tests/test_version_sync.py (this script also
+# runs on its own, bundled in Beam.app and next to BeamWin.exe, where VERSION is not available).
+SERVER_VERSION = "1.6.0"
 SUPPORTED_PROTOCOLS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-01-26"}
 
 PRESETS = {
@@ -1364,6 +1366,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Sonos Beam & BeamLink Universal Stdio MCP Server")
     parser.add_argument("--print-config", choices=["http", "claude", "cursor", "antigravity", "codex", "vscode", "stdio"])
     parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--version", action="version", version=f"sonos_beam_mcp {SERVER_VERSION}")
     args = parser.parse_args()
 
     if args.print_config:

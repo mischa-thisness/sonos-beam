@@ -7,5 +7,6 @@
     <string name="widget_control_label">Sonos Beam Controls</string>
     <string name="widget_control_desc">Play Pixel on Sonos Beam + Volume, Mute, Optical TV, Night, Speech, and Speaker Dup</string>
     <string name="notif_channel_name">Beam Audio Streaming</string>
+    <string name="footer_text">BeamPixel v%1$s · UDP :18422 / HTTP :18420 / UPnP :1400</string>
     <string name="notif_channel_desc">Active Direct UDP audio stream to Sonos Beam host</string>
 </resources>

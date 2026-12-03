@@ -40,6 +40,9 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
+# Kept equal to the repository's VERSION file by tests/test_version_sync.py.
+VERSION = "1.6.0"
+
 KEEPALIVE_BIN = Path.home() / ".local" / "bin" / "sonos-spdif-keepalive"
 SWITCH_AUDIO = shutil.which("SwitchAudioSource") or "/opt/homebrew/bin/SwitchAudioSource"
 
@@ -1658,6 +1661,7 @@ def main():
     parser = argparse.ArgumentParser(prog="sonos-beam", description="Low-latency macOS + Sonos Beam switcher (no Sonos App)")
     parser.add_argument("--ip", help="Override/pin Sonos Beam LAN IP")
     parser.add_argument("--json", action="store_true", help="Output JSON")
+    parser.add_argument("--version", action="version", version=f"sonos-beam {VERSION}")
     sub = parser.add_subparsers(dest="cmd")
 
     sub.add_parser("status", help="Show macOS CoreAudio + Sonos Beam status")

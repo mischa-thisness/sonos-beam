@@ -15,8 +15,14 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_BUNDLE="/Applications/Beam.app"
 SDK_PATH="$(xcrun --show-sdk-path)"
 OUT_BIN="${BEAM_OUT:-${DIR}/Beam}"
+# Single version source for every component (see CHANGELOG.md).
+BEAM_VERSION="$(tr -d '[:space:]' < "${DIR}/../../VERSION")"
+if [[ ! "$BEAM_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "VERSION must be MAJOR.MINOR.PATCH, got '${BEAM_VERSION}'" >&2
+  exit 1
+fi
 
-echo "==> 1. Compiling native arm64 Beam.app..."
+echo "==> 1. Compiling native arm64 Beam.app ${BEAM_VERSION}..."
 swiftc -O -whole-module-optimization \
   -target arm64-apple-macosx14.0 \
   -sdk "$SDK_PATH" \
@@ -54,6 +60,7 @@ sleep 0.3
 mkdir -p "${APP_BUNDLE}/Contents/MacOS"
 cp "$OUT_BIN" "${APP_BUNDLE}/Contents/MacOS/Beam"
 cp "${DIR}/Info.plist" "${APP_BUNDLE}/Contents/Info.plist"
+plutil -replace CFBundleShortVersionString -string "$BEAM_VERSION" "${APP_BUNDLE}/Contents/Info.plist"
 chmod +x "${APP_BUNDLE}/Contents/MacOS/Beam"
 # The stdio MCP server travels with the app, so "Copy MCP Config" (stdio) can name an absolute path
 # that does not depend on where the repository was cloned. Copied before signing.
