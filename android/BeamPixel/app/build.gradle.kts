@@ -39,7 +39,11 @@ android {
             if (releaseKeystore != null) {
                 signingConfig = signingConfigs.getByName("release")
             }
-            isMinifyEnabled = false
+            // R8 shrinks, optimizes and obfuscates the release APK and drops unused
+            // Material/AppCompat resources. Manifest components and library consumer rules
+            // are kept automatically; app-specific rules live in proguard-rules.pro.
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

@@ -214,6 +214,14 @@ jobs:
           if [ -x ./gradlew ]; then GRADLE=./gradlew; else GRADLE=gradle; fi
           "$GRADLE" --no-daemon --stacktrace testDebugUnitTest assembleDebug
 
+      # Unsigned (no BEAMPIXEL_KEYSTORE in CI): checks that the R8-minified,
+      # resource-shrunk release APK still builds.
+      - name: Release APK (R8 minify + resource shrinking)
+        working-directory: android/BeamPixel
+        run: |
+          if [ -x ./gradlew ]; then GRADLE=./gradlew; else GRADLE=gradle; fi
+          "$GRADLE" --no-daemon --stacktrace assembleRelease
+
       - name: Android lint (report only until lint findings are triaged)
         working-directory: android/BeamPixel
         continue-on-error: true
@@ -221,7 +229,7 @@ jobs:
           if [ -x ./gradlew ]; then GRADLE=./gradlew; else GRADLE=gradle; fi
           "$GRADLE" --no-daemon lintDebug
 
-      - name: Upload unit test and lint reports
+      - name: Upload unit test and lint reports and R8 mapping
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -229,6 +237,7 @@ jobs:
           path: |
             android/BeamPixel/app/build/reports/
             android/BeamPixel/app/build/test-results/
+            android/BeamPixel/app/build/outputs/mapping/release/
           if-no-files-found: ignore
 
   macos-config-store:
