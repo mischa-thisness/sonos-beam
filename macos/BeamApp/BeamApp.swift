@@ -768,14 +768,12 @@ final class LocalLosslessStreamServer: @unchecked Sendable {
         }
     }
 
-    /// sseQueue only. Forgets `fd`; cancelling its read source closes the socket.
+    /// sseQueue only. Forgets `fd`; cancelling its read source closes the socket. Only a registered
+    /// subscriber is closed, so a repeated drop never closes a descriptor that has reused the number.
     private func dropSseClient(_ fd: Int32) {
+        guard let source = sseReadSources.removeValue(forKey: fd) else { return }
         sseClients.removeAll { $0 == fd }
-        if let source = sseReadSources.removeValue(forKey: fd) {
-            source.cancel()
-        } else {
-            Darwin.close(fd)
-        }
+        source.cancel()
     }
 
     /// Takes over `fd` as an SSE subscriber. Returns true when the stream now owns the socket (it is
