@@ -45,11 +45,24 @@ final class OpticalKeepAlive: @unchecked Sendable {
     /// True while this app's keep-alive or a CLI-started helper is running.
     var isActive: Bool { isRunning || Self.legacyHelperPID() != nil }
 
+    /// File name of the helper binary the CLI starts (KEEPALIVE_BIN in macos/cli/sonos-beam).
+    static let legacyHelperName = "sonos-spdif-keepalive"
+
     static func legacyHelperPID() -> pid_t? {
         guard let text = try? String(contentsOfFile: legacyPidPath, encoding: .utf8),
               let pid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 0,
-              Darwin.kill(pid, 0) == 0 else { return nil }
+              Darwin.kill(pid, 0) == 0, isLegacyHelper(pid) else { return nil }
         return pid
+    }
+
+    /// The PID file survives reboots and helper crashes, so its number may since belong to another
+    /// process. It is trusted only while that process runs the helper binary, so the app never
+    /// shows an unrelated process as the keep-alive or sends it SIGTERM.
+    private static func isLegacyHelper(_ pid: pid_t) -> Bool {
+        var buf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        guard proc_pidpath(pid, &buf, UInt32(buf.count)) > 0 else { return false }
+        let path = buf.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
+        return (path as NSString).lastPathComponent == legacyHelperName
     }
 
     /// Switches the keep-alive on for the adapter `uid` (empty: no adapter connected). Returns nil

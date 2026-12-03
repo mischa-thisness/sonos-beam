@@ -1049,13 +1049,55 @@ def beam_switch_to_tv(beam: dict, zero_delay: bool = True, unmute: bool = True, 
 # Optical Keep-Alive Manager (delegates to tiny native CoreAudio binary)
 # ---------------------------------------------------------------------------
 
+def _process_exe_name(pid: int) -> Optional[str]:
+    """File name of the executable a live process runs, or None when it cannot be read."""
+    try:
+        libsystem = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        libsystem.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+        libsystem.proc_pidpath.restype = ctypes.c_int
+        buf = ctypes.create_string_buffer(4096)
+        if libsystem.proc_pidpath(pid, buf, len(buf)) > 0:
+            return os.path.basename(buf.value.decode("utf-8", "replace"))
+    except Exception:
+        pass
+    try:
+        out = subprocess.run(["/bin/ps", "-o", "comm=", "-p", str(pid)], capture_output=True,
+                             text=True, timeout=3, stdin=subprocess.DEVNULL).stdout.strip()
+    except Exception:
+        return None
+    return os.path.basename(out) if out else None
+
+
+def _keepalive_pid_state(pid: int) -> str:
+    """'helper' when `pid` is our keep-alive helper, 'other' when it is gone or another program,
+    'unknown' when it is alive but its executable cannot be read.
+
+    The PID file survives reboots and helper crashes, so its number may since have been given to
+    an unrelated process; reporting or signalling that one would be wrong.
+    """
+    if pid <= 0:
+        return "other"
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return "other"  # gone, or owned by another user (the helper always runs as us)
+    name = _process_exe_name(pid)
+    if name is None:
+        return "unknown"
+    return "helper" if name == KEEPALIVE_BIN.name else "other"
+
+
 def keepalive_status() -> dict:
     if KEEPALIVE_PID_FILE.exists():
         try:
             pid = int(KEEPALIVE_PID_FILE.read_text().strip())
-            os.kill(pid, 0)
-            return {"running": True, "pid": pid}
         except Exception:
+            pid = 0
+        state = _keepalive_pid_state(pid)
+        if state == "helper":
+            return {"running": True, "pid": pid}
+        if state == "other":
+            # Stale: the helper is gone and the number is free or reused.
             try:
                 KEEPALIVE_PID_FILE.unlink()
             except Exception:
