@@ -28,6 +28,8 @@
     <string>Beam uses BlackHole 2ch audio input to stream Mac system audio over low-latency LAN to your paired computer when acting as Secondary.</string>
     <key>NSAudioCaptureUsageDescription</key>
     <string>Beam captures system audio to stream low-latency audio over LAN to your paired PC.</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Beam finds and controls your Sonos speaker on the local network, and streams audio to your paired computer and phone over BeamLink.</string>
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsLocalNetworking</key>

@@ -20,6 +20,8 @@ Requires macOS 14+ (Apple Silicon), Xcode Command Line Tools (`swiftc`), and a s
 cd macos/BeamApp
 ./build.sh
 ```
+**Stable signing identity.** macOS ties the Microphone (BlackHole capture for Secondary), Accessibility (volume keys) and Local Network grants to the app's code signature. Without a certificate `build.sh` signs ad-hoc, the signature changes with every build, and macOS may ask again (or keep a stale denial) after each rebuild. To keep grants across rebuilds, create a self-signed certificate once: Keychain Access → Certificate Assistant → Create a Certificate…, name `Beam Local Signing`, identity type Self Signed Root, certificate type Code Signing. `build.sh` picks it up automatically; set `BEAM_SIGN_IDENTITY` to use another identity (for example a Developer ID). If Secondary shows `Microphone access is off for Beam`, allow Beam in System Settings → Privacy & Security → Microphone and choose Secondary again.
+
 Older toolchains (macOS 14, or macOS 15 with pre-26 Command Line Tools) build the panel with the `NSVisualEffectView` vibrancy background; the macOS 26 Liquid Glass panel (`NSGlassEffectView`) is compiled in only with Xcode 26 / Swift 6.2 or newer. Wrap any other macOS 26-only API in `#if compiler(>=6.2)` as well as `#available`, since `#available` alone does not hide a symbol the SDK lacks.
 
 ### Android (`android/BeamPixel`)

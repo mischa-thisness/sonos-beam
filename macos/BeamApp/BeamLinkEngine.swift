@@ -1,4 +1,5 @@
 import AudioToolbox
+import AVFoundation
 import CoreAudio
 import CryptoKit
 import Darwin
@@ -1338,6 +1339,29 @@ final class BeamLinkEngine: @unchecked Sendable {
             return
         }
 
+        // BlackHole capture needs Microphone access. A denied grant makes capture return silence
+        // instead of failing, so check it before the Mac output is switched away to BlackHole.
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .denied, .restricted:
+            stateLock.lock()
+            statusDetail = Self.microphoneDeniedStatus
+            stateLock.unlock()
+            return
+        case .notDetermined:
+            // Ask now. Capture stays silent until the user answers, so start the sender again on a yes.
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+                guard granted, let self = self else { return }
+                self.roleQueue.async {
+                    self.stateLock.lock()
+                    let stillClient = self.activeRole == .client
+                    self.stateLock.unlock()
+                    if stillClient { self.startClientSender() }
+                }
+            }
+        default:
+            break
+        }
+
         // Remember the current default output by UID (in memory and in config.json, so a crash or kill
         // while Secondary can be undone at the next launch), then switch to silent BlackHole 2ch.
         let curDev = Self.defaultOutputDevice()
@@ -1380,7 +1404,16 @@ final class BeamLinkEngine: @unchecked Sendable {
         }
     }
 
+    static let microphoneDeniedStatus = "Microphone access is off for Beam: allow it in System Settings → Privacy & Security → Microphone, then choose Secondary again"
+
     private func startClientCaptureUnit(deviceId bhIn: AudioDeviceID, bufferFrames: UInt32) {
+        let micAccess = AVCaptureDevice.authorizationStatus(for: .audio)
+        if micAccess == .denied || micAccess == .restricted {
+            stateLock.lock()
+            statusDetail = Self.microphoneDeniedStatus
+            stateLock.unlock()
+            return
+        }
         if let existing = inAU {
             AudioOutputUnitStop(existing)
             AudioUnitUninitialize(existing)
@@ -1457,7 +1490,7 @@ final class BeamLinkEngine: @unchecked Sendable {
         } else {
             AudioComponentInstanceDispose(iau)
             stateLock.lock()
-            statusDetail = "Grant Microphone access to Beam.app"
+            statusDetail = "BlackHole capture could not start (check BlackHole 2ch in Audio MIDI Setup)"
             stateLock.unlock()
         }
     }

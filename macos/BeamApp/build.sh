@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Usage: ./build.sh               compile, install to /Applications/Beam.app and ad-hoc sign
+# Usage: ./build.sh               compile, install to /Applications/Beam.app and sign (stable identity
+#                                 from $BEAM_SIGN_IDENTITY or "Beam Local Signing", else ad-hoc)
 #        ./build.sh --no-install  compile only (CI); output path from $BEAM_OUT (default ./Beam)
 set -euo pipefail
 
@@ -21,7 +22,7 @@ swiftc -O -whole-module-optimization \
   -sdk "$SDK_PATH" \
   -framework AppKit -framework SwiftUI -framework Combine -framework Foundation \
   -framework CoreAudio -framework AudioToolbox -framework UniformTypeIdentifiers -framework Network \
-  -framework UserNotifications -framework ServiceManagement \
+  -framework UserNotifications -framework ServiceManagement -framework AVFoundation \
   "${DIR}/BeamConfigStore.swift" \
   "${DIR}/SonosDiscovery.swift" \
   "${DIR}/OpticalKeepAlive.swift" \
@@ -55,5 +56,24 @@ cp "${DIR}/Info.plist" "${APP_BUNDLE}/Contents/Info.plist"
 chmod +x "${APP_BUNDLE}/Contents/MacOS/Beam"
 rm -f "$OUT_BIN"
 
-codesign --force --deep --sign - --identifier "us.thisness.beam" "$APP_BUNDLE"
+# macOS keys Microphone, Accessibility and Local Network grants to the code signature. An ad-hoc
+# signature changes with every build, so those grants are lost (or silently stop applying) after a
+# rebuild. Sign with a stable identity when one is available: $BEAM_SIGN_IDENTITY (a Developer ID or
+# any code-signing certificate name / SHA-1), else a keychain certificate named "Beam Local Signing".
+SIGN_IDENTITY="${BEAM_SIGN_IDENTITY:-}"
+if [[ -z "$SIGN_IDENTITY" ]]; then
+  # No -v: a self-signed certificate is not "valid" (untrusted root) but codesign can still use it.
+  IDENTITIES="$(security find-identity -p codesigning 2>/dev/null || true)"
+  if [[ "$IDENTITIES" == *'"Beam Local Signing"'* ]]; then
+    SIGN_IDENTITY="Beam Local Signing"
+  fi
+fi
+if [[ -n "$SIGN_IDENTITY" ]]; then
+  echo "==> Signing with \"${SIGN_IDENTITY}\" (permission grants survive rebuilds)"
+  codesign --force --deep --sign "$SIGN_IDENTITY" --identifier "us.thisness.beam" "$APP_BUNDLE"
+else
+  echo "==> Ad-hoc signing. macOS may ask again for Microphone / Accessibility / Local Network access"
+  echo "    after each rebuild; see CONTRIBUTING.md (stable signing identity) to avoid that."
+  codesign --force --deep --sign - --identifier "us.thisness.beam" "$APP_BUNDLE"
+fi
 ls -lh "${APP_BUNDLE}/Contents/MacOS/Beam"
