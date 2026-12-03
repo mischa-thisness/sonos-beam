@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- BeamCli.exe: console-subsystem front end for the CLI built into BeamWin.exe. BeamWin.exe is a
+       GUI-subsystem (WinExe) program, so cmd.exe and PowerShell do not wait for it and drop its exit
+       code unless its output is piped. BeamCli.exe runs BeamWin.exe with the same arguments, relays
+       stdin, stdout and stderr, waits for it and returns its exit code. windows\build.ps1 publishes
+       it next to BeamWin.exe. No package references, so no lock file is needed. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>BeamCli</AssemblyName>
+    <RootNamespace>BeamCli</RootNamespace>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <ApplicationIcon Condition="Exists('..\BeamWin\Assets\beam.ico')">..\BeamWin\Assets\beam.ico</ApplicationIcon>
+    <Version>1.5.0</Version>
+    <Product>BeamWin — Sonos Beam Control Center (console CLI)</Product>
+    <ContinuousIntegrationBuild Condition="'$(CI)' == 'true'">true</ContinuousIntegrationBuild>
+  </PropertyGroup>
+
+  <!-- Same release hardening as BeamWin.csproj: no startup hooks, deterministic, embedded PDB,
+       no local build paths in the binary. -->
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <StartupHookSupport>false</StartupHookSupport>
+    <Deterministic>true</Deterministic>
+    <DebugType>embedded</DebugType>
+    <PathMap>$(MSBuildProjectDirectory)\=/_/</PathMap>
+  </PropertyGroup>
+</Project>

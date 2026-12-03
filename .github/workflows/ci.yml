@@ -126,6 +126,9 @@ jobs:
       - name: Build BeamWin
         run: dotnet build windows/BeamWin/BeamWin.csproj -c Release --nologo
 
+      - name: Build BeamCli (console front end)
+        run: dotnet build windows/BeamCli/BeamCli.csproj -c Release --nologo
+
       # Fails on any NuGet package, direct or transitive, with a published advisory.
       - name: Check NuGet packages for known vulnerabilities
         shell: pwsh
@@ -156,6 +159,7 @@ jobs:
         shell: pwsh
         run: |
           $env:BEAMWIN_EXE = (Resolve-Path windows/BeamWin/bin/Release/net10.0-windows/BeamWin.exe).Path
+          $env:BEAMCLI_EXE = (Resolve-Path windows/BeamCli/bin/Release/net10.0-windows/BeamCli.exe).Path
           python -m unittest discover -s tests -v
 
       - name: BeamWin --smoke-test (media server, chime/TTS, XAML window; no speaker needed)
@@ -183,6 +187,10 @@ jobs:
           $out = Join-Path $env:RUNNER_TEMP "BeamWin-win-x64"
           dotnet publish windows/BeamWin/BeamWin.csproj -c Release -r win-x64 --self-contained false -o $out --nologo
           if ($LASTEXITCODE) { throw "dotnet publish failed" }
+          dotnet publish windows/BeamCli/BeamCli.csproj -c Release -r win-x64 --self-contained false -o $out --nologo
+          if ($LASTEXITCODE) { throw "dotnet publish (BeamCli) failed" }
+          & (Join-Path $out "BeamCli.exe") --config no-such-subcommand 2>$null
+          if ($LASTEXITCODE -ne 2) { throw "published BeamCli.exe did not return BeamWin's exit code (got $LASTEXITCODE)" }
           $pdbs = @(Get-ChildItem $out -Recurse -Filter *.pdb)
           if ($pdbs.Count) { $pdbs.FullName; throw "publish output contains separate .pdb files" }
           if (Select-String -Path (Join-Path $out "BeamWin.dll") -SimpleMatch $env:GITHUB_WORKSPACE -Quiet) {

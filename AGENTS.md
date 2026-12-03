@@ -5,7 +5,7 @@ Read `README.md` and `docs/ARCHITECTURE.md` for architecture, protocol, and setu
 ## Quick Orientation
 - **Public Repo (MIT):** `https://github.com/mischa-thisness/sonos-beam`
 - **Components:**
-  - **Windows (`windows/BeamWin/`):** `.NET 10` WPF + WASAPI tray app, CLI, and embedded MCP/REST/SSE server (`windows/build.ps1`, Raycast scripts in `windows/raycast/`).
+  - **Windows (`windows/BeamWin/`):** `.NET 10` WPF + WASAPI tray app, CLI, and embedded MCP/REST/SSE server (`windows/build.ps1`, Raycast scripts in `windows/raycast/`); `windows/BeamCli/` is the console front end `BeamCli.exe` that runs the CLI so shells wait for it and get its exit code.
   - **macOS (`macos/BeamApp/`, `macos/cli/`):** SwiftUI + CoreAudio menu bar app with embedded MCP/REST/SSE and built-in speaker discovery (`SonosDiscovery.swift`) and optical keep-alive (`OpticalKeepAlive.swift`) (`macos/BeamApp/build.sh`), optional Python CLI `macos/cli/sonos-beam` with its own keep-alive helper `macos/cli/spdif_keepalive.c` (the app does not run either), optional Hammerspoon volume-key script (`macos/hammerspoon/sonos-beam-ctrl.lua`), LaunchAgent template (`macos/launchagents/us.thisness.beam.plist`), and Raycast scripts (`macos/raycast/`).
   - **Android (`android/BeamPixel/`):** Kotlin companion app (`us.thisness.beampixel`, Quick Settings Tile + 2×1 & 4×2 Home Screen Widgets; build/install via `android/install.sh` or `android/install.ps1`).
   - **AI / MCP (`mcp/`, `skills/`, `llms.txt`):** Universal zero-dependency stdio MCP server (`mcp/sonos_beam_mcp.py`), portable skill (`skills/sonos-beam/SKILL.md`), and embedded Streamable HTTP MCP (`http://127.0.0.1:18420/mcp`), OpenAPI 3.1 (`/openapi.json`), and live SSE (`/api/v1/events`) in both desktop apps.

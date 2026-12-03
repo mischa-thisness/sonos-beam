@@ -44,6 +44,7 @@ Native `.NET 10` WPF + Win32 system-tray control center for Sonos Beam Gen 2 (an
   BeamWin.exe --mcp-config [http|claude|stdio|vscode|python]
   BeamWin.exe --config [check|path|get <key>|set <key> <value>] [--json]   # config.json only; exit 3 = file broken, nothing written
   ```
+  **Scripts and exit codes:** `BeamWin.exe` is a GUI-subsystem program, so `cmd.exe` and PowerShell do not wait for it and do not see its exit code unless its output is piped or redirected. For scripting use **`BeamCli.exe`** (published next to `BeamWin.exe` by `build.ps1`): it takes the same arguments, runs `BeamWin.exe`, relays stdin/stdout/stderr, waits and exits with BeamWin's exit code (`0` ok, `1` error, `2` usage error, bad value or, for `--status`, speaker offline, `3` config file unusable), so `%ERRORLEVEL%` and `$LASTEXITCODE` work. Ctrl+C or closing the console also ends the command (e.g. a running `--push`). Without `BeamCli.exe`, pipe the output instead: `BeamWin.exe --status | Out-String` waits and sets `$LASTEXITCODE`.
 
 ## Build & Publish
 Requires the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) on Windows 11 (x64); `global.json` at the repo root pins the 10.0 SDK band.
@@ -56,4 +57,4 @@ cd windows
 # Or if upgrading a running tray instance:
 .\build.ps1 -RestartTray
 ```
-Output is published to `windows\BeamWin\publish\BeamWin.exe`.
+Output is published to `windows\BeamWin\publish\BeamWin.exe`, with the console CLI front end `BeamCli.exe` next to it.

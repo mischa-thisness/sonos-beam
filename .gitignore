@@ -19,6 +19,8 @@ windows/BeamWin/bin/
 windows/BeamWin/obj/
 windows/BeamWin/publish/
 windows/BeamWin/publish_stage/
+windows/BeamCli/bin/
+windows/BeamCli/obj/
 *.user
 *.suo
 *.cache

@@ -26,15 +26,20 @@ $projectDir = Join-Path $PSScriptRoot 'BeamWin'
 $publishDir = Join-Path $projectDir 'publish'
 $stageDir   = Join-Path $projectDir 'publish_stage'
 
-$pubArgs = @('publish', (Join-Path $projectDir 'BeamWin.csproj'), '-c', 'Release', '-r', 'win-x64', '--self-contained', $(if ($SelfContained) { 'true' } else { 'false' }))
+$commonArgs = @('-c', 'Release', '-r', 'win-x64', '--self-contained', $(if ($SelfContained) { 'true' } else { 'false' }))
 if ($SingleFile) {
-    $pubArgs += @('-p:PublishSingleFile=true', '-p:IncludeNativeLibrariesForSelfExtract=true')
+    $commonArgs += @('-p:PublishSingleFile=true', '-p:IncludeNativeLibrariesForSelfExtract=true')
 }
-$pubArgs += @('-o', $stageDir)
+$commonArgs += @('-o', $stageDir)
 
 Write-Host "==> Publishing BeamWin to $stageDir ..."
-& dotnet @pubArgs
+& dotnet publish (Join-Path $projectDir 'BeamWin.csproj') @commonArgs
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
+
+# BeamCli.exe: console front end next to BeamWin.exe, so shells wait for CLI commands and see their exit codes.
+Write-Host "==> Publishing BeamCli to $stageDir ..."
+& dotnet publish (Join-Path $PSScriptRoot 'BeamCli\BeamCli.csproj') @commonArgs
+if ($LASTEXITCODE -ne 0) { throw "dotnet publish (BeamCli) failed with exit code $LASTEXITCODE" }
 
 if ($RestartTray) {
     Write-Host "==> Stopping BeamWin ..."
@@ -52,7 +57,7 @@ New-Item -ItemType Directory -Force -Path $publishDir | Out-Null
 Copy-Item -Path (Join-Path $stageDir '*') -Destination $publishDir -Recurse -Force
 Remove-Item -Recurse -Force $stageDir -ErrorAction SilentlyContinue
 
-Write-Host "==> Published: $(Join-Path $publishDir 'BeamWin.exe')"
+Write-Host "==> Published: $(Join-Path $publishDir 'BeamWin.exe') (console CLI: $(Join-Path $publishDir 'BeamCli.exe'))"
 
 if ($RestartTray) {
     Write-Host "==> Restarting BeamWin (--tray) ..."

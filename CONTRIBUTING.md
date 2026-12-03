@@ -8,11 +8,12 @@ Thank you for your interest in contributing to **Sonos Beam Control Suite, BeamL
 Requires the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) on Windows 11 (x64). `global.json` pins SDK 10.0.100 or any later 10.0.x SDK, so older SDKs refuse to build:
 ```powershell
 dotnet build windows\BeamWin\BeamWin.csproj -c Release
+dotnet build windows\BeamCli\BeamCli.csproj -c Release   # console front end for the CLI
 # Optional full single-file publish:
 cd windows
 .\build.ps1
 ```
-NuGet packages are pinned by `windows/BeamWin/packages.lock.json` (exact versions and content hashes). A local restore updates it when you change a `PackageReference`; commit it in the same change, because CI restores in locked mode and fails on a stale lock file. Release builds are deterministic, embed the PDB in `BeamWin.dll` and map the project directory to `/_/`, so published binaries carry no local paths; CI uploads the win-x64 publish output as the `BeamWin-win-x64` artifact.
+NuGet packages are pinned by `windows/BeamWin/packages.lock.json` (exact versions and content hashes). A local restore updates it when you change a `PackageReference`; commit it in the same change, because CI restores in locked mode and fails on a stale lock file. Release builds are deterministic, embed the PDB in `BeamWin.dll` and map the project directory to `/_/`, so published binaries carry no local paths. `windows/BeamCli` (BeamCli.exe, no packages) is published next to BeamWin.exe by `build.ps1`; the tests in `tests/test_cli_shim.py` run it when `BEAMCLI_EXE` and `BEAMWIN_EXE` are set. CI uploads the win-x64 publish output as the `BeamWin-win-x64` artifact.
 
 ### macOS (`macos/BeamApp` & `macos/cli`)
 Requires macOS 14+ (Apple Silicon), Xcode Command Line Tools (`swiftc`), and a supported Python 3 (3.11+; CI tests 3.11 and the latest 3.x):

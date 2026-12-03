@@ -164,6 +164,7 @@ sonos-beam/
 │   └── launchagents/             # us.thisness.beam.plist LaunchAgent template
 ├── windows/
 │   ├── BeamWin/                  # .NET 10 WPF + WASAPI tray app, CLI & embedded MCP
+│   ├── BeamCli/                  # BeamCli.exe console front end (waits, returns exit codes)
 │   ├── raycast/                  # Windows Raycast Script Commands (beam-*.ps1)
 │   └── build.ps1                 # Single-command publish & optional tray restart
 ├── android/
