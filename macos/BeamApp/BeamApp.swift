@@ -1208,6 +1208,8 @@ struct MacAudioState: Equatable {
     var defaultMuted: Bool = false
     var spdifConnected: Bool = false
     var spdifDeviceName: String = ""
+    /// CoreAudio UID of the S/PDIF adapter (the optical keep-alive plays to it by UID).
+    var spdifDeviceUID: String = ""
     var spdifSampleRate: Int = 48000
     var spdifBits: Int = 24
     var spdifHwLatencyMs: Double = 2.08
@@ -1249,8 +1251,6 @@ struct MacAudioState: Equatable {
 }
 
 enum MacAudioHelper {
-    static let cliBin = NSString(string: "~/.local/bin/sonos-beam").expandingTildeInPath
-    static let keepAlivePidPath = NSString(string: "~/.config/sonos-beam/keepalive.pid").expandingTildeInPath
     static var configPath: String { BeamConfigStore.path }
     static let launchAgentPath = NSString(string: "~/Library/LaunchAgents/us.thisness.beam.plist").expandingTildeInPath
 
@@ -1416,6 +1416,7 @@ enum MacAudioHelper {
                     if isSpdif {
                         st.spdifConnected = true
                         st.spdifDeviceName = name
+                        st.spdifDeviceUID = getStringProp(d, kAudioDevicePropertyDeviceUID) ?? ""
                         let sr = getDoubleProp(d, kAudioDevicePropertyNominalSampleRate) ?? 48000.0
                         st.spdifSampleRate = Int(sr)
                         let dLat = getUInt32Prop(d, kAudioDevicePropertyLatency, kAudioDevicePropertyScopeOutput) ?? 0
@@ -1443,26 +1444,11 @@ enum MacAudioHelper {
             return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
         }
 
-        if let pidStr = try? String(contentsOfFile: keepAlivePidPath, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
-           let pid = Int32(pidStr), pid > 0, Darwin.kill(pid, 0) == 0 {
-            st.keepAliveRunning = true
-        }
+        // Follows the adapter being unplugged, replugged or replaced while the keep-alive is on.
+        let keepAlive = OpticalKeepAlive.shared
+        keepAlive.reconcile(spdifDeviceUID: st.spdifConnected && !st.spdifDeviceUID.isEmpty ? st.spdifDeviceUID : nil)
+        st.keepAliveRunning = keepAlive.isActive
         return st
-    }
-
-    static func runCLI(_ args: [String], completion: (() -> Void)? = nil) {
-        DispatchQueue.global(qos: .userInitiated).async {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: cliBin)
-            p.arguments = args
-            p.standardOutput = Pipe()
-            p.standardError = Pipe()
-            try? p.run()
-            p.waitUntilExit()
-            if let completion = completion {
-                DispatchQueue.main.async { completion() }
-            }
-        }
     }
 
     // config.json access lives in BeamConfigStore: a file that cannot be parsed is never
@@ -1475,6 +1461,60 @@ enum MacAudioHelper {
     @discardableResult
     static func updateConfig(_ mutate: (inout [String: Any]) -> Void) -> Bool {
         return BeamConfigStore.update(mutate)
+    }
+}
+
+/// Speaker discovery for the window, the menu bar and beam_discover: SonosDiscovery (native SSDP +
+/// :1400 sweep) plus the rule for what may be written into config.json. Beam.app needs no CLI for it.
+enum SpeakerDiscovery {
+    /// Runs discovery and writes the speaker SonosDiscovery.selectSpeaker picks (`pin` as in
+    /// beam_discover) into config.json. `allowSweep` false is SSDP only (automatic offline retries).
+    /// The result has the fields of the CLI's `discover --json` and BeamWin's beam_discover.
+    static func run(pin: Bool?, allowSweep: Bool) -> [String: Any] {
+        let found = SonosDiscovery.discover(
+            allowSweep: allowSweep,
+            fetchDescription: { ip in try? SonosUPnPClient(ip: ip).get(path: "/xml/device_description.xml") },
+            sanitize: { value, fallback in LanText.sanitize(value, fallback: fallback) })
+        let cfg = BeamConfigStore.load()
+        let configuredRincon = ((cfg["beam_rincon"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let chosen = SonosDiscovery.selectSpeaker(found, configuredRincon: configuredRincon,
+                                                  configuredIp: cfg["beam_ip"] as? String, pin: pin)
+        var pinned: DiscoveredSonos?
+        var saveFailed = false
+        if let c = chosen {
+            let saved = BeamConfigStore.update { cfg in
+                cfg["beam_ip"] = c.ip
+                if !c.rincon.isEmpty { cfg["beam_rincon"] = c.rincon }
+                cfg["beam_room"] = c.room
+                cfg["beam_model"] = c.model
+            }
+            if saved { pinned = c } else { saveFailed = true }
+        }
+        var configuredFound: Any = NSNull()
+        if !configuredRincon.isEmpty {
+            configuredFound = found.contains {
+                $0.rincon.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(configuredRincon) == .orderedSame
+            }
+        }
+        var res: [String: Any] = [
+            "ok": !saveFailed,
+            "count": found.count,
+            "speakers": found.map { $0.json },
+            "pinned": pinned.map { $0.json as Any } ?? NSNull(),
+            "configured_speaker_found": configuredFound,
+            "untrusted_text": LanText.agentNote,
+        ]
+        if saveFailed {
+            res["error"] = "config_not_saved"
+            res["hint"] = "config.json could not be written (it is unreadable or not valid JSON), so nothing was changed."
+        } else if found.isEmpty {
+            res["hint"] = allowSweep
+                ? "No Sonos speakers answered SSDP or the LAN :1400 scan. Pass set_ip if the speaker is on another subnet or VLAN."
+                : "No Sonos speakers answered SSDP."
+        } else if chosen == nil && pin == nil {
+            res["hint"] = "The configured speaker did not answer; other Sonos speakers did. Nothing was changed. Pass pin=true or set_ip to switch to another speaker."
+        }
+        return res
     }
 }
 
@@ -2116,17 +2156,29 @@ final class BeamViewModel: ObservableObject {
         isDiscovering = true
         lastAutoDiscover = Date()
         let previousIp = ip
-        MacAudioHelper.runCLI(sweepAllowed ? ["discover"] : ["discover", "--quick"]) { [weak self] in
-            guard let self = self else { return }
-            self.isDiscovering = false
-            let cfg = MacAudioHelper.loadConfig()
-            if let bip = cfg["beam_ip"] as? String, !bip.isEmpty {
-                self.ip = bip
-                self.client.ip = bip
-                if let br = cfg["beam_rincon"] as? String, !br.isEmpty { self.client.rincon = br }
-                // An unchanged address was polled a moment ago and found offline; the regular
-                // poll timer picks the speaker up again when it returns.
-                if force || bip != previousIp { self.refresh() }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = SpeakerDiscovery.run(pin: nil, allowSweep: sweepAllowed)
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isDiscovering = false
+                let cfg = MacAudioHelper.loadConfig()
+                if let bip = cfg["beam_ip"] as? String, !bip.isEmpty {
+                    self.ip = bip
+                    self.client.ip = bip
+                    if let br = cfg["beam_rincon"] as? String, !br.isEmpty { self.client.rincon = br }
+                    // An unchanged address was polled a moment ago and found offline; the regular
+                    // poll timer picks the speaker up again when it returns.
+                    if force || bip != previousIp { self.refresh() }
+                }
+                // Automatic retries stay quiet; an explicit Rescan says why nothing changed.
+                guard force else { return }
+                if (result["error"] as? String) == "config_not_saved" {
+                    self.showSpeakerError("Rescan found a speaker, but config.json could not be saved.")
+                } else if ((result["count"] as? Int) ?? 0) == 0 {
+                    self.showSpeakerError("No Sonos speaker answered on this network. Click the address in the header to enter its IP.")
+                } else if result["pinned"] is NSNull {
+                    self.showSpeakerError("The configured speaker did not answer; other Sonos speakers did. Enter an IP in the header to switch.")
+                }
             }
         }
     }
@@ -2923,10 +2975,20 @@ final class BeamViewModel: ObservableObject {
             }
             return
         }
-        MacAudioHelper.runCLI([mode]) { [weak self] in
-            self?.linkEngine.notifyDefaultOutputChanged()
-            self?.refresh()
+        // No such output on this Mac (no optical adapter, no headphones): say so instead of doing
+        // nothing. "tv" still puts the speaker on its optical input.
+        switch mode {
+        case "tv":
+            if online && !isTVSource { returnToOpticalTV() }
+            showSpeakerError("No USB S/PDIF (optical) adapter is connected to this Mac, so its output was not changed.")
+        case "headphones":
+            showSpeakerError("No headphones are connected to this Mac.")
+        case "speakers":
+            showSpeakerError("No built-in or external speakers were found on this Mac.")
+        default:
+            break
         }
+        refresh()
     }
 
     func switchOutputByName(_ name: String) {
@@ -2944,8 +3006,19 @@ final class BeamViewModel: ObservableObject {
     }
 
     func toggleKeepAlive() {
-        MacAudioHelper.runCLI(["keepalive", "toggle"]) { [weak self] in
-            self?.refresh()
+        let spdifUID = macAudio.spdifConnected ? macAudio.spdifDeviceUID : ""
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let keepAlive = OpticalKeepAlive.shared
+            var problem: String?
+            if keepAlive.isActive {
+                keepAlive.disable()
+            } else {
+                problem = keepAlive.enable(deviceUID: spdifUID)
+            }
+            DispatchQueue.main.async {
+                if let problem = problem { self?.showSpeakerError("Optical keep-alive did not start: \(problem)") }
+                self?.refresh()
+            }
         }
     }
 
@@ -3390,7 +3463,8 @@ struct BeamControlCenterView: View {
             .help(vm.configProblem)
     }
 
-    // Shown for 8 s after the speaker refused or missed a command from this window (the control was put back).
+    // Shown for 8 s after the speaker refused or missed a command from this window (the control was put back),
+    // or after a Rescan, output switch or keep-alive toggle could not do what was asked.
     private var speakerErrorBanner: some View {
         Text(vm.speakerError)
             .font(.system(size: 10.5))

@@ -276,3 +276,9 @@ jobs:
 
       - name: Config safety & round-trip tests incl. Swift BeamConfigStore (temp config paths only)
         run: BEAM_SWIFT_CONFIG_TOOL="$RUNNER_TEMP/config-tool" python3 -m unittest discover -s tests -v
+
+      - name: Compile SonosDiscovery with its test tool
+        run: swiftc -o "$RUNNER_TEMP/discovery-tool" macos/BeamApp/SonosDiscovery.swift macos/tests/discovery-tool/main.swift
+
+      - name: Speaker discovery parsing & selection checks (Swift, no network)
+        run: '"$RUNNER_TEMP/discovery-tool"'

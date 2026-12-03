@@ -806,25 +806,12 @@ final class BeamAgentServer: @unchecked Sendable {
             return (true, ["ok": true, "pinned": ["ip": setIp, "room": room, "rincon": rincon]])
         }
 
-        // Run CLI discovery synchronously so agent receives real discovered speaker info.
-        // pin omitted: the CLI only follows the configured speaker (beam_rincon) to a new IP, or
-        // pins the best match on first run. pin=true replaces the configured speaker with the
-        // best-ranked one; pin=false lists without touching config.json.
-        var discoverArgs = ["--json", "discover"]
-        switch Self.boolArg(args, "pin") {
-        case .some(true): discoverArgs.append("--pin")
-        case .some(false): discoverArgs.append("--list")
-        case .none: break
-        }
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: MacAudioHelper.cliBin)
-        p.arguments = discoverArgs
-        let outPipe = Pipe()
-        p.standardOutput = outPipe
-        p.standardError = Pipe()
-        try? p.run()
-        p.waitUntilExit()
-        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+        // Native discovery (SSDP, then the :1400 sweep), run synchronously so the agent gets the
+        // speakers found; it takes a few seconds at most and needs no CLI. pin omitted: only the
+        // configured speaker (beam_rincon) is followed to a new IP, or the best match is pinned on
+        // first run. pin=true replaces the configured speaker with the best-ranked one; pin=false
+        // lists without touching config.json.
+        let res = SpeakerDiscovery.run(pin: Self.boolArg(args, "pin"), allowSweep: true)
         let cfg = MacAudioHelper.loadConfig()
         if let bip = cfg["beam_ip"] as? String, !bip.isEmpty {
             let br = cfg["beam_rincon"] as? String ?? ""
@@ -835,12 +822,7 @@ final class BeamAgentServer: @unchecked Sendable {
                 vm.refresh(full: true)
             }
         }
-        if let parsed = try? JSONSerialization.jsonObject(with: outData) as? [String: Any] {
-            var res = parsed
-            res["ok"] = true
-            return (true, res)
-        }
-        return (true, ["ok": true, "beam_ip": cfg["beam_ip"] as? String ?? "", "beam_room": cfg["beam_room"] as? String ?? ""])
+        return ((res["ok"] as? Bool) ?? false, res)
     }
 
     private func executeVolume(_ args: [String: Any]) throws -> (Bool, [String: Any]) {
@@ -1095,7 +1077,17 @@ final class BeamAgentServer: @unchecked Sendable {
         }
 
         if let ka = (args["keepalive"] as? String)?.lowercased(), (ka == "on" || ka == "off") {
-            MacAudioHelper.runCLI(["keepalive", ka])
+            let keepAlive = OpticalKeepAlive.shared
+            if ka == "on" {
+                let mac = MacAudioHelper.inspect()
+                if let problem = keepAlive.enable(deviceUID: mac.spdifConnected ? mac.spdifDeviceUID : "") {
+                    triggerRefresh()
+                    return (false, ["ok": false, "error": "keepalive_unavailable", "applied": applied,
+                                    "hint": "Optical keep-alive did not start: \(problem)"])
+                }
+            } else {
+                keepAlive.disable()
+            }
             applied["keepalive"] = (ka == "on")
         }
 

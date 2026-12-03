@@ -199,7 +199,7 @@ sonos-beam/
 
 | Platform | Required | Optional (for extra features) |
 |---|---|---|
-| **macOS** | macOS 14+ (Apple Silicon), Xcode Command Line Tools (`swiftc`), Python 3 | `BlackHole 2ch` (silent BeamLink Client send), `SwitchAudioSource` (`brew install switchaudio-osx`), `Hammerspoon` (global volume-key hook), `adb` + `scrcpy` (Android Host Bridge), Raycast |
+| **macOS** | macOS 14+ (Apple Silicon), Xcode Command Line Tools (`swiftc`, only to build from source) | Python 3 (the `sonos-beam` terminal CLI, Raycast/Hammerspoon scripts and the stdio MCP server), `BlackHole 2ch` (silent BeamLink Client send), `SwitchAudioSource` (`brew install switchaudio-osx`), `Hammerspoon` (global volume-key hook), `adb` + `scrcpy` (Android Host Bridge), Raycast |
 | **Windows 11** | Windows 11 (x64), [.NET 10 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/10.0) (or the .NET 10 SDK to build from source; `windows\build.ps1 -SelfContained` bundles the runtime instead) | [VB-Cable](https://vb-audio.com/Cable/) (silent BeamLink Client send), Android Platform-Tools (`adb`) + `scrcpy` (Android Host Bridge), Raycast |
 | **Android** | Android 10+ (API 29+), JDK 17+ + Android SDK (API 35) + `adb` (Gradle comes from the committed wrapper) | Wireless Debugging enabled for zero-cable Host Bridge |
 
@@ -215,19 +215,22 @@ Download `Beam-v1.5.0-macos-arm64.zip` from [GitHub Releases](https://github.com
 git clone https://github.com/mischa-thisness/sonos-beam.git
 cd sonos-beam
 
-# Install CLI helper (used for SSDP discovery and terminal/Raycast control)
-mkdir -p ~/.local/bin
-cp macos/cli/sonos-beam ~/.local/bin/sonos-beam
-chmod +x ~/.local/bin/sonos-beam
-
-# Optional: compile native optical keep-alive helper
-cc -O2 macos/cli/spdif_keepalive.c -framework CoreAudio -framework AudioToolbox -framework CoreFoundation -o ~/.local/bin/sonos-spdif-keepalive
-
 # Build & install /Applications/Beam.app
 cd macos/BeamApp
 ./build.sh
 open /Applications/Beam.app
 ```
+`Beam.app` is self-contained: speaker discovery (SSDP, then a TCP `:1400` subnet scan), output switching and the optical keep-alive are built in, so the release zip works without anything else installed. The keep-alive runs inside the app (it stops when you quit `Beam.app`); a keep-alive helper started earlier from the CLI still shows as running and can be switched off from the app.
+
+Optional terminal CLI (used by the Raycast scripts and the Hammerspoon volume-key script, not by `Beam.app`):
+```bash
+mkdir -p ~/.local/bin
+cp macos/cli/sonos-beam ~/.local/bin/sonos-beam
+chmod +x ~/.local/bin/sonos-beam
+# Only for `sonos-beam keepalive`: the CLI's native optical keep-alive helper
+cc -O2 macos/cli/spdif_keepalive.c -framework CoreAudio -framework AudioToolbox -framework CoreFoundation -o ~/.local/bin/sonos-spdif-keepalive
+```
+Copy the CLI again after a `git pull` so it matches the app.
 To launch automatically at login, copy `macos/launchagents/us.thisness.beam.plist` to `~/Library/LaunchAgents/` and run:
 ```bash
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/us.thisness.beam.plist

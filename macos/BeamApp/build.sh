@@ -23,6 +23,8 @@ swiftc -O -whole-module-optimization \
   -framework CoreAudio -framework AudioToolbox -framework UniformTypeIdentifiers -framework Network \
   -framework UserNotifications \
   "${DIR}/BeamConfigStore.swift" \
+  "${DIR}/SonosDiscovery.swift" \
+  "${DIR}/OpticalKeepAlive.swift" \
   "${DIR}/BeamLinkEngine.swift" \
   "${DIR}/BeamPixelAudioEngine.swift" \
   "${DIR}/BeamAgentServer.swift" \
