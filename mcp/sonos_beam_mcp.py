@@ -621,9 +621,50 @@ def sonos_get(ip: str, path: str, timeout: float = 2.0) -> Optional[str]:
         conn.close()
 
 
-def sonos_soap(ip: str, path: str, service: str, action: str, body: str = "", timeout: float = 2.5) -> Optional[str]:
+class SonosError(Exception):
+    """A SOAP command the speaker did not carry out: it answered with an HTTP error (usually a UPnP
+    fault, http_status 500 with upnp_error) or did not answer at all (http_status None)."""
+
+    def __init__(self, action: str, http_status: Optional[int] = None, upnp_error: Optional[int] = None,
+                 description: Optional[str] = None, detail: str = ""):
+        self.action = action
+        self.http_status = http_status
+        self.upnp_error = upnp_error
+        self.description = description
+        if http_status is None:
+            msg = f"Sonos did not answer {action}: {detail or 'no response'}"
+        else:
+            msg = f"Sonos rejected {action}: HTTP {http_status}"
+            if upnp_error is not None:
+                msg += f", UPnP error {upnp_error}"
+            if description:
+                msg += f" ({description})"
+        super().__init__(msg)
+
+    def payload(self, tool: str = "") -> Dict[str, Any]:
+        """The ok=false tool result for this failure (same fields as the desktop apps)."""
+        if self.http_status is None:
+            return {"ok": False, "error": "sonos_unreachable", "tool": tool, "action": self.action, "detail": str(self),
+                    "hint": "The speaker did not answer. Check that it is powered on and on this network, or run beam_discover."}
+        return {"ok": False, "error": "sonos_soap_failed", "tool": tool, "action": self.action,
+                "http_status": self.http_status, "upnp_error": self.upnp_error, "upnp_error_description": self.description,
+                "hint": "The speaker refused this command, so nothing changed for this step. Check the value, or call beam_status to see the current state."}
+
+
+def parse_upnp_error(text: str) -> Tuple[Optional[int], Optional[str]]:
+    """<errorCode> and <errorDescription> of a UPnP SOAP fault body, or Nones."""
+    code_s = xml_tag("errorCode", text or "")
+    code = int(code_s) if code_s and code_s.isdigit() else None
+    desc = xml_tag("errorDescription", text or "")
+    return code, (sanitize_lan_text(desc, "", 200) or None) if desc else None
+
+
+def sonos_soap(ip: str, path: str, service: str, action: str, body: str = "", timeout: float = 2.5) -> str:
+    """Send one SOAP action to the speaker and return the response body. Raises SonosError when the
+    speaker answers with anything but 2xx (a UPnP fault is HTTP 500) or does not answer in time, so a
+    rejected command is never reported as done."""
     if not ip:
-        return None
+        raise SonosError(action, detail="no speaker IP configured")
     envelope = (
         '<?xml version="1.0" encoding="utf-8"?>'
         '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
@@ -643,11 +684,23 @@ def sonos_soap(ip: str, path: str, service: str, action: str, body: str = "", ti
             },
         )
         resp = conn.getresponse()
-        return read_capped(resp, timeout).decode("utf-8", errors="replace")
-    except Exception:
-        return None
+        text = read_capped(resp, timeout).decode("utf-8", errors="replace")
+    except Exception as e:
+        raise SonosError(action, detail=f"{type(e).__name__}: {e}") from None
     finally:
         conn.close()
+    if not 200 <= resp.status <= 299:
+        code, desc = parse_upnp_error(text)
+        raise SonosError(action, resp.status, code, desc)
+    return text
+
+
+def sonos_soap_or_none(ip: str, path: str, service: str, action: str, body: str = "", timeout: float = 2.5) -> Optional[str]:
+    """sonos_soap for best-effort reads (status polling): None instead of an exception."""
+    try:
+        return sonos_soap(ip, path, service, action, body, timeout)
+    except SonosError:
+        return None
 
 
 def discover_sonos_ssdp(timeout: float = 1.8) -> List[Dict[str, Any]]:
@@ -760,8 +813,8 @@ def standalone_status() -> Dict[str, Any]:
     vol = 0
     muted = False
     if online:
-        vx = sonos_soap(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "GetVolume", "<InstanceID>0</InstanceID><Channel>Master</Channel>") or ""
-        mx = sonos_soap(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "GetMute", "<InstanceID>0</InstanceID><Channel>Master</Channel>") or ""
+        vx = sonos_soap_or_none(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "GetVolume", "<InstanceID>0</InstanceID><Channel>Master</Channel>") or ""
+        mx = sonos_soap_or_none(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "GetMute", "<InstanceID>0</InstanceID><Channel>Master</Channel>") or ""
         v_s = xml_tag("CurrentVolume", vx)
         if v_s and v_s.isdigit():
             vol = int(v_s)
@@ -923,6 +976,18 @@ def int_arg(args: Dict[str, Any], key: str) -> int:
 
 
 def execute_standalone_tool(name: str, args: Dict[str, Any], cfg: Optional[Dict[str, Any]] = None) -> Tuple[bool, Dict[str, Any]]:
+    """Run one tool against the speaker. A command the speaker rejects or never receives comes back as
+    ok=false (sonos_soap_failed / sonos_unreachable), never as success. ArgumentError propagates."""
+    try:
+        return _execute_standalone_tool(name, args, cfg)
+    except SonosError as e:
+        return False, e.payload(name)
+
+
+SLEEP_DURATION_RE = re.compile(r"^[0-9]{1,2}:[0-5][0-9]:[0-5][0-9]$")
+
+
+def _execute_standalone_tool(name: str, args: Dict[str, Any], cfg: Optional[Dict[str, Any]] = None) -> Tuple[bool, Dict[str, Any]]:
     cfg = load_config() if cfg is None else cfg
     # Same kill switch as the desktop apps' /mcp (503 agent_mcp_disabled): nothing reaches the speaker or config.
     if not agent_mcp_enabled(cfg):
@@ -1054,8 +1119,11 @@ def execute_standalone_tool(name: str, args: Dict[str, Any], cfg: Optional[Dict[
     optical_tv = arg_bool(args, "optical_tv") is True
     ungroup = arg_bool(args, "ungroup") is True
     if name == "beam_audio_route" and (optical_tv or ungroup):
+        if optical_tv and not rincon:
+            return False, {"ok": False, "error": "sonos_rincon_unknown",
+                           "hint": "The speaker's RINCON id is not in config.json; run beam_discover, then retry."}
         sonos_soap(ip, "/MediaRenderer/AVTransport/Control", "AVTransport", "BecomeCoordinatorOfStandaloneGroup", "<InstanceID>0</InstanceID>")
-        if optical_tv and rincon:
+        if optical_tv:
             uri = xml_escape(f"x-sonos-htastream:{rincon}:spdif")
             sonos_soap(ip, "/MediaRenderer/AVTransport/Control", "AVTransport", "SetAVTransportURI", f"<InstanceID>0</InstanceID><CurrentURI>{uri}</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>")
             sonos_soap(ip, "/MediaRenderer/AVTransport/Control", "AVTransport", "Play", "<InstanceID>0</InstanceID><Speed>1</Speed>")
@@ -1063,6 +1131,14 @@ def execute_standalone_tool(name: str, args: Dict[str, Any], cfg: Optional[Dict[
 
     if name == "beam_hardware":
         applied = {}
+        norm: Optional[str] = None
+        if "sleep_timer" in args:
+            raw = str(args["sleep_timer"]).strip().lower()
+            norm = {"": "", "off": "", "0": "", "15m": "00:15:00", "30m": "00:30:00", "60m": "01:00:00", "1h": "01:00:00"}.get(raw, str(args["sleep_timer"]).strip())
+            # Checked before anything is sent, so a bad value does not leave a half-applied change.
+            if norm and not SLEEP_DURATION_RE.match(norm):
+                return False, {"ok": False, "error": "invalid_sleep_timer", "sleep_timer": args["sleep_timer"],
+                               "hint": "Use off, 15m, 30m, 60m / 1h, or a duration HH:MM:SS (for example 00:45:00)."}
         led = arg_bool(args, "led")
         if led is not None:
             sonos_soap(ip, "/DeviceProperties/Control", "DeviceProperties", "SetLEDState", f"<DesiredLEDState>{'On' if led else 'Off'}</DesiredLEDState>")
@@ -1071,9 +1147,7 @@ def execute_standalone_tool(name: str, args: Dict[str, Any], cfg: Optional[Dict[
         if buttons_locked is not None:
             sonos_soap(ip, "/DeviceProperties/Control", "DeviceProperties", "SetButtonLockState", f"<DesiredButtonLockState>{'On' if buttons_locked else 'Off'}</DesiredButtonLockState>")
             applied["buttons_locked"] = buttons_locked
-        if "sleep_timer" in args:
-            raw = str(args["sleep_timer"]).strip().lower()
-            norm = {"": "", "off": "", "0": "", "15m": "00:15:00", "30m": "00:30:00", "60m": "01:00:00"}.get(raw, str(args["sleep_timer"]).strip())
+        if norm is not None:
             sonos_soap(ip, "/MediaRenderer/AVTransport/Control", "AVTransport", "ConfigureSleepTimer", f"<InstanceID>0</InstanceID><NewSleepTimerDuration>{xml_escape(norm)}</NewSleepTimerDuration>")
             applied["sleep_timer"] = norm or "off"
         return True, {"ok": True, "standalone": True, "applied": applied}

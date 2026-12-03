@@ -44,6 +44,29 @@ public sealed class BeamStateSnapshot
     public bool IsFullPoll { get; set; } = true;
 }
 
+/// <summary>
+/// The speaker answered with an HTTP error, usually a UPnP SOAP fault (HTTP 500 with an
+/// <c>&lt;errorCode&gt;</c>, for example 402 invalid args or 701 transition not available).
+/// </summary>
+public sealed class SonosSoapException : Exception
+{
+    public string Action { get; }
+    public int HttpStatus { get; }
+    public int? UpnpErrorCode { get; }
+    public string? UpnpErrorDescription { get; }
+
+    public SonosSoapException(string action, int httpStatus, int? upnpErrorCode, string? upnpErrorDescription = null)
+        : base($"Sonos rejected {action}: HTTP {httpStatus}" +
+               (upnpErrorCode is int c ? $", UPnP error {c}" : "") +
+               (string.IsNullOrEmpty(upnpErrorDescription) ? "" : $" ({upnpErrorDescription})"))
+    {
+        Action = action;
+        HttpStatus = httpStatus;
+        UpnpErrorCode = upnpErrorCode;
+        UpnpErrorDescription = upnpErrorDescription;
+    }
+}
+
 public sealed class SonosUpnpClient
 {
     public string Ip { get; set; }
@@ -68,74 +91,139 @@ public sealed class SonosUpnpClient
         (string Key, string Value)[] headers,
         byte[]? body,
         int timeoutMs = 2000,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? soapAction = null)
     {
         if (string.IsNullOrWhiteSpace(Ip))
             throw new InvalidOperationException("Sonos speaker IP is not configured.");
 
+        string what = soapAction ?? $"{method} {path}";
         using var tcp = new TcpClient();
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         cts.CancelAfter(timeoutMs);
 
-        await tcp.ConnectAsync(Ip, 1400, cts.Token).ConfigureAwait(false);
-        tcp.NoDelay = true;
+        try
+        {
+            await tcp.ConnectAsync(Ip, 1400, cts.Token).ConfigureAwait(false);
+            tcp.NoDelay = true;
 
-        using var stream = tcp.GetStream();
-        var sb = new StringBuilder();
-        sb.Append(method).Append(' ').Append(path).Append(" HTTP/1.1\r\n");
-        sb.Append("Host: ").Append(Ip).Append(":1400\r\n");
-        sb.Append("Connection: close\r\n");
-        foreach (var (k, v) in headers)
-        {
-            sb.Append(k).Append(": ").Append(v).Append("\r\n");
-        }
-        if (body != null)
-        {
-            sb.Append("Content-Length: ").Append(body.Length).Append("\r\n");
-        }
-        sb.Append("\r\n");
-
-        var headerBytes = Encoding.UTF8.GetBytes(sb.ToString());
-        await stream.WriteAsync(headerBytes, cts.Token).ConfigureAwait(false);
-        if (body is { Length: > 0 })
-        {
-            await stream.WriteAsync(body, cts.Token).ConfigureAwait(false);
-        }
-        await stream.FlushAsync(cts.Token).ConfigureAwait(false);
-
-        using var ms = new MemoryStream();
-        var buf = new byte[4096];
-        while (true)
-        {
-            int n;
-            try
+            using var stream = tcp.GetStream();
+            var sb = new StringBuilder();
+            sb.Append(method).Append(' ').Append(path).Append(" HTTP/1.1\r\n");
+            sb.Append("Host: ").Append(Ip).Append(":1400\r\n");
+            sb.Append("Connection: close\r\n");
+            foreach (var (k, v) in headers)
             {
-                n = await stream.ReadAsync(buf, cts.Token).ConfigureAwait(false);
+                sb.Append(k).Append(": ").Append(v).Append("\r\n");
             }
-            catch
+            if (body != null)
             {
-                break;
+                sb.Append("Content-Length: ").Append(body.Length).Append("\r\n");
             }
-            if (n <= 0) break;
-            if (ms.Length + n > MaxResponseBytes)
-                throw new InvalidDataException($"Sonos response from {Ip} exceeds {MaxResponseBytes / 1024} KB.");
-            ms.Write(buf, 0, n);
-        }
+            sb.Append("\r\n");
 
-        var raw = ms.ToArray();
+            var headerBytes = Encoding.UTF8.GetBytes(sb.ToString());
+            await stream.WriteAsync(headerBytes, cts.Token).ConfigureAwait(false);
+            if (body is { Length: > 0 })
+            {
+                await stream.WriteAsync(body, cts.Token).ConfigureAwait(false);
+            }
+            await stream.FlushAsync(cts.Token).ConfigureAwait(false);
+
+            // Read until the speaker closes the connection or the declared body is complete. A read
+            // timeout is an error: a cut-off body must never be mistaken for a full reply.
+            using var ms = new MemoryStream();
+            var buf = new byte[4096];
+            while (true)
+            {
+                int n = await stream.ReadAsync(buf, cts.Token).ConfigureAwait(false);
+                if (n <= 0) break;
+                if (ms.Length + n > MaxResponseBytes)
+                    throw new InvalidDataException($"Sonos response from {Ip} exceeds {MaxResponseBytes / 1024} KB.");
+                ms.Write(buf, 0, n);
+                if (ResponseComplete(ms.GetBuffer(), (int)ms.Length)) break;
+            }
+
+            var raw = ms.ToArray();
+            var (status, text) = ParseResponse(raw, Ip);
+            if (status is < 200 or > 299)
+            {
+                var (code, desc) = ParseUpnpError(text);
+                throw new SonosSoapException(what, status, code, desc);
+            }
+            return text;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new TimeoutException($"Sonos speaker {Ip} did not answer {what} within {timeoutMs} ms.");
+        }
+    }
+
+    /// <summary>
+    /// Splits a raw HTTP/1.x response into its status code and decoded body. Throws
+    /// <see cref="InvalidDataException"/> when there is no complete status line and header block.
+    /// </summary>
+    internal static (int Status, string Body) ParseResponse(byte[] raw, string from = "speaker")
+    {
         int sepIdx = FindHeaderEnd(raw);
-        if (sepIdx < 0) return Encoding.UTF8.GetString(raw);
+        if (sepIdx < 0)
+            throw new InvalidDataException($"Incomplete HTTP response from {from} ({raw.Length} bytes).");
 
         var headerText = Encoding.ASCII.GetString(raw, 0, sepIdx);
+        int lineEnd = headerText.IndexOf("\r\n", StringComparison.Ordinal);
+        var statusLine = lineEnd >= 0 ? headerText[..lineEnd] : headerText;
+        var parts = statusLine.Split(' ', 3, StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length < 2 || !parts[0].StartsWith("HTTP/", StringComparison.OrdinalIgnoreCase) ||
+            !int.TryParse(parts[1], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int status))
+            throw new InvalidDataException($"Malformed HTTP status line from {from}.");
+
         var bodyOffset = sepIdx + 4;
         var bodyLen = raw.Length - bodyOffset;
         if (headerText.Contains("Transfer-Encoding:", StringComparison.OrdinalIgnoreCase) &&
             headerText.Contains("chunked", StringComparison.OrdinalIgnoreCase))
         {
             var decoded = DecodeChunkedBytes(raw.AsSpan(bodyOffset, bodyLen));
-            return Encoding.UTF8.GetString(decoded);
+            return (status, Encoding.UTF8.GetString(decoded));
         }
-        return Encoding.UTF8.GetString(raw, bodyOffset, bodyLen);
+        return (status, Encoding.UTF8.GetString(raw, bodyOffset, bodyLen));
+    }
+
+    /// <summary>
+    /// The UPnP error of a SOAP fault body (<c>&lt;errorCode&gt;</c> and <c>&lt;errorDescription&gt;</c>), or nulls.
+    /// </summary>
+    internal static (int? Code, string? Description) ParseUpnpError(string body)
+    {
+        int? code = int.TryParse(XmlTag("errorCode", body), out var c) ? c : null;
+        var desc = XmlTag("errorDescription", body);
+        return (code, string.IsNullOrWhiteSpace(desc) ? null : LanText.Sanitize(desc, "", 200));
+    }
+
+    /// <summary>
+    /// True once <paramref name="len"/> bytes hold the whole response: headers plus Content-Length
+    /// bytes, or the terminating chunk of a chunked body. Speakers that ignore Connection: close
+    /// then do not run into the read timeout.
+    /// </summary>
+    private static bool ResponseComplete(byte[] data, int len)
+    {
+        int sep = -1;
+        for (int i = 0; i + 3 < len; i++)
+        {
+            if (data[i] == '\r' && data[i + 1] == '\n' && data[i + 2] == '\r' && data[i + 3] == '\n') { sep = i; break; }
+        }
+        if (sep < 0) return false;
+        var headerText = Encoding.ASCII.GetString(data, 0, sep);
+        int bodyLen = len - (sep + 4);
+        foreach (var line in headerText.Split("\r\n"))
+        {
+            if (line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase) &&
+                int.TryParse(line["Content-Length:".Length..].Trim(), out int cl) && cl >= 0)
+                return bodyLen >= cl;
+            if (line.StartsWith("Transfer-Encoding:", StringComparison.OrdinalIgnoreCase) &&
+                line.Contains("chunked", StringComparison.OrdinalIgnoreCase))
+                return bodyLen >= 5 && data[len - 5] == '0' && data[len - 4] == '\r' && data[len - 3] == '\n' &&
+                       data[len - 2] == '\r' && data[len - 1] == '\n' && (bodyLen == 5 || data[len - 6] == '\n');
+        }
+        return false;
     }
 
     private static int FindHeaderEnd(byte[] raw)
@@ -206,7 +294,8 @@ public sealed class SonosUpnpClient
             },
             Encoding.UTF8.GetBytes(xml),
             timeoutMs,
-            ct);
+            ct,
+            action);
     }
 
     public async Task<BeamStateSnapshot> PollSnapshotAsync(bool full = true, CancellationToken ct = default)

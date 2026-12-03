@@ -9,6 +9,37 @@ import UserNotifications
 
 // MARK: - Low-Latency Direct-Ethernet UPnP Client (IP_BOUND_IF -> en8)
 
+/// A speaker command that did not happen: the speaker answered with an HTTP error, usually a UPnP
+/// SOAP fault (HTTP 500 with an errorCode such as 402 invalid args), or it did not answer in time.
+struct SonosSOAPError: Error, LocalizedError {
+    let action: String
+    /// nil when the speaker did not answer at all (timeout, connection refused).
+    let httpStatus: Int?
+    let upnpErrorCode: Int?
+    let upnpErrorDescription: String?
+    let detail: String
+
+    var errorDescription: String? {
+        guard let status = httpStatus else { return "Sonos did not answer \(action): \(detail)" }
+        var msg = "Sonos rejected \(action): HTTP \(status)"
+        if let code = upnpErrorCode { msg += ", UPnP error \(code)" }
+        if let desc = upnpErrorDescription, !desc.isEmpty { msg += " (\(desc))" }
+        return msg
+    }
+
+    /// The ok=false tool result for this failure (same fields as BeamWin and the Python server).
+    func payload(tool: String) -> [String: Any] {
+        guard let status = httpStatus else {
+            return ["ok": false, "error": "sonos_unreachable", "tool": tool, "action": action, "detail": errorDescription ?? detail,
+                    "hint": "The speaker did not answer. Check that it is powered on and on this network, or run beam_discover."]
+        }
+        return ["ok": false, "error": "sonos_soap_failed", "tool": tool, "action": action, "http_status": status,
+                "upnp_error": upnpErrorCode.map { $0 as Any } ?? NSNull(),
+                "upnp_error_description": upnpErrorDescription.map { $0 as Any } ?? NSNull(),
+                "hint": "The speaker refused this command, so nothing changed for this step. Check the value, or call beam_status to see the current state."]
+    }
+}
+
 final class SonosUPnPClient: @unchecked Sendable {
     var ip: String
     var iface: String
@@ -25,7 +56,11 @@ final class SonosUPnPClient: @unchecked Sendable {
     /// until the peer stops (SO_RCVTIMEO alone lets a slow trickle run forever).
     static let maxResponseBytes = 1024 * 1024
 
-    private func sendHTTP(method: String, path: String, headers: [(String, String)], body: Data?, timeoutSec: Int = 2) throws -> String {
+    private func sendHTTP(method: String, path: String, headers: [(String, String)], body: Data?, timeoutSec: Int = 2, action: String? = nil) throws -> String {
+        let what = action ?? "\(method) \(path)"
+        func unreachable(_ detail: String) -> SonosSOAPError {
+            SonosSOAPError(action: what, httpStatus: nil, upnpErrorCode: nil, upnpErrorDescription: nil, detail: detail)
+        }
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw NSError(domain: "SonosSocket", code: Int(errno)) }
         defer { Darwin.close(fd) }
@@ -58,7 +93,7 @@ final class SonosUPnPClient: @unchecked Sendable {
             }
         }
         guard cres == 0 else {
-            throw NSError(domain: "SonosSocket", code: Int(errno))
+            throw unreachable("connect to \(ip):1400 failed: \(String(cString: strerror(errno)))")
         }
 
         var req = "\(method) \(path) HTTP/1.1\r\nHost: \(ip):1400\r\nConnection: close\r\n"
@@ -78,7 +113,7 @@ final class SonosUPnPClient: @unchecked Sendable {
             var sent = 0
             while sent < wire.count {
                 let n = Darwin.send(fd, base.advanced(by: sent), wire.count - sent, 0)
-                if n <= 0 { throw NSError(domain: "SonosSocket", code: Int(errno)) }
+                if n <= 0 { throw unreachable("send failed: \(String(cString: strerror(errno)))") }
                 sent += n
             }
         }
@@ -95,24 +130,60 @@ final class SonosUPnPClient: @unchecked Sendable {
                 }
                 resp.append(contentsOf: buf[0..<n])
                 if Date() > readDeadline {
-                    throw NSError(domain: "SonosSocket", code: Int(ETIMEDOUT),
-                                  userInfo: [NSLocalizedDescriptionKey: "Sonos response took longer than \(max(1, timeoutSec) * 2) s"])
+                    throw unreachable("response took longer than \(max(1, timeoutSec) * 2) s")
                 }
-            } else {
+                if Self.responseComplete(resp) { break }
+            } else if n == 0 {
                 break
+            } else if errno == EINTR {
+                continue
+            } else {
+                // SO_RCVTIMEO expired (EAGAIN) or the connection failed: a cut-off body must never be
+                // mistaken for a full reply.
+                throw unreachable("no complete response within \(timeoutSec) s (\(String(cString: strerror(errno))))")
             }
         }
 
         let sep = Data([0x0D, 0x0A, 0x0D, 0x0A])
         guard let sepRange = resp.range(of: sep) else {
-            return String(data: resp, encoding: .utf8) ?? String(data: resp, encoding: .isoLatin1) ?? ""
+            throw unreachable("incomplete HTTP response (\(resp.count) bytes)")
         }
         let headerText = String(data: resp[..<sepRange.lowerBound], encoding: .ascii) ?? ""
         var bodyData = Data(resp[sepRange.upperBound...])
         if headerText.lowercased().contains("transfer-encoding:") && headerText.lowercased().contains("chunked") {
             bodyData = Self.decodeChunkedBytes(bodyData)
         }
-        return String(data: bodyData, encoding: .utf8) ?? String(data: bodyData, encoding: .isoLatin1) ?? ""
+        let text = String(data: bodyData, encoding: .utf8) ?? String(data: bodyData, encoding: .isoLatin1) ?? ""
+        let statusParts = (headerText.components(separatedBy: "\r\n").first ?? "").split(separator: " ", maxSplits: 2)
+        guard statusParts.count >= 2, statusParts[0].hasPrefix("HTTP/"), let status = Int(statusParts[1]) else {
+            throw unreachable("malformed HTTP status line")
+        }
+        if !(200...299).contains(status) {
+            let code = Self.xmlTag("errorCode", in: text).flatMap { Int($0) }
+            let desc = Self.xmlTag("errorDescription", in: text).map { LanText.sanitize($0, maxLength: 200) }
+            throw SonosSOAPError(action: what, httpStatus: status, upnpErrorCode: code,
+                                 upnpErrorDescription: (desc?.isEmpty ?? true) ? nil : desc, detail: "")
+        }
+        return text
+    }
+
+    /// True once `data` holds the headers plus Content-Length body bytes, or the last chunk of a
+    /// chunked body, so a speaker that keeps the connection open does not run into the timeout.
+    private static func responseComplete(_ data: Data) -> Bool {
+        guard let sepRange = data.range(of: Data([0x0D, 0x0A, 0x0D, 0x0A])) else { return false }
+        let headerText = (String(data: data[..<sepRange.lowerBound], encoding: .ascii) ?? "").lowercased()
+        let bodyCount = data.endIndex - sepRange.upperBound
+        for line in headerText.components(separatedBy: "\r\n") {
+            if line.hasPrefix("content-length:"),
+               let length = Int(line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)) {
+                return bodyCount >= length
+            }
+            if line.hasPrefix("transfer-encoding:") && line.contains("chunked") {
+                return bodyCount >= 5 && data.suffix(5) == Data([0x30, 0x0D, 0x0A, 0x0D, 0x0A])
+                    && (bodyCount == 5 || data[data.endIndex - 6] == 0x0A)
+            }
+        }
+        return false
     }
 
     private static func decodeChunkedBytes(_ data: Data) -> Data {
@@ -157,7 +228,8 @@ final class SonosUPnPClient: @unchecked Sendable {
                 ("Content-Type", "text/xml; charset=\"utf-8\""),
                 ("SOAPACTION", "\"urn:schemas-upnp-org:service:\(service):1#\(action)\""),
             ],
-            body: Data(xml.utf8)
+            body: Data(xml.utf8),
+            action: action
         )
     }
 

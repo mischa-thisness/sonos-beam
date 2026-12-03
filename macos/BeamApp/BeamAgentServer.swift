@@ -611,7 +611,7 @@ final class BeamAgentServer: @unchecked Sendable {
                     args = obj
                 }
                 let (ok, payload) = executeTool(name: toolName, args: args)
-                return jsonResp(ok ? 200 : 400, payload)
+                return jsonResp(ok ? 200 : Self.restStatus(for: payload), payload)
             }
         }
 
@@ -708,7 +708,32 @@ final class BeamAgentServer: @unchecked Sendable {
 
     // MARK: - Tool Execution
 
+    /// Runs one tool and never reports a failed speaker command as success: a SOAP fault or a speaker
+    /// that does not answer comes back as ok=false (sonos_soap_failed / sonos_unreachable).
     private func executeTool(name: String, args: [String: Any]) -> (Bool, [String: Any]) {
+        do {
+            return try executeToolCore(name: name, args: args)
+        } catch {
+            return (false, Self.failurePayload(tool: name, error: error))
+        }
+    }
+
+    /// The ok=false payload for an error thrown while running a tool.
+    private static func failurePayload(tool: String, error: Error) -> [String: Any] {
+        if let soapError = error as? SonosSOAPError { return soapError.payload(tool: tool) }
+        return ["ok": false, "error": "tool_failed", "tool": tool, "detail": error.localizedDescription]
+    }
+
+    /// HTTP status for a failed REST tool call: 502 when the speaker failed, 500 for an internal error, otherwise 400.
+    private static func restStatus(for payload: [String: Any]) -> Int {
+        switch payload["error"] as? String {
+        case "sonos_soap_failed", "sonos_unreachable": return 502
+        case "tool_failed": return 500
+        default: return 400
+        }
+    }
+
+    private func executeToolCore(name: String, args: [String: Any]) throws -> (Bool, [String: Any]) {
         switch name {
         case "beam_status":
             let refresh = Self.boolArg(args, "refresh") ?? true
@@ -716,21 +741,21 @@ final class BeamAgentServer: @unchecked Sendable {
         case "beam_discover":
             return executeDiscover(args)
         case "beam_volume":
-            return executeVolume(args)
+            return try executeVolume(args)
         case "beam_eq_and_dsp":
-            return executeEqAndDsp(args)
+            return try executeEqAndDsp(args)
         case "beam_audio_route":
-            return executeAudioRoute(args)
+            return try executeAudioRoute(args)
         case "beam_link":
             return executeBeamLink(args)
         case "beam_android_audio":
             return executeAndroidAudio(args)
         case "beam_announce":
-            return executeAnnounce(args)
+            return try executeAnnounce(args)
         case "beam_hardware":
-            return executeHardware(args)
+            return try executeHardware(args)
         case "beam_scene":
-            return executeScene(args)
+            return try executeScene(args)
         default:
             return (false, ["ok": false, "error": "unknown_tool", "tool": name, "hint": "Call tools/list to inspect supported tools."])
         }
@@ -825,7 +850,7 @@ final class BeamAgentServer: @unchecked Sendable {
         return (true, ["ok": true, "beam_ip": cfg["beam_ip"] as? String ?? "", "beam_room": cfg["beam_room"] as? String ?? ""])
     }
 
-    private func executeVolume(_ args: [String: Any]) -> (Bool, [String: Any]) {
+    private func executeVolume(_ args: [String: Any]) throws -> (Bool, [String: Any]) {
         guard let vm = vm else { return (false, ["ok": false, "error": "unavailable"]) }
         let action = ((args["action"] as? String) ?? "get").lowercased()
         let target = ((args["target"] as? String) ?? "active").lowercased()
@@ -883,8 +908,8 @@ final class BeamAgentServer: @unchecked Sendable {
         }
 
         if action == "get" {
-            let volXml = (try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "GetVolume", body: "<InstanceID>0</InstanceID><Channel>Master</Channel>")) ?? ""
-            let mutXml = (try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "GetMute", body: "<InstanceID>0</InstanceID><Channel>Master</Channel>")) ?? ""
+            let volXml = try client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "GetVolume", body: "<InstanceID>0</InstanceID><Channel>Master</Channel>")
+            let mutXml = try client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "GetMute", body: "<InstanceID>0</InstanceID><Channel>Master</Channel>")
             let vol = Int(SonosUPnPClient.xmlTag("CurrentVolume", in: volXml) ?? "") ?? ui.volume
             let muted = SonosUPnPClient.xmlTag("CurrentMute", in: mutXml) == "1"
             return (true, ["ok": true, "target": "beam", "room": ui.room, "ip": client.ip, "volume": vol, "muted": muted, "agent_max_volume": Self.agentMaxVolume()])
@@ -906,13 +931,13 @@ final class BeamAgentServer: @unchecked Sendable {
                 let beamCap = Self.agentMaxVolume()
                 let volXml = (try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "GetVolume", body: "<InstanceID>0</InstanceID><Channel>Master</Channel>")) ?? ""
                 if let cur = Int(SonosUPnPClient.xmlTag("CurrentVolume", in: volXml) ?? ""), cur > beamCap {
-                    _ = try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetVolume",
-                                         body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>\(beamCap)</DesiredVolume>")
+                    try client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetVolume",
+                                    body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>\(beamCap)</DesiredVolume>")
                     result["volume_capped_to"] = beamCap
                 }
             }
-            _ = try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetMute",
-                                 body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>\(nextMute ? 1 : 0)</DesiredMute>")
+            try client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetMute",
+                            body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>\(nextMute ? 1 : 0)</DesiredMute>")
             triggerRefresh()
             return (true, result)
         }
@@ -944,15 +969,15 @@ final class BeamAgentServer: @unchecked Sendable {
             if let err = checkVolumeCeiling(desired, current: current) { return (false, err) }
 
             if desired > 0 {
-                _ = try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetMute",
-                                     body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>0</DesiredMute>")
+                try client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetMute",
+                                body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>0</DesiredMute>")
             }
             if action == "ramp" {
-                _ = try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "RampToVolume",
-                                     body: "<InstanceID>0</InstanceID><Channel>Master</Channel><RampType>SLEEP_TIMER_RAMP_TYPE</RampType><DesiredVolume>\(desired)</DesiredVolume><ResetVolumeAfter>0</ResetVolumeAfter><ProgramURI></ProgramURI>")
+                try client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "RampToVolume",
+                                body: "<InstanceID>0</InstanceID><Channel>Master</Channel><RampType>SLEEP_TIMER_RAMP_TYPE</RampType><DesiredVolume>\(desired)</DesiredVolume><ResetVolumeAfter>0</ResetVolumeAfter><ProgramURI></ProgramURI>")
             } else {
-                _ = try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetVolume",
-                                     body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>\(desired)</DesiredVolume>")
+                try client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetVolume",
+                                body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>\(desired)</DesiredVolume>")
             }
             triggerRefresh()
             return (true, ["ok": true, "target": "beam", "action": action, "volume": desired, "muted": false])
@@ -961,7 +986,7 @@ final class BeamAgentServer: @unchecked Sendable {
         return (false, ["ok": false, "error": "invalid_action", "action": action])
     }
 
-    private func executeEqAndDsp(_ args: [String: Any]) -> (Bool, [String: Any]) {
+    private func executeEqAndDsp(_ args: [String: Any]) throws -> (Bool, [String: Any]) {
         guard let vm = vm, !vm.client.ip.isEmpty else {
             return (false, ["ok": false, "error": "sonos_not_configured", "hint": "Run beam_discover first."])
         }
@@ -972,51 +997,51 @@ final class BeamAgentServer: @unchecked Sendable {
             guard let p = Self.presets[presetKey] else {
                 return (false, ["ok": false, "error": "unknown_preset", "preset": presetKey, "supported": Array(Self.presets.keys).sorted()])
             }
-            _ = try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetBass", body: "<InstanceID>0</InstanceID><DesiredBass>\(p.bass)</DesiredBass>")
-            _ = try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetTreble", body: "<InstanceID>0</InstanceID><DesiredTreble>\(p.treble)</DesiredTreble>")
-            _ = try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetEQ", body: "<InstanceID>0</InstanceID><EQType>HeightChannelLevel</EQType><DesiredValue>\(p.height)</DesiredValue>")
-            _ = try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetLoudness", body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredLoudness>\(p.loudness ? 1 : 0)</DesiredLoudness>")
-            _ = try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetEQ", body: "<InstanceID>0</InstanceID><EQType>NightMode</EQType><DesiredValue>\(p.night ? 1 : 0)</DesiredValue>")
-            _ = try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetEQ", body: "<InstanceID>0</InstanceID><EQType>DialogLevel</EQType><DesiredValue>\(p.speech ? 1 : 0)</DesiredValue>")
+            try client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetBass", body: "<InstanceID>0</InstanceID><DesiredBass>\(p.bass)</DesiredBass>")
+            try client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetTreble", body: "<InstanceID>0</InstanceID><DesiredTreble>\(p.treble)</DesiredTreble>")
+            try client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetEQ", body: "<InstanceID>0</InstanceID><EQType>HeightChannelLevel</EQType><DesiredValue>\(p.height)</DesiredValue>")
+            try client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetLoudness", body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredLoudness>\(p.loudness ? 1 : 0)</DesiredLoudness>")
+            try client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetEQ", body: "<InstanceID>0</InstanceID><EQType>NightMode</EQType><DesiredValue>\(p.night ? 1 : 0)</DesiredValue>")
+            try client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetEQ", body: "<InstanceID>0</InstanceID><EQType>DialogLevel</EQType><DesiredValue>\(p.speech ? 1 : 0)</DesiredValue>")
             applied["preset"] = p.name
         }
         if let bass = Self.intArg(args, "bass") {
             let v = max(-10, min(10, bass))
-            _ = try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetBass", body: "<InstanceID>0</InstanceID><DesiredBass>\(v)</DesiredBass>")
+            try client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetBass", body: "<InstanceID>0</InstanceID><DesiredBass>\(v)</DesiredBass>")
             applied["bass"] = v
         }
         if let treble = Self.intArg(args, "treble") {
             let v = max(-10, min(10, treble))
-            _ = try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetTreble", body: "<InstanceID>0</InstanceID><DesiredTreble>\(v)</DesiredTreble>")
+            try client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetTreble", body: "<InstanceID>0</InstanceID><DesiredTreble>\(v)</DesiredTreble>")
             applied["treble"] = v
         }
         if let height = Self.intArg(args, "height") {
             let v = max(-10, min(10, height))
-            _ = try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetEQ", body: "<InstanceID>0</InstanceID><EQType>HeightChannelLevel</EQType><DesiredValue>\(v)</DesiredValue>")
+            try client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetEQ", body: "<InstanceID>0</InstanceID><EQType>HeightChannelLevel</EQType><DesiredValue>\(v)</DesiredValue>")
             applied["height"] = v
         }
         if let dialog = Self.intArg(args, "dialog_sync") {
             let v = max(0, min(5, dialog))
-            _ = try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetEQ", body: "<InstanceID>0</InstanceID><EQType>AudioDelay</EQType><DesiredValue>\(v)</DesiredValue>")
+            try client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetEQ", body: "<InstanceID>0</InstanceID><EQType>AudioDelay</EQType><DesiredValue>\(v)</DesiredValue>")
             applied["dialog_sync"] = v
         }
         if let loud = Self.boolArg(args, "loudness") {
-            _ = try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetLoudness", body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredLoudness>\(loud ? 1 : 0)</DesiredLoudness>")
+            try client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetLoudness", body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredLoudness>\(loud ? 1 : 0)</DesiredLoudness>")
             applied["loudness"] = loud
         }
         if let night = Self.boolArg(args, "night_mode") {
-            _ = try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetEQ", body: "<InstanceID>0</InstanceID><EQType>NightMode</EQType><DesiredValue>\(night ? 1 : 0)</DesiredValue>")
+            try client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetEQ", body: "<InstanceID>0</InstanceID><EQType>NightMode</EQType><DesiredValue>\(night ? 1 : 0)</DesiredValue>")
             applied["night_mode"] = night
         }
         if let speech = Self.boolArg(args, "speech_enhancement") {
-            _ = try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetEQ", body: "<InstanceID>0</InstanceID><EQType>DialogLevel</EQType><DesiredValue>\(speech ? 1 : 0)</DesiredValue>")
+            try client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetEQ", body: "<InstanceID>0</InstanceID><EQType>DialogLevel</EQType><DesiredValue>\(speech ? 1 : 0)</DesiredValue>")
             applied["speech_enhancement"] = speech
         }
         triggerRefresh()
         return (true, ["ok": true, "applied": applied])
     }
 
-    private func executeAudioRoute(_ args: [String: Any]) -> (Bool, [String: Any]) {
+    private func executeAudioRoute(_ args: [String: Any]) throws -> (Bool, [String: Any]) {
         guard let vm = vm else { return (false, ["ok": false, "error": "unavailable"]) }
         var applied: [String: Any] = [:]
 
@@ -1047,8 +1072,11 @@ final class BeamAgentServer: @unchecked Sendable {
         }
 
         let client = vm.client
+        if (Self.boolArg(args, "ungroup") == true || Self.boolArg(args, "optical_tv") == true) && client.ip.isEmpty {
+            return (false, ["ok": false, "error": "sonos_not_configured", "applied": applied, "hint": "Run beam_discover first."])
+        }
         if Self.boolArg(args, "ungroup") == true && !client.ip.isEmpty {
-            _ = try? client.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "BecomeCoordinatorOfStandaloneGroup", body: "<InstanceID>0</InstanceID>")
+            try client.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "BecomeCoordinatorOfStandaloneGroup", body: "<InstanceID>0</InstanceID>")
             applied["ungrouped"] = true
         }
 
@@ -1057,14 +1085,17 @@ final class BeamAgentServer: @unchecked Sendable {
                 client.rincon = uid
             }
             if !client.rincon.isEmpty {
-                _ = try? client.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "BecomeCoordinatorOfStandaloneGroup", body: "<InstanceID>0</InstanceID>")
+                try client.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "BecomeCoordinatorOfStandaloneGroup", body: "<InstanceID>0</InstanceID>")
                 let uri = SonosUPnPClient.opticalURI(client.rincon)
-                _ = try? client.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "SetAVTransportURI",
-                                     body: "<InstanceID>0</InstanceID><CurrentURI>\(uri)</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>")
-                _ = try? client.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "Play", body: "<InstanceID>0</InstanceID><Speed>1</Speed>")
-                _ = try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetEQ",
-                                     body: "<InstanceID>0</InstanceID><EQType>AudioDelay</EQType><DesiredValue>0</DesiredValue>")
+                try client.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "SetAVTransportURI",
+                                body: "<InstanceID>0</InstanceID><CurrentURI>\(uri)</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>")
+                try client.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "Play", body: "<InstanceID>0</InstanceID><Speed>1</Speed>")
+                try client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetEQ",
+                                body: "<InstanceID>0</InstanceID><EQType>AudioDelay</EQType><DesiredValue>0</DesiredValue>")
                 applied["optical_tv"] = true
+            } else {
+                return (false, ["ok": false, "error": "sonos_rincon_unknown", "applied": applied,
+                                "hint": "The speaker's RINCON id is unknown and it did not answer; run beam_discover, then retry."])
             }
         }
 
@@ -1185,7 +1216,7 @@ final class BeamAgentServer: @unchecked Sendable {
         return (true, ["ok": true, "android_audio": snapObj])
     }
 
-    private func executeAnnounce(_ args: [String: Any]) -> (Bool, [String: Any]) {
+    private func executeAnnounce(_ args: [String: Any]) throws -> (Bool, [String: Any]) {
         guard let vm = vm, !vm.client.ip.isEmpty else {
             return (false, ["ok": false, "error": "sonos_not_configured", "hint": "Run beam_discover first."])
         }
@@ -1194,8 +1225,8 @@ final class BeamAgentServer: @unchecked Sendable {
         if let vol = Self.intArg(args, "volume") {
             let clamped = max(0, min(100, vol))
             if let err = checkVolumeCeiling(clamped) { return (false, err) }
-            _ = try? vm.client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetVolume",
-                                    body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>\(clamped)</DesiredVolume>")
+            try vm.client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetVolume",
+                               body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>\(clamped)</DesiredVolume>")
         }
         if let autoRet = Self.boolArg(args, "auto_return_optical") {
             DispatchQueue.main.async { vm.setAutoReturnToOptical(autoRet) }
@@ -1216,11 +1247,11 @@ final class BeamAgentServer: @unchecked Sendable {
             return (false, ["ok": false, "error": "push_file_not_available",
                             "hint": "Pushing local files is only possible from the app window (drag and drop / Choose File) or the CLI (sonos-beam push)."])
         case "pause":
-            _ = try? vm.client.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "Pause", body: "<InstanceID>0</InstanceID>")
+            try vm.client.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "Pause", body: "<InstanceID>0</InstanceID>")
             triggerRefresh()
             return (true, ["ok": true, "action": "pause"])
         case "resume":
-            _ = try? vm.client.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "Play", body: "<InstanceID>0</InstanceID><Speed>1</Speed>")
+            try vm.client.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "Play", body: "<InstanceID>0</InstanceID><Speed>1</Speed>")
             triggerRefresh()
             return (true, ["ok": true, "action": "resume"])
         case "stop":
@@ -1231,51 +1262,66 @@ final class BeamAgentServer: @unchecked Sendable {
         }
     }
 
-    private func executeHardware(_ args: [String: Any]) -> (Bool, [String: Any]) {
+    private func executeHardware(_ args: [String: Any]) throws -> (Bool, [String: Any]) {
         guard let vm = vm else { return (false, ["ok": false, "error": "unavailable"]) }
         let client = vm.client
         let hasSpeaker = !client.ip.isEmpty
         var applied: [String: Any] = [:]
 
+        // Checked before anything is sent, so a bad value does not leave a half-applied change.
+        var sleepNorm: String? = nil
+        if let sleep = args["sleep_timer"] as? String {
+            let low = sleep.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            switch low {
+            case "", "off", "0": sleepNorm = ""
+            case "15m": sleepNorm = "00:15:00"
+            case "30m": sleepNorm = "00:30:00"
+            case "60m", "1h": sleepNorm = "01:00:00"
+            default: sleepNorm = sleep.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if let norm = sleepNorm, !norm.isEmpty,
+               norm.range(of: "^[0-9]{1,2}:[0-5][0-9]:[0-5][0-9]$", options: .regularExpression) == nil {
+                return (false, ["ok": false, "error": "invalid_sleep_timer", "sleep_timer": sleep,
+                                "hint": "Use off, 15m, 30m, 60m / 1h, or a duration HH:MM:SS (for example 00:45:00)."])
+            }
+        }
+        let renameArg = (args["rename"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let wantsSpeaker = sleepNorm != nil || !renameArg.isEmpty
+            || ["led", "buttons_locked", "ir_repeater", "ir_led_feedback", "tv_autoplay"].contains { Self.boolArg(args, $0) != nil }
+        if wantsSpeaker && !hasSpeaker {
+            return (false, ["ok": false, "error": "sonos_not_configured", "hint": "Run beam_discover first."])
+        }
+
         if let led = Self.boolArg(args, "led"), hasSpeaker {
-            _ = try? client.soap(path: "/DeviceProperties/Control", service: "DeviceProperties", action: "SetLEDState", body: "<DesiredLEDState>\(led ? "On" : "Off")</DesiredLEDState>")
+            try client.soap(path: "/DeviceProperties/Control", service: "DeviceProperties", action: "SetLEDState", body: "<DesiredLEDState>\(led ? "On" : "Off")</DesiredLEDState>")
             applied["led"] = led
         }
         if let btn = Self.boolArg(args, "buttons_locked"), hasSpeaker {
-            _ = try? client.soap(path: "/DeviceProperties/Control", service: "DeviceProperties", action: "SetButtonLockState", body: "<DesiredButtonLockState>\(btn ? "On" : "Off")</DesiredButtonLockState>")
+            try client.soap(path: "/DeviceProperties/Control", service: "DeviceProperties", action: "SetButtonLockState", body: "<DesiredButtonLockState>\(btn ? "On" : "Off")</DesiredButtonLockState>")
             applied["buttons_locked"] = btn
         }
         if let ir = Self.boolArg(args, "ir_repeater"), hasSpeaker {
-            _ = try? client.soap(path: "/HTControl/Control", service: "HTControl", action: "SetIRRepeaterState", body: "<DesiredIRRepeaterState>\(ir ? "On" : "Off")</DesiredIRRepeaterState>")
+            try client.soap(path: "/HTControl/Control", service: "HTControl", action: "SetIRRepeaterState", body: "<DesiredIRRepeaterState>\(ir ? "On" : "Off")</DesiredIRRepeaterState>")
             applied["ir_repeater"] = ir
         }
         if let irLed = Self.boolArg(args, "ir_led_feedback"), hasSpeaker {
-            _ = try? client.soap(path: "/HTControl/Control", service: "HTControl", action: "SetLEDFeedbackState", body: "<LEDFeedbackState>\(irLed ? "On" : "Off")</LEDFeedbackState>")
+            try client.soap(path: "/HTControl/Control", service: "HTControl", action: "SetLEDFeedbackState", body: "<LEDFeedbackState>\(irLed ? "On" : "Off")</LEDFeedbackState>")
             applied["ir_led_feedback"] = irLed
         }
         if let ap = Self.boolArg(args, "tv_autoplay"), hasSpeaker {
             let uuid = ap ? client.rincon : ""
-            _ = try? client.soap(path: "/DeviceProperties/Control", service: "DeviceProperties", action: "SetAutoplayRoomUUID", body: "<RoomUUID>\(SonosUPnPClient.xmlEscape(uuid))</RoomUUID><Source>TV</Source>")
+            try client.soap(path: "/DeviceProperties/Control", service: "DeviceProperties", action: "SetAutoplayRoomUUID", body: "<RoomUUID>\(SonosUPnPClient.xmlEscape(uuid))</RoomUUID><Source>TV</Source>")
             applied["tv_autoplay"] = ap
         }
-        if let sleep = args["sleep_timer"] as? String, hasSpeaker {
-            let low = sleep.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let norm: String
-            switch low {
-            case "", "off", "0": norm = ""
-            case "15m": norm = "00:15:00"
-            case "30m": norm = "00:30:00"
-            case "60m", "1h": norm = "01:00:00"
-            default: norm = sleep.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-            _ = try? client.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "ConfigureSleepTimer",
-                                 body: "<InstanceID>0</InstanceID><NewSleepTimerDuration>\(SonosUPnPClient.xmlEscape(norm))</NewSleepTimerDuration>")
+        if let norm = sleepNorm, hasSpeaker {
+            try client.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "ConfigureSleepTimer",
+                            body: "<InstanceID>0</InstanceID><NewSleepTimerDuration>\(SonosUPnPClient.xmlEscape(norm))</NewSleepTimerDuration>")
             applied["sleep_timer"] = norm.isEmpty ? "off" : norm
         }
         if let rename = (args["rename"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !rename.isEmpty, hasSpeaker {
             let esc = SonosUPnPClient.xmlEscape(rename)
-            _ = try? client.soap(path: "/DeviceProperties/Control", service: "DeviceProperties", action: "SetZoneAttributes",
-                                 body: "<DesiredZoneName>\(esc)</DesiredZoneName><DesiredIcon>x-rincon-roomicon:living</DesiredIcon><DesiredConfiguration>1</DesiredConfiguration>")
+            try client.soap(path: "/DeviceProperties/Control", service: "DeviceProperties", action: "SetZoneAttributes",
+                            body: "<DesiredZoneName>\(esc)</DesiredZoneName><DesiredIcon>x-rincon-roomicon:living</DesiredIcon><DesiredConfiguration>1</DesiredConfiguration>")
             MacAudioHelper.updateConfig { $0["beam_room"] = rename }
             applied["room"] = rename
         }
@@ -1291,7 +1337,7 @@ final class BeamAgentServer: @unchecked Sendable {
         return (true, ["ok": true, "applied": applied])
     }
 
-    private func executeScene(_ args: [String: Any]) -> (Bool, [String: Any]) {
+    private func executeScene(_ args: [String: Any]) throws -> (Bool, [String: Any]) {
         guard let vm = vm else { return (false, ["ok": false, "error": "unavailable"]) }
         let scene = ((args["scene"] as? String) ?? "").lowercased()
         let vol = Self.intArg(args, "volume")
@@ -1299,49 +1345,76 @@ final class BeamAgentServer: @unchecked Sendable {
             return (false, err)
         }
 
+        // Every sub-step is recorded; the scene reports ok only when all of them succeeded.
+        var steps: [[String: Any]] = []
+        var allOk = true
+        func step(_ stepName: String, _ run: () throws -> (Bool, [String: Any])) {
+            let result: (Bool, [String: Any])
+            do {
+                result = try run()
+            } catch {
+                result = (false, Self.failurePayload(tool: stepName, error: error))
+            }
+            if !result.0 { allOk = false }
+            steps.append(["step": stepName, "ok": result.0, "result": result.1])
+        }
+        func done(_ summary: String, extra: [String: Any] = [:]) -> (Bool, [String: Any]) {
+            var out: [String: Any] = ["ok": allOk, "scene": scene, "summary": summary, "steps": steps]
+            for (k, v) in extra { out[k] = v }
+            if !allOk {
+                out["error"] = "scene_step_failed"
+                out["hint"] = "One or more steps failed; see steps[] for what the speaker rejected. The other steps were applied."
+            }
+            return (allOk, out)
+        }
+
         switch scene {
         case "cinema":
-            _ = executeAudioRoute(["optical_tv": true, "ungroup": true])
-            _ = executeEqAndDsp(["preset": "cinema", "dialog_sync": 0])
-            if let v = vol { _ = executeVolume(["target": "beam", "action": "set", "value": v]) }
-            else { _ = executeVolume(["target": "beam", "action": "unmute"]) }
-            return (true, ["ok": true, "scene": "cinema", "summary": "Optical TV + Cinema EQ + Dialog Sync 0ms"])
+            step("beam_audio_route") { try self.executeAudioRoute(["optical_tv": true, "ungroup": true]) }
+            step("beam_eq_and_dsp") { try self.executeEqAndDsp(["preset": "cinema", "dialog_sync": 0]) }
+            if let v = vol { step("beam_volume") { try self.executeVolume(["target": "beam", "action": "set", "value": v]) } }
+            else { step("beam_volume") { try self.executeVolume(["target": "beam", "action": "unmute"]) } }
+            return done("Optical TV + Cinema EQ + Dialog Sync 0ms")
 
         case "music":
-            _ = executeAudioRoute(["optical_tv": true])
-            _ = executeEqAndDsp(["preset": "music"])
-            if let v = vol { _ = executeVolume(["target": "beam", "action": "set", "value": v]) }
-            return (true, ["ok": true, "scene": "music", "summary": "Optical TV + Music EQ"])
+            step("beam_audio_route") { try self.executeAudioRoute(["optical_tv": true]) }
+            step("beam_eq_and_dsp") { try self.executeEqAndDsp(["preset": "music"]) }
+            if let v = vol { step("beam_volume") { try self.executeVolume(["target": "beam", "action": "set", "value": v]) } }
+            return done("Optical TV + Music EQ")
 
         case "late_night":
             let cap = vol ?? min(18, Self.agentMaxVolume())
-            _ = executeEqAndDsp(["preset": "night"])
+            step("beam_eq_and_dsp") { try self.executeEqAndDsp(["preset": "night"]) }
             let ui = readUiSnap()
             if ui.online && (vol != nil || ui.volume > cap) {
-                _ = executeVolume(["target": "beam", "action": "ramp", "value": cap])
+                step("beam_volume") { try self.executeVolume(["target": "beam", "action": "ramp", "value": cap]) }
+            } else if !ui.online {
+                allOk = false
+                steps.append(["step": "beam_volume", "ok": false,
+                              "result": ["ok": false, "error": "sonos_unreachable", "hint": "The speaker is offline, so the volume cap was not applied."] as [String: Any]])
             }
-            return (true, ["ok": true, "scene": "late_night", "volume_cap": cap, "summary": "Night preset + Night Mode + Speech Enhancement + gentle volume cap"])
+            return done("Night preset + Night Mode + Speech Enhancement + gentle volume cap", extra: ["volume_cap": cap])
 
         case "focus_headphones":
-            _ = executeAudioRoute(["output": "headphones"])
+            step("beam_audio_route") { try self.executeAudioRoute(["output": "headphones"]) }
             vm.linkEngine.setHostOutputMode("follow")
             vm.linkEngine.setMode(.host, syncPeer: true)
-            return (true, ["ok": true, "scene": "focus_headphones", "summary": "Switched to Headphones + Follow Selected + pulled Peer/Android into Headphones"])
+            return done("Switched to Headphones + Follow Selected + pulled Peer/Android into Headphones")
 
         case "meeting_mute":
-            if !vm.client.ip.isEmpty { _ = executeVolume(["target": "beam", "action": "mute"]) }
+            if !vm.client.ip.isEmpty { step("beam_volume") { try self.executeVolume(["target": "beam", "action": "mute"]) } }
             vm.linkEngine.setRemoteMuted(true)
             vm.linkEngine.setPixelMuted(true)
-            return (true, ["ok": true, "scene": "meeting_mute", "summary": "Muted Sonos Beam, BeamLink peer mix, and Android mix"])
+            return done("Muted Sonos Beam, BeamLink peer mix, and Android mix")
 
         case "stealth_hardware":
-            _ = executeHardware(["led": false, "buttons_locked": true, "ir_repeater": false, "ir_led_feedback": false])
-            return (true, ["ok": true, "scene": "stealth_hardware", "summary": "Status LED off, touch buttons locked, IR repeater & LED feedback off"])
+            step("beam_hardware") { try self.executeHardware(["led": false, "buttons_locked": true, "ir_repeater": false, "ir_led_feedback": false]) }
+            return done("Status LED off, touch buttons locked, IR repeater & LED feedback off")
 
         case "tv_reset":
-            _ = executeAudioRoute(["optical_tv": true, "ungroup": true])
-            _ = executeEqAndDsp(["dialog_sync": 0])
-            return (true, ["ok": true, "scene": "tv_reset", "summary": "Ungrouped, returned to Optical TV, Dialog Sync 0ms"])
+            step("beam_audio_route") { try self.executeAudioRoute(["optical_tv": true, "ungroup": true]) }
+            step("beam_eq_and_dsp") { try self.executeEqAndDsp(["dialog_sync": 0]) }
+            return done("Ungrouped, returned to Optical TV, Dialog Sync 0ms")
 
         default:
             return (false, [

@@ -238,8 +238,17 @@ public sealed class BeamAgentServer
                     return JsonResp(400, new { ok = false, error = "invalid_json", detail = ex.Message });
                 }
 
-                var (ok, result) = await ExecuteToolAsync(mappedTool, args).ConfigureAwait(false);
-                return JsonResp(ok ? 200 : 400, result);
+                try
+                {
+                    var (ok, result) = await ExecuteToolAsync(mappedTool, args).ConfigureAwait(false);
+                    return JsonResp(ok ? 200 : RestStatusFor(result), result);
+                }
+                catch (Exception ex)
+                {
+                    // ExecuteToolAsync already turns tool failures into payloads; this is the last
+                    // guard so a REST caller always gets a JSON answer instead of a dropped connection.
+                    return JsonResp(500, new { ok = false, error = "internal_error", tool = mappedTool, detail = ex.Message });
+                }
             }
         }
 
@@ -273,7 +282,7 @@ public sealed class BeamAgentServer
 
     public async Task<JsonObject?> ProcessJsonRpcAsync(JsonObject req)
     {
-        var method = req["method"]?.GetValue<string>() ?? "";
+        var method = NodeString(req["method"]) ?? "";
         var hasId = req.ContainsKey("id");
         JsonNode? idNode = hasId ? req["id"]?.DeepClone() : null;
         var paramObj = req["params"] as JsonObject ?? new JsonObject();
@@ -289,7 +298,7 @@ public sealed class BeamAgentServer
             {
                 case "initialize":
                 {
-                    var reqVer = paramObj["protocolVersion"]?.GetValue<string>() ?? "2025-11-25";
+                    var reqVer = NodeString(paramObj["protocolVersion"]) ?? "2025-11-25";
                     var negotiated = SupportedProtocols.Contains(reqVer) ? reqVer : "2025-11-25";
                     var result = new JsonObject
                     {
@@ -322,7 +331,7 @@ public sealed class BeamAgentServer
 
                 case "tools/call":
                 {
-                    var toolName = paramObj["name"]?.GetValue<string>() ?? "";
+                    var toolName = NodeString(paramObj["name"]) ?? "";
                     var args = paramObj["arguments"] as JsonObject ?? new JsonObject();
                     var (ok, payload) = await ExecuteToolAsync(toolName, args).ConfigureAwait(false);
                     var payloadNode = JsonSerializer.SerializeToNode(payload, CompactJson);
@@ -344,7 +353,7 @@ public sealed class BeamAgentServer
 
                 case "resources/read":
                 {
-                    var uri = paramObj["uri"]?.GetValue<string>() ?? "";
+                    var uri = NodeString(paramObj["uri"]) ?? "";
                     var content = await ReadResourceAsync(uri).ConfigureAwait(false);
                     if (content == null)
                         return JsonRpcError(idNode, -32602, $"Unknown resource URI: {uri}");
@@ -367,7 +376,7 @@ public sealed class BeamAgentServer
 
                 case "prompts/get":
                 {
-                    var pname = paramObj["name"]?.GetValue<string>() ?? "";
+                    var pname = NodeString(paramObj["name"]) ?? "";
                     var pargs = paramObj["arguments"] as JsonObject ?? new JsonObject();
                     var promptRes = GetPrompt(pname, pargs);
                     if (promptRes == null)
@@ -389,7 +398,24 @@ public sealed class BeamAgentServer
     // Tool Execution
     // -----------------------------------------------------------------------
 
+    /// <summary>
+    /// Runs one tool and never throws: a speaker that rejects a command, cannot be reached or a bad
+    /// argument comes back as an ok=false payload (see <see cref="ToolFailure"/>), so agents are never
+    /// told a change succeeded when it did not, and no caller loses its response.
+    /// </summary>
     private async Task<(bool Ok, object Payload)> ExecuteToolAsync(string name, JsonObject args)
+    {
+        try
+        {
+            return await ExecuteToolCoreAsync(name, args).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            return (false, ToolFailure(name, ex));
+        }
+    }
+
+    private async Task<(bool Ok, object Payload)> ExecuteToolCoreAsync(string name, JsonObject args)
     {
         switch (name)
         {
@@ -784,6 +810,10 @@ public sealed class BeamAgentServer
             applied["output"] = audio.RenderDevices.FirstOrDefault(d => d.Id == targetId)?.Name ?? output;
         }
 
+        bool wantsSpeaker = GetBool(args, "ungroup", false) || GetBool(args, "optical_tv", false);
+        if (wantsSpeaker && string.IsNullOrWhiteSpace(_vm.Client.Ip))
+            return (false, new { ok = false, error = "sonos_not_configured", applied, hint = "Run beam_discover first." });
+
         if (GetBool(args, "ungroup", false) && !string.IsNullOrWhiteSpace(_vm.Client.Ip))
         {
             await _vm.Client.SoapAsync("/MediaRenderer/AVTransport/Control", "AVTransport", "BecomeCoordinatorOfStandaloneGroup", "<InstanceID>0</InstanceID>").ConfigureAwait(false);
@@ -805,6 +835,10 @@ public sealed class BeamAgentServer
                 await _vm.Client.SoapAsync("/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetEQ",
                     "<InstanceID>0</InstanceID><EQType>AudioDelay</EQType><DesiredValue>0</DesiredValue>").ConfigureAwait(false);
                 applied["optical_tv"] = true;
+            }
+            else
+            {
+                return (false, new { ok = false, error = "sonos_rincon_unknown", applied, hint = "The speaker's RINCON id is unknown and it did not answer; run beam_discover, then retry." });
             }
         }
 
@@ -995,6 +1029,16 @@ public sealed class BeamAgentServer
         var applied = new Dictionary<string, object>();
         bool hasSpeaker = !string.IsNullOrWhiteSpace(_vm.Client.Ip);
 
+        // Checked before anything is sent, so a bad value does not leave a half-applied change.
+        var sleep = GetString(args, "sleep_timer");
+        string? sleepNorm = sleep == null ? null : NormalizeSleepTimer(sleep);
+        if (sleepNorm != null && sleepNorm.Length > 0 && !SonosUpnpClient.IsSleepDuration(sleepNorm))
+            return (false, new { ok = false, error = "invalid_sleep_timer", sleep_timer = sleep, hint = "Use off, 15m, 30m, 60m / 1h, or a duration HH:MM:SS (for example 00:45:00)." });
+        bool wantsSpeaker = sleepNorm != null || !string.IsNullOrWhiteSpace(GetString(args, "rename")) ||
+            new[] { "led", "buttons_locked", "ir_repeater", "ir_led_feedback", "tv_autoplay" }.Any(k => GetNullableBool(args, k) != null);
+        if (wantsSpeaker && !hasSpeaker)
+            return (false, new { ok = false, error = "sonos_not_configured", hint = "Run beam_discover first." });
+
         var led = GetNullableBool(args, "led");
         if (led != null && hasSpeaker)
         {
@@ -1031,17 +1075,9 @@ public sealed class BeamAgentServer
                 $"<RoomUUID>{SonosUpnpClient.XmlEscape(uuid)}</RoomUUID><Source>TV</Source>").ConfigureAwait(false);
             applied["tv_autoplay"] = autoplay.Value;
         }
-        var sleep = GetString(args, "sleep_timer");
-        if (sleep != null && hasSpeaker)
+        if (sleepNorm != null && hasSpeaker)
         {
-            string norm = sleep.Trim().ToLowerInvariant() switch
-            {
-                "" or "off" or "0" => "",
-                "15m" => "00:15:00",
-                "30m" => "00:30:00",
-                "60m" or "1h" => "01:00:00",
-                _ => sleep.Trim()
-            };
+            string norm = sleepNorm;
             await _vm.Client.SoapAsync("/MediaRenderer/AVTransport/Control", "AVTransport", "ConfigureSleepTimer",
                 $"<InstanceID>0</InstanceID><NewSleepTimerDuration>{SecurityElement.Escape(norm)}</NewSleepTimerDuration>").ConfigureAwait(false);
             applied["sleep_timer"] = string.IsNullOrEmpty(norm) ? "off" : norm;
@@ -1083,59 +1119,89 @@ public sealed class BeamAgentServer
             if (!allowed) return (false, err!);
         }
 
+        // Every sub-step is recorded; the scene reports ok only when all of them succeeded.
+        var steps = new List<object>();
+        bool allOk = true;
+        async Task Step(string stepName, Func<Task<(bool, object)>> run)
+        {
+            bool ok;
+            object payload;
+            try { (ok, payload) = await run().ConfigureAwait(false); }
+            catch (Exception ex) { ok = false; payload = ToolFailure(stepName, ex); }
+            allOk &= ok;
+            steps.Add(new { step = stepName, ok, result = payload });
+        }
+        (bool, object) Done(string summary, int? volumeCap = null)
+        {
+            var result = new JsonObject { ["ok"] = allOk, ["scene"] = scene, ["summary"] = summary };
+            if (volumeCap is int cap) result["volume_cap"] = cap;
+            if (!allOk)
+            {
+                result["error"] = "scene_step_failed";
+                result["hint"] = "One or more steps failed; see steps[] for what the speaker rejected. The other steps were applied.";
+            }
+            result["steps"] = JsonSerializer.SerializeToNode(steps, CompactJson);
+            return (allOk, result);
+        }
+
         switch (scene)
         {
             case "cinema":
-                await ExecuteAudioRouteAsync(new JsonObject { ["optical_tv"] = true, ["ungroup"] = true }).ConfigureAwait(false);
-                await ExecuteEqAndDspAsync(new JsonObject { ["preset"] = "cinema", ["dialog_sync"] = 0 }).ConfigureAwait(false);
-                if (vol != null) await ExecuteVolumeAsync(new JsonObject { ["target"] = "beam", ["action"] = "set", ["value"] = vol.Value }).ConfigureAwait(false);
-                else await ExecuteVolumeAsync(new JsonObject { ["target"] = "beam", ["action"] = "unmute" }).ConfigureAwait(false);
-                return (true, new { ok = true, scene = "cinema", summary = "Optical TV + Cinema EQ + Dialog Sync 0ms" });
+                await Step("beam_audio_route", () => ExecuteAudioRouteAsync(new JsonObject { ["optical_tv"] = true, ["ungroup"] = true }));
+                await Step("beam_eq_and_dsp", () => ExecuteEqAndDspAsync(new JsonObject { ["preset"] = "cinema", ["dialog_sync"] = 0 }));
+                if (vol != null) await Step("beam_volume", () => ExecuteVolumeAsync(new JsonObject { ["target"] = "beam", ["action"] = "set", ["value"] = vol.Value }));
+                else await Step("beam_volume", () => ExecuteVolumeAsync(new JsonObject { ["target"] = "beam", ["action"] = "unmute" }));
+                return Done("Optical TV + Cinema EQ + Dialog Sync 0ms");
 
             case "music":
-                await ExecuteAudioRouteAsync(new JsonObject { ["optical_tv"] = true }).ConfigureAwait(false);
-                await ExecuteEqAndDspAsync(new JsonObject { ["preset"] = "music" }).ConfigureAwait(false);
-                if (vol != null) await ExecuteVolumeAsync(new JsonObject { ["target"] = "beam", ["action"] = "set", ["value"] = vol.Value }).ConfigureAwait(false);
-                return (true, new { ok = true, scene = "music", summary = "Optical TV + Music EQ" });
+                await Step("beam_audio_route", () => ExecuteAudioRouteAsync(new JsonObject { ["optical_tv"] = true }));
+                await Step("beam_eq_and_dsp", () => ExecuteEqAndDspAsync(new JsonObject { ["preset"] = "music" }));
+                if (vol != null) await Step("beam_volume", () => ExecuteVolumeAsync(new JsonObject { ["target"] = "beam", ["action"] = "set", ["value"] = vol.Value }));
+                return Done("Optical TV + Music EQ");
 
             case "late_night":
             {
                 int cap = vol ?? Math.Min(18, Math.Clamp(BeamConfig.Load().AgentMaxVolume, 10, 100));
-                await ExecuteEqAndDspAsync(new JsonObject { ["preset"] = "night" }).ConfigureAwait(false);
+                await Step("beam_eq_and_dsp", () => ExecuteEqAndDspAsync(new JsonObject { ["preset"] = "night" }));
                 var snap = await _vm.Client.PollSnapshotAsync(full: false).ConfigureAwait(false);
                 if (snap.Online && (vol != null || snap.Volume > cap))
                 {
-                    await ExecuteVolumeAsync(new JsonObject { ["target"] = "beam", ["action"] = "ramp", ["value"] = cap }).ConfigureAwait(false);
+                    await Step("beam_volume", () => ExecuteVolumeAsync(new JsonObject { ["target"] = "beam", ["action"] = "ramp", ["value"] = cap }));
                 }
-                return (true, new { ok = true, scene = "late_night", volume_cap = cap, summary = "Night preset + Night Mode + Speech Enhancement + gentle volume cap" });
+                else if (!snap.Online)
+                {
+                    allOk = false;
+                    steps.Add(new { step = "beam_volume", ok = false, result = new { ok = false, error = "sonos_unreachable", hint = "The speaker did not answer, so the volume cap was not applied." } });
+                }
+                return Done("Night preset + Night Mode + Speech Enhancement + gentle volume cap", cap);
             }
 
             case "focus_headphones":
-                await ExecuteAudioRouteAsync(new JsonObject { ["output"] = "headphones" }).ConfigureAwait(false);
+                await Step("beam_audio_route", () => ExecuteAudioRouteAsync(new JsonObject { ["output"] = "headphones" }));
                 _vm.PullPeerToHeadphones();
-                return (true, new { ok = true, scene = "focus_headphones", summary = "Switched to Headphones + Follow Selected + pulled Peer/Android audio into Headphones" });
+                return Done("Switched to Headphones + Follow Selected + pulled Peer/Android audio into Headphones");
 
             case "meeting_mute":
                 if (!string.IsNullOrWhiteSpace(_vm.Client.Ip))
-                    await ExecuteVolumeAsync(new JsonObject { ["target"] = "beam", ["action"] = "mute" }).ConfigureAwait(false);
+                    await Step("beam_volume", () => ExecuteVolumeAsync(new JsonObject { ["target"] = "beam", ["action"] = "mute" }));
                 _vm.LinkEngine.SetRemoteMuted(true);
                 _vm.LinkEngine.SetPixelMuted(true);
-                return (true, new { ok = true, scene = "meeting_mute", summary = "Muted Sonos Beam, BeamLink peer mix, and Android mix" });
+                return Done("Muted Sonos Beam, BeamLink peer mix, and Android mix");
 
             case "stealth_hardware":
-                await ExecuteHardwareAsync(new JsonObject
+                await Step("beam_hardware", () => ExecuteHardwareAsync(new JsonObject
                 {
                     ["led"] = false,
                     ["buttons_locked"] = true,
                     ["ir_repeater"] = false,
                     ["ir_led_feedback"] = false
-                }).ConfigureAwait(false);
-                return (true, new { ok = true, scene = "stealth_hardware", summary = "Status LED off, touch buttons locked, IR repeater & LED feedback off" });
+                }));
+                return Done("Status LED off, touch buttons locked, IR repeater & LED feedback off");
 
             case "tv_reset":
-                await ExecuteAudioRouteAsync(new JsonObject { ["optical_tv"] = true, ["ungroup"] = true }).ConfigureAwait(false);
-                await ExecuteEqAndDspAsync(new JsonObject { ["dialog_sync"] = 0 }).ConfigureAwait(false);
-                return (true, new { ok = true, scene = "tv_reset", summary = "Ungrouped, returned to Optical TV, Dialog Sync 0ms" });
+                await Step("beam_audio_route", () => ExecuteAudioRouteAsync(new JsonObject { ["optical_tv"] = true, ["ungroup"] = true }));
+                await Step("beam_eq_and_dsp", () => ExecuteEqAndDspAsync(new JsonObject { ["dialog_sync"] = 0 }));
+                return Done("Ungrouped, returned to Optical TV, Dialog Sync 0ms");
 
             default:
                 return (false, new
@@ -1696,10 +1762,19 @@ public sealed class BeamAgentServer
                 // Standalone fallback when tray app is closed
             }
 
-            if (!req.ContainsKey("id") || (req["method"]?.GetValue<string>() ?? "").StartsWith("notifications/", StringComparison.Ordinal))
+            if (!req.ContainsKey("id") || (NodeString(req["method"]) ?? "").StartsWith("notifications/", StringComparison.Ordinal))
                 continue;
 
-            var fallback = await HandleStandaloneStdioRpcAsync(req).ConfigureAwait(false);
+            JsonObject? fallback;
+            try
+            {
+                fallback = await HandleStandaloneStdioRpcAsync(req).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                // One failed request (speaker offline, bad argument) must not end the session.
+                fallback = JsonRpcError(req["id"]?.DeepClone(), -32603, ex.Message);
+            }
             if (fallback != null)
             {
                 await stdout.WriteLineAsync(fallback.ToJsonString(CompactJson)).ConfigureAwait(false);
@@ -1710,7 +1785,7 @@ public sealed class BeamAgentServer
 
     private static async Task<JsonObject?> HandleStandaloneStdioRpcAsync(JsonObject req)
     {
-        var method = req["method"]?.GetValue<string>() ?? "";
+        var method = NodeString(req["method"]) ?? "";
         var idNode = req["id"]?.DeepClone();
         var paramObj = req["params"] as JsonObject ?? new JsonObject();
 
@@ -1718,7 +1793,7 @@ public sealed class BeamAgentServer
         {
             case "initialize":
             {
-                var reqVer = paramObj["protocolVersion"]?.GetValue<string>() ?? "2025-11-25";
+                var reqVer = NodeString(paramObj["protocolVersion"]) ?? "2025-11-25";
                 var negotiated = SupportedProtocols.Contains(reqVer) ? reqVer : "2025-11-25";
                 return JsonRpcResult(idNode, new JsonObject
                 {
@@ -1742,14 +1817,17 @@ public sealed class BeamAgentServer
                 return JsonRpcResult(idNode, new JsonObject { ["prompts"] = BuildPromptsList() });
             case "prompts/get":
             {
-                var pr = GetPrompt(paramObj["name"]?.GetValue<string>() ?? "", paramObj["arguments"] as JsonObject ?? new JsonObject());
+                var pr = GetPrompt(NodeString(paramObj["name"]) ?? "", paramObj["arguments"] as JsonObject ?? new JsonObject());
                 return pr != null ? JsonRpcResult(idNode, pr) : JsonRpcError(idNode, -32602, "Unknown prompt");
             }
             case "tools/call":
             {
-                var toolName = paramObj["name"]?.GetValue<string>() ?? "";
+                var toolName = NodeString(paramObj["name"]) ?? "";
                 var args = paramObj["arguments"] as JsonObject ?? new JsonObject();
-                var (ok, payload) = await ExecuteStandaloneToolAsync(toolName, args).ConfigureAwait(false);
+                bool ok;
+                object payload;
+                try { (ok, payload) = await ExecuteStandaloneToolAsync(toolName, args).ConfigureAwait(false); }
+                catch (Exception ex) { (ok, payload) = (false, ToolFailure(toolName, ex)); }
                 var node = JsonSerializer.SerializeToNode(payload, CompactJson);
                 return JsonRpcResult(idNode, new JsonObject
                 {
@@ -1867,8 +1945,83 @@ public sealed class BeamAgentServer
     private static byte[] JsonRpcErrorBytes(JsonNode? id, int code, string message) =>
         Encoding.UTF8.GetBytes(JsonRpcError(id, code, message).ToJsonString(CompactJson));
 
-    private static string? GetString(JsonObject o, string key) =>
-        o.TryGetPropertyValue(key, out var n) && n != null ? n.GetValue<string>() : null;
+    /// <summary>
+    /// A string argument. Numbers and booleans are accepted as their JSON text (sleep_timer 0 means "0");
+    /// an object or array is refused with <see cref="ToolArgumentException"/> (invalid_argument).
+    /// </summary>
+    private static string? GetString(JsonObject o, string key)
+    {
+        if (!o.TryGetPropertyValue(key, out var n) || n == null) return null;
+        if (n is JsonValue v)
+            return v.TryGetValue<string>(out var sv) ? sv : v.ToJsonString();
+        throw new ToolArgumentException(key, "expected a string");
+    }
+
+    /// <summary>A JSON-RPC member that should be a string (method, name, uri, protocolVersion), or null if it is anything else.</summary>
+    private static string? NodeString(JsonNode? n) =>
+        n is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
+
+    /// <summary>Sonos sleep-timer duration for an agent value: "" for off, the presets, or the value as given.</summary>
+    private static string NormalizeSleepTimer(string value) => value.Trim().ToLowerInvariant() switch
+    {
+        "" or "off" or "0" => "",
+        "15m" => "00:15:00",
+        "30m" => "00:30:00",
+        "60m" or "1h" => "01:00:00",
+        _ => value.Trim()
+    };
+
+    /// <summary>A tool argument of the wrong JSON type.</summary>
+    private sealed class ToolArgumentException : Exception
+    {
+        public string Argument { get; }
+        public ToolArgumentException(string argument, string problem) : base($"Argument '{argument}': {problem}.") => Argument = argument;
+    }
+
+    /// <summary>
+    /// The ok=false payload for an exception thrown while running a tool: the speaker rejected the
+    /// command (sonos_soap_failed, with the UPnP error code), did not answer (sonos_unreachable), an
+    /// argument had the wrong type (invalid_argument), or anything else (tool_failed).
+    /// </summary>
+    internal static object ToolFailure(string tool, Exception ex) => ex switch
+    {
+        SonosSoapException se => new
+        {
+            ok = false,
+            error = "sonos_soap_failed",
+            tool,
+            action = se.Action,
+            http_status = se.HttpStatus,
+            upnp_error = se.UpnpErrorCode,
+            upnp_error_description = se.UpnpErrorDescription,
+            hint = "The speaker refused this command, so nothing changed for this step. Check the value, or call beam_status to see the current state."
+        },
+        ToolArgumentException ae => new { ok = false, error = "invalid_argument", tool, argument = ae.Argument, detail = ae.Message },
+        TimeoutException or OperationCanceledException or System.Net.Sockets.SocketException or IOException => new
+        {
+            ok = false,
+            error = "sonos_unreachable",
+            tool,
+            detail = ex.Message,
+            hint = "The speaker did not answer. Check that it is powered on and on this network, or run beam_discover."
+        },
+        InvalidOperationException when ex.Message.Contains("not configured", StringComparison.OrdinalIgnoreCase) =>
+            new { ok = false, error = "sonos_not_configured", tool, hint = "Run beam_discover first." },
+        _ => new { ok = false, error = "tool_failed", tool, detail = ex.Message }
+    };
+
+    /// <summary>HTTP status for a failed REST tool call: 502 when the speaker failed, 500 for an internal error, otherwise 400.</summary>
+    private static int RestStatusFor(object payload)
+    {
+        var error = (JsonSerializer.SerializeToNode(payload, CompactJson) as JsonObject)?["error"] is JsonValue ev &&
+                    ev.TryGetValue<string>(out var e) ? e : null;
+        return error switch
+        {
+            "sonos_soap_failed" or "sonos_unreachable" => 502,
+            "tool_failed" => 500,
+            _ => 400
+        };
+    }
 
     // Integer arguments beyond this are refused: far past any volume, EQ, gain or buffer value, and it keeps
     // later arithmetic (current volume + step) clear of int overflow.
