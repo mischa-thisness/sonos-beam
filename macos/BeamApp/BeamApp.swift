@@ -83,14 +83,32 @@ final class SpeakerErrorLog: @unchecked Sendable {
 }
 
 final class SonosUPnPClient: @unchecked Sendable {
-    var ip: String
-    var iface: String
-    var rincon: String
+    // The main thread (discovery, IP entry, agent beam_discover), the poll queue (rincon sync) and
+    // agent handler threads all read and write these, and a Swift String is not safe to assign
+    // while another thread reads it. Every access goes through `stateLock`; sendHTTP takes one
+    // snapshot per request so a concurrent change never mixes two addresses in one exchange.
+    private let stateLock = NSLock()
+    private var ipValue: String
+    private var ifaceValue: String
+    private var rinconValue: String
+
+    var ip: String {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return ipValue }
+        set { stateLock.lock(); ipValue = newValue; stateLock.unlock() }
+    }
+    var iface: String {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return ifaceValue }
+        set { stateLock.lock(); ifaceValue = newValue; stateLock.unlock() }
+    }
+    var rincon: String {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return rinconValue }
+        set { stateLock.lock(); rinconValue = newValue; stateLock.unlock() }
+    }
 
     init(ip: String = "", iface: String = "en8", rincon: String = "") {
-        self.ip = ip
-        self.iface = iface
-        self.rincon = rincon
+        self.ipValue = ip
+        self.ifaceValue = iface
+        self.rinconValue = rincon
     }
 
     /// Largest speaker response accepted (headers and body). Anything on the LAN can answer on
@@ -100,6 +118,9 @@ final class SonosUPnPClient: @unchecked Sendable {
 
     private func sendHTTP(method: String, path: String, headers: [(String, String)], body: Data?, timeoutSec: Int = 2, action: String? = nil) throws -> String {
         let what = action ?? "\(method) \(path)"
+        // One consistent snapshot for the whole exchange (see stateLock).
+        let ip = self.ip
+        let iface = self.iface
         func unreachable(_ detail: String) -> SonosSOAPError {
             SonosSOAPError(action: what, httpStatus: nil, upnpErrorCode: nil, upnpErrorDescription: nil, detail: detail)
         }
