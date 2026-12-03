@@ -532,6 +532,7 @@ public sealed class BeamLinkEngine : IDisposable
     private readonly byte[] _txPacketBuf = new byte[16 + PacketFrames * 4];
     private readonly byte[] _txSealBuf = new byte[BeamLinkWire.Overhead + PacketFrames * 4];
     private float[] _txFloatBuf = new float[2048];
+    private float[] _txInBuf = new float[2048]; // decoded stereo input before resampling
     private int _txAccumFrames;
     private int _txSilentFrames;
     private double _resamplePhase;
@@ -1617,70 +1618,24 @@ public sealed class BeamLinkEngine : IDisposable
         bool isFloat = wf.Encoding == WaveFormatEncoding.IeeeFloat || (wf.Encoding == WaveFormatEncoding.Extensible && wf.BitsPerSample == 32);
         bool isPcm16 = wf.BitsPerSample == 16 && !isFloat;
 
-        void ReadStereo(int f, out float l, out float r)
-        {
-            int idx = f * blockAlign;
-            if (isFloat && idx + bytesPerSample <= bytesRecorded)
-            {
-                l = BitConverter.ToSingle(buffer, idx);
-                r = channels >= 2 ? BitConverter.ToSingle(buffer, idx + 4) : l;
-            }
-            else if (isPcm16 && idx + bytesPerSample <= bytesRecorded)
-            {
-                l = BitConverter.ToInt16(buffer, idx) / 32768.0f;
-                r = channels >= 2 ? BitConverter.ToInt16(buffer, idx + 2) / 32768.0f : l;
-            }
-            else
-            {
-                l = 0f;
-                r = 0f;
-            }
-        }
-
         // Convert/resample captured Windows loopback audio to 48 kHz float stereo into _txFloatBuf
-        int outFrames = 0;
+        int outFrames;
         if (wf.SampleRate == SampleRate)
         {
             int needed = inFrames * 2;
             if (_txFloatBuf.Length < needed) _txFloatBuf = new float[needed];
-            for (int f = 0; f < inFrames; f++)
-            {
-                ReadStereo(f, out float l, out float r);
-                _txFloatBuf[f * 2] = l;
-                _txFloatBuf[f * 2 + 1] = r;
-            }
+            DecodeToStereo(buffer, inFrames, channels, bytesPerSample, isFloat, isPcm16, _txFloatBuf);
             outFrames = inFrames;
         }
         else
         {
+            if (_txInBuf.Length < inFrames * 2) _txInBuf = new float[inFrames * 2];
+            DecodeToStereo(buffer, inFrames, channels, bytesPerSample, isFloat, isPcm16, _txInBuf);
             double ratio = (double)wf.SampleRate / SampleRate;
             int estOut = (int)Math.Ceiling(inFrames / ratio) + 8;
             if (_txFloatBuf.Length < estOut * 2) _txFloatBuf = new float[estOut * 2];
-            double pos = _resamplePhase;
-            while (pos < inFrames)
-            {
-                int i0 = (int)Math.Floor(pos);
-                float frac = (float)(pos - i0);
-                float l0, r0, l1, r1;
-                if (i0 < 0)
-                {
-                    l0 = _prevResampleL; r0 = _prevResampleR;
-                }
-                else
-                {
-                    ReadStereo(i0, out l0, out r0);
-                }
-                int i1 = Math.Min(inFrames - 1, i0 + 1);
-                ReadStereo(i1, out l1, out r1);
-                if (outFrames * 2 + 2 > _txFloatBuf.Length)
-                    Array.Resize(ref _txFloatBuf, _txFloatBuf.Length * 2);
-                _txFloatBuf[outFrames * 2] = l0 * (1f - frac) + l1 * frac;
-                _txFloatBuf[outFrames * 2 + 1] = r0 * (1f - frac) + r1 * frac;
-                outFrames++;
-                pos += ratio;
-            }
-            ReadStereo(inFrames - 1, out _prevResampleL, out _prevResampleR);
-            _resamplePhase = pos - inFrames;
+            outFrames = ResampleLinearStereo(_txInBuf, inFrames, ratio,
+                ref _resamplePhase, ref _prevResampleL, ref _prevResampleR, ref _txFloatBuf);
         }
 
         if (outFrames <= 0) return;
@@ -1720,6 +1675,156 @@ public sealed class BeamLinkEngine : IDisposable
         {
             PushTxSample(_txFloatBuf[f * 2], _txFloatBuf[f * 2 + 1]);
         }
+    }
+
+    private const float DownmixGain = 0.70710677f; // -3 dB for center and surrounds (ITU-R BS.775 style)
+
+    /// <summary>
+    /// Decodes interleaved float32 or int16 frames to float stereo in <paramref name="dst"/>.
+    /// Quad, 5.1 and 7.1 layouts (WAVE channel order FL FR [C LFE] BL BR [SL SR]) are folded down
+    /// so center dialogue and surrounds are not lost; LFE is dropped. Other formats yield silence.
+    /// </summary>
+    internal static void DecodeToStereo(byte[] buffer, int inFrames, int channels, int bytesPerSample,
+        bool isFloat, bool isPcm16, float[] dst)
+    {
+        int blockAlign = channels * bytesPerSample;
+        for (int f = 0; f < inFrames; f++)
+        {
+            float l = 0f, r = 0f;
+            if (isFloat || isPcm16)
+            {
+                int idx = f * blockAlign;
+                float S(int ch) => isFloat
+                    ? BitConverter.ToSingle(buffer, idx + ch * 4)
+                    : BitConverter.ToInt16(buffer, idx + ch * 2) / 32768.0f;
+                l = S(0);
+                r = channels >= 2 ? S(1) : l;
+                if (channels == 4)
+                {
+                    l += DownmixGain * S(2);
+                    r += DownmixGain * S(3);
+                }
+                else if (channels >= 6)
+                {
+                    float c = DownmixGain * S(2);
+                    l += c + DownmixGain * S(4);
+                    r += c + DownmixGain * S(5);
+                    if (channels >= 8)
+                    {
+                        l += DownmixGain * S(6);
+                        r += DownmixGain * S(7);
+                    }
+                }
+            }
+            dst[f * 2] = l;
+            dst[f * 2 + 1] = r;
+        }
+    }
+
+    /// <summary>
+    /// Linear-interpolating resampler for float stereo, continuous across blocks. <paramref name="phase"/>
+    /// is the next output position in input frames relative to this block, and may be in [-1, 0): then
+    /// the first output interpolates between the previous block's last frame (<paramref name="prevL"/>,
+    /// <paramref name="prevR"/>) and this block's first frame. Returns the number of frames written.
+    /// </summary>
+    internal static int ResampleLinearStereo(float[] src, int inFrames, double ratio,
+        ref double phase, ref float prevL, ref float prevR, ref float[] dst)
+    {
+        if (inFrames <= 0) return 0;
+        int outFrames = 0;
+        double pos = phase;
+        while (pos < inFrames - 1)
+        {
+            int i0 = (int)Math.Floor(pos);
+            float frac = (float)(pos - i0);
+            float l0, r0;
+            if (i0 < 0) { l0 = prevL; r0 = prevR; }
+            else { l0 = src[i0 * 2]; r0 = src[i0 * 2 + 1]; }
+            float l1 = src[(i0 + 1) * 2];
+            float r1 = src[(i0 + 1) * 2 + 1];
+            if (outFrames * 2 + 2 > dst.Length)
+                Array.Resize(ref dst, Math.Max(16, dst.Length * 2));
+            dst[outFrames * 2] = l0 * (1f - frac) + l1 * frac;
+            dst[outFrames * 2 + 1] = r0 * (1f - frac) + r1 * frac;
+            outFrames++;
+            pos += ratio;
+        }
+        prevL = src[(inFrames - 1) * 2];
+        prevR = src[(inFrames - 1) * 2 + 1];
+        phase = pos - inFrames; // >= -1, so the next block starts between our last frame and its first
+        return outFrames;
+    }
+
+    /// <summary>Resampler and downmix check, reported by --smoke-test. Returns failures ("" = all pass).</summary>
+    internal static string ResamplerSelfCheck()
+    {
+        var failed = new List<string>();
+
+        // 1. Splitting the input into arbitrary blocks must give exactly the same output as one block.
+        const int inRate = 44100;
+        const int total = 4410;
+        double ratio = (double)inRate / SampleRate;
+        var src = new float[total * 2];
+        for (int i = 0; i < total; i++)
+        {
+            float v = 0.5f * MathF.Sin(2f * MathF.PI * 1000f * i / inRate);
+            src[i * 2] = v;
+            src[i * 2 + 1] = -v;
+        }
+
+        float[] Run(int[] blocks)
+        {
+            var output = new List<float>();
+            double phase = 0; float pl = 0f, pr = 0f;
+            var dst = new float[64];
+            int at = 0;
+            int bi = 0;
+            while (at < total)
+            {
+                int n = Math.Min(blocks[bi++ % blocks.Length], total - at);
+                var chunk = new float[n * 2];
+                Array.Copy(src, at * 2, chunk, 0, n * 2);
+                int got = ResampleLinearStereo(chunk, n, ratio, ref phase, ref pl, ref pr, ref dst);
+                for (int k = 0; k < got * 2; k++) output.Add(dst[k]);
+                at += n;
+            }
+            return output.ToArray();
+        }
+
+        var whole = Run(new[] { total });
+        var split = Run(new[] { 441, 1, 2, 383, 1000, 7 });
+        if (whole.Length != split.Length)
+            failed.Add($"split length {split.Length}!={whole.Length}");
+        else
+        {
+            for (int k = 0; k < whole.Length; k++)
+            {
+                if (MathF.Abs(whole[k] - split[k]) > 1e-5f) { failed.Add($"split differs at {k / 2}"); break; }
+            }
+        }
+        int expectFrames = (int)Math.Ceiling((total - 1) / ratio);
+        if (Math.Abs(whole.Length / 2 - expectFrames) > 1) failed.Add($"frames {whole.Length / 2}!={expectFrames}");
+        for (int k = 0; k < whole.Length / 2; k++)
+        {
+            float want = 0.5f * MathF.Sin(2f * MathF.PI * 1000f * (float)(k * ratio) / inRate);
+            if (MathF.Abs(whole[k * 2] - want) > 0.01f) { failed.Add($"interp error at {k}"); break; }
+        }
+
+        // 2. 5.1 center-only and 7.1 side-only frames must reach both / the matching stereo channel.
+        var six = new byte[6 * 4];
+        BitConverter.GetBytes(1f).CopyTo(six, 2 * 4);
+        var outSix = new float[2];
+        DecodeToStereo(six, 1, 6, 4, true, false, outSix);
+        if (MathF.Abs(outSix[0] - DownmixGain) > 1e-4f || MathF.Abs(outSix[1] - DownmixGain) > 1e-4f)
+            failed.Add("5.1 center lost");
+        var eight = new byte[8 * 2];
+        BitConverter.GetBytes((short)16384).CopyTo(eight, 6 * 2);
+        var outEight = new float[2];
+        DecodeToStereo(eight, 1, 8, 2, false, true, outEight);
+        if (MathF.Abs(outEight[0] - 0.5f * DownmixGain) > 1e-4f || MathF.Abs(outEight[1]) > 1e-6f)
+            failed.Add("7.1 side-left lost");
+
+        return string.Join(", ", failed);
     }
 
     private void PushTxSample(float l, float r)

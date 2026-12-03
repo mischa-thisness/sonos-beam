@@ -351,6 +351,7 @@ public partial class App : System.Windows.Application
             win.Close();
 
             string roleTableFailures = BeamLinkEngine.RoleTableSelfCheck();
+            string resamplerFailures = BeamLinkEngine.ResamplerSelfCheck();
 
             var report = new
             {
@@ -374,6 +375,8 @@ public partial class App : System.Windows.Application
                 xaml_window_loaded = true,
                 link_role_table_ok = roleTableFailures.Length == 0,
                 link_role_table_failures = roleTableFailures,
+                link_resampler_ok = resamplerFailures.Length == 0,
+                link_resampler_failures = resamplerFailures,
                 tray_icon_size = $"{icon.Width}x{icon.Height}"
             };
             File.WriteAllText(outPath, JsonSerializer.Serialize(report, new JsonSerializerOptions { WriteIndented = true }));
