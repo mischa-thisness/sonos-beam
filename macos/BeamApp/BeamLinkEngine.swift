@@ -62,6 +62,26 @@ struct BeamLinkSnapshot: Equatable {
     var statusDetail: String = "Standby"
 }
 
+/// os_unfair_lock kept in stable heap memory. A stored `os_unfair_lock_s` property passed as `&lock`
+/// goes through Swift's inout rules, which may hand the C function a temporary copy; Apple documents
+/// that as unsafe for this lock type. Lock and unlock must happen on the same thread.
+final class UnfairLock: @unchecked Sendable {
+    private let pointer: os_unfair_lock_t
+
+    init() {
+        pointer = os_unfair_lock_t.allocate(capacity: 1)
+        pointer.initialize(to: os_unfair_lock())
+    }
+
+    deinit {
+        pointer.deinitialize(count: 1)
+        pointer.deallocate()
+    }
+
+    @inline(__always) func lock() { os_unfair_lock_lock(pointer) }
+    @inline(__always) func unlock() { os_unfair_lock_unlock(pointer) }
+}
+
 // Lock-free-style ring buffer with smooth fractional clock-drift compensation (10-30 ppm crystal match)
 final class AdaptiveAudioRingBuffer: @unchecked Sendable {
     private let capacity: Int
@@ -76,7 +96,7 @@ final class AdaptiveAudioRingBuffer: @unchecked Sendable {
     private var fadeInRemaining: Int = 0
     private var lastL: Float = 0
     private var lastR: Float = 0
-    private var lock = os_unfair_lock_s()
+    private let lock = UnfairLock()
 
     var targetFrames: Int
     var underrunCount: UInt64 = 0
@@ -92,7 +112,7 @@ final class AdaptiveAudioRingBuffer: @unchecked Sendable {
     }
 
     func reset() {
-        os_unfair_lock_lock(&lock)
+        lock.lock()
         writeIdx = 0
         readPos = 0.0
         availableFrames = 0
@@ -103,12 +123,12 @@ final class AdaptiveAudioRingBuffer: @unchecked Sendable {
         lastR = 0
         currentRms = 0
         underrunCount = 0
-        os_unfair_lock_unlock(&lock)
+        lock.unlock()
     }
 
     func pushInt16Stereo(_ samples: UnsafePointer<Int16>, frameCount: Int) {
         guard frameCount > 0 else { return }
-        os_unfair_lock_lock(&lock)
+        lock.lock()
         let cap = capacity
         let maxAllowed = min(cap - 256, targetFrames + maxCreepFrames)
         if availableFrames + frameCount > maxAllowed {
@@ -137,7 +157,7 @@ final class AdaptiveAudioRingBuffer: @unchecked Sendable {
         }
         let rms = sqrtf(sumSq / Float(max(1, frameCount * 2)))
         currentRms = currentRms * 0.7 + rms * 0.3
-        os_unfair_lock_unlock(&lock)
+        lock.unlock()
     }
 
     private static func softClip(_ x: Float) -> Float {
@@ -150,7 +170,7 @@ final class AdaptiveAudioRingBuffer: @unchecked Sendable {
     }
 
     func pullFloatStereo(outPtr: UnsafeMutablePointer<Float>, frameCount: Int, gain: Float, muted: Bool) -> Double {
-        os_unfair_lock_lock(&lock)
+        lock.lock()
         let cap = capacity
         let availNow = availableFrames
 
@@ -174,7 +194,7 @@ final class AdaptiveAudioRingBuffer: @unchecked Sendable {
             lastR = fabsf(r) < 1e-5 ? 0 : r
             currentRms = currentRms * 0.85
             if currentRms < 1e-4 { currentRms = 0 }
-            os_unfair_lock_unlock(&lock)
+            lock.unlock()
             return 0.0
         }
 
@@ -236,13 +256,13 @@ final class AdaptiveAudioRingBuffer: @unchecked Sendable {
         readPos = rp
         availableFrames = max(0, availableFrames - consumed)
         let fillMs = Double(availableFrames) / 48.0
-        os_unfair_lock_unlock(&lock)
+        lock.unlock()
         return fillMs
     }
 
     /// Zero-allocation additive mixer into an already-populated float stereo buffer (with smooth soft-clip knee).
     func pullAndMixFloatStereo(into outPtr: UnsafeMutablePointer<Float>, frameCount: Int, gain: Float, muted: Bool) -> Double {
-        os_unfair_lock_lock(&lock)
+        lock.lock()
         let cap = capacity
         let availNow = availableFrames
 
@@ -267,7 +287,7 @@ final class AdaptiveAudioRingBuffer: @unchecked Sendable {
             }
             currentRms = currentRms * 0.85
             if currentRms < 1e-4 { currentRms = 0 }
-            os_unfair_lock_unlock(&lock)
+            lock.unlock()
             return 0.0
         }
 
@@ -325,7 +345,7 @@ final class AdaptiveAudioRingBuffer: @unchecked Sendable {
         readPos = rp
         availableFrames = max(0, availableFrames - consumed)
         let fillMs = Double(availableFrames) / 48.0
-        os_unfair_lock_unlock(&lock)
+        lock.unlock()
         return fillMs
     }
 }
@@ -347,7 +367,7 @@ final class BeamLinkEngine: @unchecked Sendable {
     private var routeStats: [String: (rttMs: Double, lastSeen: Date, label: String)] = [:]
     private let stateLock = NSLock()
     private let roleQueue = DispatchQueue(label: "us.thisness.beamlink.role")
-    private var txAddrLock = os_unfair_lock_s()
+    private let txAddrLock = UnfairLock()
     private var txAddr = sockaddr_in()
     private var txAddrValid = false
     private var txPacketBuf = [UInt8](repeating: 0, count: 16 + 192 * 4)
@@ -868,10 +888,10 @@ final class BeamLinkEngine: @unchecked Sendable {
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = Self.audioPort.bigEndian
         let ok = !ip.isEmpty && inet_pton(AF_INET, ip, &addr.sin_addr) == 1
-        os_unfair_lock_lock(&txAddrLock)
+        txAddrLock.lock()
         txAddr = addr
         txAddrValid = ok
-        os_unfair_lock_unlock(&txAddrLock)
+        txAddrLock.unlock()
     }
 
     func statusJSON() -> Data {
@@ -1563,10 +1583,10 @@ final class BeamLinkEngine: @unchecked Sendable {
     private func sendAudioPacket(frames: Int) {
         guard audioSock >= 0, linkUdpEnabled else { return }
         var addr = sockaddr_in()
-        os_unfair_lock_lock(&txAddrLock)
+        txAddrLock.lock()
         let ok = txAddrValid
         addr = txAddr
-        os_unfair_lock_unlock(&txAddrLock)
+        txAddrLock.unlock()
         guard ok else { return }
 
         let totalBytes = 16 + frames * 4
