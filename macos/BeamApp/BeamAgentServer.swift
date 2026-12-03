@@ -785,7 +785,7 @@ final class BeamAgentServer: @unchecked Sendable {
             if let problem = Self.speakerIPProblem(setIp) {
                 return (false, ["ok": false, "error": "invalid_set_ip", "ip": setIp, "hint": problem])
             }
-            let probe = SonosUPnPClient(ip: setIp, iface: "en8", rincon: "")
+            let probe = SonosUPnPClient(ip: setIp, rincon: "")
             guard let zp = try? probe.get(path: "/status/zp") else {
                 return (false, ["ok": false, "error": "no_sonos_at_ip", "ip": setIp, "hint": "Verify Sonos speaker power and port 1400 reachability."])
             }

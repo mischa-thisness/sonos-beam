@@ -14,7 +14,7 @@ namespace BeamWin.Services;
 // 1:1 parity with macOS Beam.app (BeamPixelAudioEngine.swift):
 //   1. On-demand ADB resolution of the chosen phone only (pinned pixel_usb_serial, else the single USB
 //      device or one at pixel_lan_ip / pixel_tailscale_ip; Wireless debugging via `adb mdns services`)
-//      using ~/.config/sonos-beam/config.json (and optional ~/.config/pixel-bridge/config.json).
+//      using ~/.config/sonos-beam/config.json (and the file pixel_bridge_config_path names, if any).
 //   2. Pushes scrcpy-server to a dedicated path (/data/local/tmp/beam-scrcpy-server.jar)
 //      so it never collides with PixelWin / scrcpy mirror sessions.
 //   3. Connects via adb forward TCP socket to scrcpy-server's raw 48 kHz int16 LE stereo PCM stream
@@ -85,7 +85,7 @@ public sealed class BeamPixelAudioEngine : IDisposable
     private string _lastEmittedKey = "";
     private bool _disposed;
 
-    // Android/Pixel endpoints loaded from ~/.config/sonos-beam/config.json and optional ~/.config/pixel-bridge/config.json
+    // Android/Pixel endpoints loaded from ~/.config/sonos-beam/config.json and, when pixel_bridge_config_path is set, that file
     private string _usbSerial = "";
     private string _tailscaleIp = "";
     private string _lanIp = "";
@@ -114,14 +114,16 @@ public sealed class BeamPixelAudioEngine : IDisposable
         };
     }
 
+    /// <summary>
+    /// Phone serial and addresses from an external pixel-bridge config.json, only when
+    /// pixel_bridge_config_path names one; its values override the pixel_* keys.
+    /// </summary>
     private void LoadPixelBridgeConfig()
     {
         try
         {
-            var path = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                ".config", "pixel-bridge", "config.json");
-            if (!File.Exists(path)) return;
+            var path = BeamConfig.ExpandUserPath(BeamConfig.Load().PixelBridgeConfigPath);
+            if (path.Length == 0 || !File.Exists(path)) return;
             using var doc = JsonDocument.Parse(File.ReadAllText(path));
             var root = doc.RootElement;
             if (root.TryGetProperty("usb_serial", out var us) && !string.IsNullOrWhiteSpace(us.GetString()))

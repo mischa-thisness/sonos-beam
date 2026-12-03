@@ -246,6 +246,16 @@
       },
       "default": [],
       "description": "Pinned headphones: endpoint IDs (Windows) or CoreAudio UIDs (macOS) that always count as headphones, in addition to name matches. Set from the output picker ('Use as Headphones')."
+    },
+    "direct_link_cidr": {
+      "type": "string",
+      "default": "",
+      "description": "IPv4 subnet of a direct Ethernet cable to the speaker or the BeamLink peer, in CIDR form (for example \"192.0.2.0/24\"). Addresses in it, and link-local 169.254.0.0/16, are labelled Direct Ethernet, and on Windows BeamLink probes peer addresses in it only while this computer has an address there. Empty: no direct link. The interface a speaker is reached on is taken from the computer's own subnets, not from this key."
+    },
+    "pixel_bridge_config_path": {
+      "type": "string",
+      "default": "",
+      "description": "Optional path (a leading ~ means your home folder) of a separate pixel-bridge config.json whose usb_serial, lan_ip and tailscale_ip are used for the Android bridge and its allowlist. Empty: no other file is read."
     }
   }
 }

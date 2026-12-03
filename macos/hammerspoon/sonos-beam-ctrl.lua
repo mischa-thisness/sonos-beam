@@ -12,7 +12,6 @@ local SONOS_BEAM_BIN = os.getenv("HOME") .. "/.local/bin/sonos-beam"
 
 SonosBeamCtrl = {
   ip = "",
-  iface = "en8",
   room = "Beam",
   volume = nil,
   muted = false,
@@ -50,7 +49,43 @@ local function isBeamOutputActive()
   local curOut = hs.audiodevice.defaultOutputDevice()
   local name = curOut and curOut:name() or ""
   local low = name:lower()
-  return (low:find("spdif") ~= nil) or (low:find("optical") ~= nil) or (low:find("blackhole") ~= nil)
+  -- Built-in S/PDIF names from config/device-patterns.json, plus BlackHole (Secondary send).
+  return (low:find("spdif", 1, true) ~= nil) or (low:find("s/pdif", 1, true) ~= nil)
+    or (low:find("optical", 1, true) ~= nil) or (low:find("toslink", 1, true) ~= nil)
+    or (low:find("blackhole", 1, true) ~= nil)
+end
+
+local function ipv4ToInt(text)
+  local a, b, c, d = tostring(text or ""):match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
+  if not a then return nil end
+  a, b, c, d = tonumber(a), tonumber(b), tonumber(c), tonumber(d)
+  if a > 255 or b > 255 or c > 255 or d > 255 then return nil end
+  return ((a * 256 + b) * 256 + c) * 256 + d
+end
+
+-- The interface whose own IPv4 subnet holds `ip` (most specific mask wins), or nil when the speaker
+-- is only reachable through a router. Same rule as SonosDiscovery.onLinkInterface in Beam.app: a
+-- speaker on a direct cable or a second port is reached there even when a VPN holds the default route.
+local function onLinkInterface(ip)
+  local target = ipv4ToInt(ip)
+  if not target then return nil end
+  local ok, names = pcall(hs.network.interfaces)
+  if not ok or type(names) ~= "table" then return nil end
+  local best, bestMask = nil, -1
+  for _, name in ipairs(names) do
+    local okD, details = pcall(hs.network.interfaceDetails, name)
+    local v4 = okD and type(details) == "table" and details.IPv4 or nil
+    if type(v4) == "table" and type(v4.Addresses) == "table" and type(v4.SubnetMasks) == "table" then
+      for i, addr in ipairs(v4.Addresses) do
+        local a, m = ipv4ToInt(addr), ipv4ToInt(v4.SubnetMasks[i])
+        if a and m and m > 0 and m < 4294967295 and a ~= target
+            and (a - a % (4294967296 - m)) == (target - target % (4294967296 - m)) and m > bestMask then
+          best, bestMask = name, m
+        end
+      end
+    end
+  end
+  return best
 end
 
 local function hideBeamHUD()
@@ -141,8 +176,9 @@ local function beamSOAPAsync(path, service, action, bodyXml, onDone)
     "-H", 'SOAPACTION: "urn:schemas-upnp-org:service:' .. service .. ':1#' .. action .. '"',
     "--data-binary", payload,
   }
-  if SonosBeamCtrl.ip:match("^10%.99%.") then
-    table.insert(args, 1, SonosBeamCtrl.iface)
+  local iface = onLinkInterface(SonosBeamCtrl.ip)
+  if iface then
+    table.insert(args, 1, iface)
     table.insert(args, 1, "--interface")
   end
   table.insert(args, "http://" .. SonosBeamCtrl.ip .. ":1400" .. path)

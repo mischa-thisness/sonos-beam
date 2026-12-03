@@ -143,6 +143,14 @@ public sealed class BeamConfigData
     [JsonPropertyName("device_role_headphones")]
     public List<string> DeviceRoleHeadphones { get; set; } = new();
 
+    /// <summary>Subnet of a direct cable to the speaker or the BeamLink peer, e.g. "192.0.2.0/24". Empty: none.</summary>
+    [JsonPropertyName("direct_link_cidr")]
+    public string DirectLinkCidr { get; set; } = "";
+
+    /// <summary>Optional path of an external pixel-bridge config.json to read phone addresses from. Empty: none.</summary>
+    [JsonPropertyName("pixel_bridge_config_path")]
+    public string PixelBridgeConfigPath { get; set; } = "";
+
     /// <summary>
     /// Keys this build does not know (added by a newer build or another platform). They are
     /// read here and written back unchanged, so saving from BeamWin never strips them.
@@ -293,6 +301,16 @@ public static class BeamConfig
     }
 
     public static string ConfigPath => ResolvedConfigPath;
+
+    /// <summary>A path from config.json with a leading "~" expanded to the user profile; "" when empty.</summary>
+    public static string ExpandUserPath(string? value)
+    {
+        var v = (value ?? "").Trim();
+        if (v.Length == 0) return "";
+        if (v == "~" || v.StartsWith("~/", StringComparison.Ordinal) || v.StartsWith(@"~\", StringComparison.Ordinal))
+            v = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), v.Length > 2 ? v[2..] : "");
+        return Environment.ExpandEnvironmentVariables(v);
+    }
 
     public static string ConfigDir => Path.GetDirectoryName(ResolvedConfigPath) ?? ".";
 

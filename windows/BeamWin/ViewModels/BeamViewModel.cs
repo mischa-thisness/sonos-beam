@@ -990,12 +990,14 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
     public string PushSubtitle => $"{(string.IsNullOrEmpty(PushedFormat) ? "PCM" : PushedFormat)} · {Capitalize(TransportState)}";
     public string PlayPauseGlyph => TransportState == "PLAYING" ? "\uE769" : "\uE768";
 
+    private readonly string _directLinkCidr = "";
+
     public string ConnectionModeLabel
     {
         get
         {
             if (!Online) return "Offline";
-            return Ip.StartsWith("10.99.", StringComparison.Ordinal) ? "Direct Ethernet" : "Wi-Fi / LAN";
+            return NetRoutes.IsDirectLink(Ip, _directLinkCidr) ? NetRoutes.DirectEthernet : "Wi-Fi / LAN";
         }
     }
 
@@ -1054,6 +1056,7 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
         _startWithWindows = BeamConfig.GetStartWithWindows();
         _agentMcpEnabled = cfg.AgentMcpEnabled;
         _agentMaxVolume = Math.Clamp(cfg.AgentMaxVolume, 10, 100);
+        _directLinkCidr = (cfg.DirectLinkCidr ?? "").Trim();
 
         Client = new SonosUpnpClient(_ip, cfg.BeamRincon?.Trim() ?? "");
         PixelAudioEngine = new BeamPixelAudioEngine(LinkEngine);

@@ -487,24 +487,13 @@ public sealed class BeamLinkEngine : IDisposable
 
     public void SetUiActive(bool active) => _uiActive = active;
 
-    private static bool IsDirectEthernetLinkUp()
-    {
-        try
-        {
-            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
-            {
-                if (nic.OperationalStatus != OperationalStatus.Up) continue;
-                foreach (var ua in nic.GetIPProperties().UnicastAddresses)
-                {
-                    if (ua.Address.AddressFamily == AddressFamily.InterNetwork &&
-                        ua.Address.ToString().StartsWith("10.99.", StringComparison.Ordinal))
-                        return true;
-                }
-            }
-        }
-        catch { }
-        return false;
-    }
+    // direct_link_cidr: subnet of a cable straight to the peer (empty: none). Peer candidates in it
+    // are probed only while this PC has an address there.
+    private string _directLinkCidr = "";
+
+    private bool IsDirectEthernetLinkUp() => NetRoutes.HasLocalAddressIn(_directLinkCidr);
+
+    private bool IsDirectOnlyCandidate(string ip) => NetRoutes.InCidr(ip, _directLinkCidr);
 
     private WasapiOut? _wasapiOut;
     private MMDevice? _activeOutDevice;
@@ -569,6 +558,7 @@ public sealed class BeamLinkEngine : IDisposable
         if (!string.IsNullOrWhiteSpace(cfg.LinkPeerName))
             RemotePeerName = LanText.Sanitize(cfg.LinkPeerName, "Peer");
 
+        _directLinkCidr = (cfg.DirectLinkCidr ?? "").Trim();
         var seenPeerIps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         void AddPeerCandidate(string? rawIp)
         {
@@ -624,10 +614,9 @@ public sealed class BeamLinkEngine : IDisposable
         }
         try
         {
-            var bridgePath = System.IO.Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                ".config", "pixel-bridge", "config.json");
-            if (System.IO.File.Exists(bridgePath))
+            // Only when the user points at one (pixel_bridge_config_path); no other file is read.
+            var bridgePath = BeamConfig.ExpandUserPath(cfg.PixelBridgeConfigPath);
+            if (bridgePath.Length > 0 && System.IO.File.Exists(bridgePath))
             {
                 using var doc = JsonDocument.Parse(System.IO.File.ReadAllText(bridgePath));
                 var root = doc.RootElement;
@@ -2305,13 +2294,7 @@ public sealed class BeamLinkEngine : IDisposable
         }
     }
 
-    private static string ClassifyRouteLabel(string ip)
-    {
-        if (ip.StartsWith("10.99.", StringComparison.Ordinal) || ip.StartsWith("169.254.", StringComparison.Ordinal)) return "Direct Ethernet";
-        if (ip.StartsWith("100.", StringComparison.Ordinal)) return "Tailscale LAN";
-        if (ip.StartsWith("192.168.", StringComparison.Ordinal) || ip.StartsWith("10.", StringComparison.Ordinal) || ip.StartsWith("172.", StringComparison.Ordinal)) return "LAN Wi-Fi";
-        return "LAN";
-    }
+    private string ClassifyRouteLabel(string ip) => NetRoutes.ClassifyRouteLabel(ip, _directLinkCidr);
 
     private string LabelForIp(string ip)
     {
@@ -2363,7 +2346,7 @@ public sealed class BeamLinkEngine : IDisposable
             if (!string.IsNullOrEmpty(_activeRouteIp)) targets.Add(_activeRouteIp);
             foreach (var c in _candidateIps)
             {
-                if (_directEthUpCached || !c.Ip.StartsWith("10.99.", StringComparison.Ordinal))
+                if (_directEthUpCached || !IsDirectOnlyCandidate(c.Ip))
                     targets.Add(c.Ip);
             }
         }
@@ -2402,7 +2385,7 @@ public sealed class BeamLinkEngine : IDisposable
                         ts = nowMs
                     });
                     cands = _candidateIps
-                        .Where(c => _directEthUpCached || !c.Ip.StartsWith("10.99.", StringComparison.Ordinal))
+                        .Where(c => _directEthUpCached || !IsDirectOnlyCandidate(c.Ip))
                         .Select(c => c.Ip)
                         .ToList();
                     PickBestRouteLocked(now);

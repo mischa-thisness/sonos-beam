@@ -38,6 +38,31 @@ expect(SonosDiscovery.ipValue("example.invalid") == nil, "a host name is rejecte
 expect(SonosDiscovery.isDiscoveryInterface(name: "en0", address: ip("192.0.2.20")), "en0 on a LAN address takes part")
 expect(!SonosDiscovery.isDiscoveryInterface(name: "utun3", address: ip("192.0.2.20")), "VPN tunnels are skipped")
 expect(!SonosDiscovery.isDiscoveryInterface(name: "en0", address: ip("169.254.10.1")), "link-local addresses are skipped")
+
+// MARK: CIDR, direct link and on-link interface
+
+expect(SonosDiscovery.cidrContains("192.0.2.0/24", ip: "192.0.2.77"), "an address inside the CIDR matches")
+expect(!SonosDiscovery.cidrContains("192.0.2.0/24", ip: "198.51.100.7"), "an address outside the CIDR does not")
+expect(SonosDiscovery.cidrContains("198.51.100.7", ip: "198.51.100.7"), "a bare address is a /32")
+expect(!SonosDiscovery.cidrContains("", ip: "192.0.2.77"), "an empty direct_link_cidr matches nothing")
+expect(!SonosDiscovery.cidrContains("192.0.2.0/33", ip: "192.0.2.77"), "a prefix over 32 is rejected")
+expect(SonosDiscovery.cidrContains("0.0.0.0/0", ip: "203.0.113.9"), "/0 matches everything")
+expect(SonosDiscovery.isDirectLink("169.254.3.4", directLinkCIDR: ""), "link-local is always a direct link")
+expect(SonosDiscovery.isDirectLink("192.0.2.9", directLinkCIDR: "192.0.2.0/24"), "direct_link_cidr is a direct link")
+expect(!SonosDiscovery.isDirectLink("192.0.2.9", directLinkCIDR: ""), "an ordinary LAN address is not")
+
+let ifaces = [
+    SonosDiscovery.LanInterface(name: "en0", index: 4, address: ip("198.51.100.20"), netmask: ip("255.255.255.0")),
+    SonosDiscovery.LanInterface(name: "en7", index: 9, address: ip("192.0.2.1"), netmask: ip("255.255.255.0")),
+    SonosDiscovery.LanInterface(name: "utun2", index: 12, address: ip("192.0.2.130"), netmask: ip("255.255.255.128")),
+    SonosDiscovery.LanInterface(name: "en9", index: 14, address: ip("169.254.40.2"), netmask: ip("255.255.0.0")),
+]
+expect(SonosDiscovery.onLinkInterface(for: ip("192.0.2.10"), among: ifaces)?.name == "en7", "the speaker's own subnet picks the interface")
+expect(SonosDiscovery.onLinkInterface(for: ip("192.0.2.200"), among: ifaces)?.name == "utun2", "the most specific subnet wins")
+expect(SonosDiscovery.onLinkInterface(for: ip("198.51.100.30"), among: ifaces)?.name == "en0", "the LAN interface for a LAN speaker")
+expect(SonosDiscovery.onLinkInterface(for: ip("169.254.40.9"), among: ifaces)?.name == "en9", "link-local reaches the link-local port")
+expect(SonosDiscovery.onLinkInterface(for: ip("203.0.113.5"), among: ifaces) == nil, "a routed address is not bound")
+expect(SonosDiscovery.onLinkInterface(for: ip("192.0.2.1"), among: ifaces) == nil, "an own address is not a speaker")
 expect(!SonosDiscovery.isDiscoveryInterface(name: "en0", address: ip("100.64.0.10")), "CGNAT / Tailscale 100.64/10 is skipped")
 expect(!SonosDiscovery.isDiscoveryInterface(name: "en0", address: ip("100.127.255.1")), "upper end of 100.64/10 is skipped")
 expect(SonosDiscovery.isDiscoveryInterface(name: "en0", address: ip("100.128.0.1")), "100.128/16 is outside 100.64/10")

@@ -363,6 +363,8 @@ final class BeamLinkEngine: @unchecked Sendable {
 
     // Prioritized candidate peer IPs loaded from ~/.config/sonos-beam/config.json (auto-probes all; picks lowest RTT)
     private var candidateIps: [(ip: String, label: String)] = []
+    /// direct_link_cidr from config.json ("" = only link-local counts as Direct Ethernet).
+    private var directLinkCIDR = ""
 
     private var routeStats: [String: (rttMs: Double, lastSeen: Date, label: String)] = [:]
     private let stateLock = NSLock()
@@ -489,11 +491,12 @@ final class BeamLinkEngine: @unchecked Sendable {
             let trimmed = LanText.sanitize(pn)
             if !trimmed.isEmpty { remotePeerName = trimmed }
         }
+        directLinkCIDR = ((cfg["direct_link_cidr"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         var seenPeerIps: Set<String> = []
         func addPeerCandidate(_ raw: String) {
             let ip = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !ip.isEmpty, seenPeerIps.insert(ip).inserted else { return }
-            candidateIps.append((ip, Self.classifyRouteLabel(ip)))
+            candidateIps.append((ip, Self.classifyRouteLabel(ip, directLinkCIDR: directLinkCIDR)))
         }
         if let customIp = cfg["link_peer_ip"] as? String {
             addPeerCandidate(customIp)
@@ -533,8 +536,10 @@ final class BeamLinkEngine: @unchecked Sendable {
                 if !t.isEmpty { ips.insert(t) }
             }
         }
-        let bridgePath = NSHomeDirectory() + "/.config/pixel-bridge/config.json"
-        if let data = FileManager.default.contents(atPath: bridgePath),
+        // pixel_bridge_config_path: an optional pixel-bridge config.json (lan_ip / tailscale_ip), read
+        // only when set.
+        let bridgePath = BeamConfigStore.expandUserPath(config["pixel_bridge_config_path"])
+        if !bridgePath.isEmpty, let data = FileManager.default.contents(atPath: bridgePath),
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             if let lan = obj["lan_ip"] as? String, !lan.isEmpty { ips.insert(lan.trimmingCharacters(in: .whitespacesAndNewlines)) }
             if let ts = obj["tailscale_ip"] as? String, !ts.isEmpty { ips.insert(ts.trimmingCharacters(in: .whitespacesAndNewlines)) }
@@ -1951,8 +1956,9 @@ final class BeamLinkEngine: @unchecked Sendable {
         }
     }
 
-    private static func classifyRouteLabel(_ ip: String) -> String {
-        if ip.hasPrefix("10.99.") || ip.hasPrefix("169.254.") { return "Direct Ethernet" }
+    /// Same labels as NetRoutes.ClassifyRouteLabel in BeamWin.
+    private static func classifyRouteLabel(_ ip: String, directLinkCIDR: String) -> String {
+        if SonosDiscovery.isDirectLink(ip, directLinkCIDR: directLinkCIDR) { return "Direct Ethernet" }
         if ip.hasPrefix("100.") { return "Tailscale LAN" }
         if ip.hasPrefix("192.168.") || ip.hasPrefix("10.") || ip.hasPrefix("172.") { return "LAN Wi-Fi" }
         return "LAN"
@@ -1960,7 +1966,7 @@ final class BeamLinkEngine: @unchecked Sendable {
 
     private func labelForIp(_ ip: String) -> String {
         for c in candidateIps where c.ip == ip { return c.label }
-        return Self.classifyRouteLabel(ip)
+        return Self.classifyRouteLabel(ip, directLinkCIDR: directLinkCIDR)
     }
 
     private func pickBestRouteLocked(now: Date) {

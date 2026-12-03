@@ -65,6 +65,48 @@ enum SonosDiscovery {
         return UInt32(bigEndian: a.s_addr)
     }
 
+    /// Parses "a.b.c.d/n" (n 0...32; a bare address means /32) into network and mask, host byte order.
+    static func parseCIDR(_ text: String) -> (network: UInt32, mask: UInt32)? {
+        let parts = text.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 1 || parts.count == 2, let addr = ipValue(String(parts[0])) else { return nil }
+        var bits = 32
+        if parts.count == 2 {
+            guard let b = Int(parts[1]), (0...32).contains(b), parts[1].allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+            bits = b
+        }
+        let mask: UInt32 = bits == 0 ? 0 : UInt32.max << UInt32(32 - bits)
+        return (addr & mask, mask)
+    }
+
+    /// Whether `ip` lies in `cidr` (false when either does not parse, so an empty direct_link_cidr matches nothing).
+    static func cidrContains(_ cidr: String, ip: String) -> Bool {
+        guard let net = parseCIDR(cidr), let addr = ipValue(ip) else { return false }
+        return (addr & net.mask) == net.network
+    }
+
+    /// "Direct Ethernet": inside direct_link_cidr, or IPv4 link-local (169.254.0.0/16). Same rule as
+    /// NetRoutes.IsDirectLink in BeamWin.
+    static func isDirectLink(_ ip: String, directLinkCIDR: String) -> Bool {
+        if let addr = ipValue(ip), (addr >> 16) == 0xA9FE { return true }
+        return cidrContains(directLinkCIDR, ip: ip)
+    }
+
+    /// The interface whose own subnet contains `ip` (the most specific one; en* wins a tie), or nil
+    /// when the address is only reachable through a router. Sonos requests are bound to it with
+    /// IP_BOUND_IF, so a speaker on a second network port (a direct cable, a separate VLAN) is
+    /// reached there even when a VPN or the primary interface would otherwise take the route. Same
+    /// idea as _ifindex_for_ip in macos/cli/sonos-beam.
+    static func onLinkInterface(for ip: UInt32, among ifaces: [LanInterface]) -> LanInterface? {
+        var best: LanInterface?
+        for i in ifaces where i.netmask != 0 && i.netmask != UInt32.max && (ip & i.netmask) == (i.address & i.netmask) && ip != i.address {
+            guard let b = best else { best = i; continue }
+            if i.netmask > b.netmask || (i.netmask == b.netmask && i.name.hasPrefix("en") && !b.name.hasPrefix("en")) {
+                best = i
+            }
+        }
+        return best
+    }
+
     /// Ethernet / Wi-Fi (en*) addresses only; link-local 169.254/16 and CGNAT 100.64/10 (Tailscale)
     /// are skipped, as in the CLI and BeamWin.
     static func isDiscoveryInterface(name: String, address: UInt32) -> Bool {
@@ -185,6 +227,28 @@ enum SonosDiscovery {
             let local = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt32(bigEndian: $0.pointee.sin_addr.s_addr) }
             let m = mask.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt32(bigEndian: $0.pointee.sin_addr.s_addr) }
             guard isDiscoveryInterface(name: name, address: local) else { continue }
+            out.append(LanInterface(name: name, index: UInt32(if_nametoindex(name)), address: local, netmask: m))
+        }
+        return out
+    }
+
+    /// Every interface that is up with an IPv4 address (loopback excluded, link-local and VPNs
+    /// included), for `onLinkInterface`.
+    static func ipv4Interfaces() -> [LanInterface] {
+        var head: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&head) == 0, let first = head else { return [] }
+        defer { freeifaddrs(head) }
+        var out: [LanInterface] = []
+        var cur: UnsafeMutablePointer<ifaddrs>? = first
+        while let p = cur {
+            let ifa = p.pointee
+            cur = ifa.ifa_next
+            guard (ifa.ifa_flags & UInt32(IFF_UP)) != 0, (ifa.ifa_flags & UInt32(IFF_LOOPBACK)) == 0,
+                  let addr = ifa.ifa_addr, addr.pointee.sa_family == sa_family_t(AF_INET),
+                  let mask = ifa.ifa_netmask else { continue }
+            let name = String(cString: ifa.ifa_name)
+            let local = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt32(bigEndian: $0.pointee.sin_addr.s_addr) }
+            let m = mask.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt32(bigEndian: $0.pointee.sin_addr.s_addr) }
             out.append(LanInterface(name: name, index: UInt32(if_nametoindex(name)), address: local, netmask: m))
         }
         return out

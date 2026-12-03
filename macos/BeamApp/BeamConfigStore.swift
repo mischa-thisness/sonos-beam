@@ -33,6 +33,13 @@ enum BeamConfigStore {
         return NSString(string: "~/.config/sonos-beam/config.json").expandingTildeInPath
     }()
 
+    /// A path value from config.json (e.g. pixel_bridge_config_path) with a leading "~" expanded;
+    /// "" when the value is missing, not a string or blank. Same rule as BeamConfig.ExpandUserPath.
+    static func expandUserPath(_ value: Any?) -> String {
+        let v = ((value as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return v.isEmpty ? "" : NSString(string: v).expandingTildeInPath
+    }
+
     /// Called (on the thread that noticed) whenever `problem` changes; nil means the file is fine again.
     static var onProblemChanged: ((String?) -> Void)?
 

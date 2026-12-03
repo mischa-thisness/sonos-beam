@@ -5,10 +5,12 @@ All IPs, room names, peer hostnames, and device serials are configured at runtim
 
 | Node | Role | Example LAN IP | Optional Tailscale IP | Optional Direct Ethernet | Audio Hardware |
 |---|---|---|---|---|---|
-| **Sonos Beam Gen 2** | Soundbar (`S31`) | `192.168.1.50` (auto-discovered) | — | Optional `10.99.x.x` | Optical-to-HDMI adapter ← TOSLINK ← USB SPDIF Adapter |
-| **macOS Host (`Beam.app`)** | Primary (Host) or Secondary (Client) | `192.168.1.10` | `100.64.0.10` | Optional `10.99.x.1` (lowest RTT) | USB SPDIF Adapter (`48 kHz / 24-bit LPCM`), `BlackHole 2ch` |
-| **Windows 11 Host (`BeamWin`)** | Secondary (Client) or Primary (Host) | `192.168.1.20` | `100.64.0.20` | Optional `10.99.x.2` (lowest RTT) | System Speakers/Headphones, `VB-Cable` (`CABLE Input`) |
+| **Sonos Beam Gen 2** | Soundbar (`S31`) | `192.168.1.50` (auto-discovered) | — | Optional `192.0.2.50` | Optical-to-HDMI adapter ← TOSLINK ← USB SPDIF Adapter |
+| **macOS Host (`Beam.app`)** | Primary (Host) or Secondary (Client) | `192.168.1.10` | `100.64.0.10` | Optional `192.0.2.1` (lowest RTT) | USB SPDIF Adapter (`48 kHz / 24-bit LPCM`), `BlackHole 2ch` |
+| **Windows 11 Host (`BeamWin`)** | Secondary (Client) or Primary (Host) | `192.168.1.20` | `100.64.0.20` | Optional `192.0.2.2` (lowest RTT) | System Speakers/Headphones, `VB-Cable` (`CABLE Input`) |
 | **Android Device (`BeamPixel`)** | 3rd Audio Source + Native Controller | `192.168.1.30` | `100.64.0.30` | — | Host Bridge (`scrcpy-server` raw 48 kHz PCM) or Direct UDP (`BLNK flags=1`, `AudioPlaybackCapture`) |
+
+**Direct Ethernet** is any address in `direct_link_cidr` (empty by default; e.g. `192.0.2.0/24` for a cable straight to the speaker or the other computer) or an IPv4 link-local address (`169.254.0.0/16`). It only changes labels ("Direct Ethernet" in the status line and the BeamLink route list) and, on Windows, whether direct-only peer candidates are tried. No interface name is configured: macOS (Beam.app, the CLI, the Hammerspoon script) binds each Sonos request with `IP_BOUND_IF` to the interface whose own subnet holds the speaker, and leaves routed addresses to the routing table.
 
 ## 2. Measured Ground-Truth Acoustic Latency
 Measured via `macos/cli/measure_latency.swift` (3-chirp acoustic loopback benchmark):
@@ -32,7 +34,7 @@ Identical binary + JSON protocol implemented in `macos/BeamApp/BeamLinkEngine.sw
   - Byte `4`: Protocol version (`2`; the version field lets receivers tell v2 from legacy v1)
   - Byte `5`: Flags (audio only, `0` on control):
     - `0` = Desktop Peer interleaved `int16 LE` stereo PCM → fed to `ring` (must originate from allowlisted peer IP in `link_peer_ip` / `link_peer_ips`)
-    - `1` = **Android Direct UDP** interleaved `int16 LE` stereo PCM → fed to `pixelRing` (must originate from allowlisted IP in `pixel_allowed_ips` / `pixel_lan_ip` / `pixel_tailscale_ip` / optional `~/.config/pixel-bridge/config.json`; 3.5 s inactivity auto-timeout)
+    - `1` = **Android Direct UDP** interleaved `int16 LE` stereo PCM → fed to `pixelRing` (must originate from allowlisted IP in `pixel_allowed_ips` / `pixel_lan_ip` / `pixel_tailscale_ip` / the optional file named by `pixel_bridge_config_path`; 3.5 s inactivity auto-timeout)
   - Bytes `6..7`: `frames` (`uint16 LE`, `192` frames = `4.0 ms` @ 48 kHz; `0` on control)
   - Bytes `8..19`: GCM nonce = sender id (8 random bytes, new each time a sender starts) + counter (`uint32 LE`, never repeats per sender id)
   - Bytes `20..23`: sender clock (`uint32 LE`, Unix seconds)
@@ -87,7 +89,7 @@ Identical binary + JSON protocol implemented in `macos/BeamApp/BeamLinkEngine.sw
 - `GET /beamlink`: live JSON telemetry (`active_role`, `peer_online`, `route_ip`, `route_label`, `rtt_ms`, `current_buffer_ms`, `packets_rx`, `packets_tx`, `underruns`, `rx_rms`, `tx_rms`, `pixel_direct_udp_active`, `pixel_direct_udp_ip`, `pixel_direct_udp_packets`, `status_detail`) with `Cache-Control: no-store`. Answered only for loopback with the local secret, the Android companion (`pixel_allowed_ips` or `X-Beam-Token: <pixel_control_token>`) or `Authorization: Bearer <agent_remote_token>` while `agent_mcp_enabled` is on; otherwise `401` / `403 unauthorized`.
 - `POST /beamlink/{swap|mode/<m>|output/<follow|spdif>}`: **loopback with the local secret only**, rejects browser `Origin:` header (`403 browser_origin_forbidden`).
 - `GET /pixel-audio` (status) and `POST /pixel-audio/{start|beam|stop|toggle|gain/<v>|mute/<m>|buffer/<35|50|80>|dup/<m>}` (`GET` on these returns `405`):
-  - Authorized for loopback with the local secret OR allowlisted phone IPs other than `127.0.0.1` (`pixel_allowed_ips` / `pixel_lan_ip` / `pixel_tailscale_ip` / optional `~/.config/pixel-bridge/config.json`) — or constant-time `X-Beam-Token` when `pixel_control_token` is set. Tokens are read from headers only (no `?token=`), and from loopback and Tailscale (`100.64.0.0/10`) only unless `allow_lan_tokens` is `true`; a token from a plain-LAN address gets `403 token_refused_on_lan`. BeamPixel sends the token only to Tailscale IPs unless its LAN opt-in is ticked.
+  - Authorized for loopback with the local secret OR allowlisted phone IPs other than `127.0.0.1` (`pixel_allowed_ips` / `pixel_lan_ip` / `pixel_tailscale_ip` / the optional file named by `pixel_bridge_config_path`) — or constant-time `X-Beam-Token` when `pixel_control_token` is set. Tokens are read from headers only (no `?token=`), and from loopback and Tailscale (`100.64.0.0/10`) only unless `allow_lan_tokens` is `true`; a token from a plain-LAN address gets `403 token_refused_on_lan`. BeamPixel sends the token only to Tailscale IPs unless its LAN opt-in is ticked.
   - Rejects browser `Origin:` headers on all control endpoints (CSRF / DNS-rebinding defense).
   - `/pixel-audio/beam` pins Host output to USB SPDIF (`Beam`), starts Android raw PCM streaming, and switches Sonos Beam to Optical TV.
 

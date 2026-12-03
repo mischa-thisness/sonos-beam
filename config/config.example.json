@@ -39,5 +39,7 @@
   "headphones_device_match": [],
   "device_role_spdif": "",
   "device_role_speakers": "",
-  "device_role_headphones": []
+  "device_role_headphones": [],
+  "direct_link_cidr": "",
+  "pixel_bridge_config_path": ""
 }

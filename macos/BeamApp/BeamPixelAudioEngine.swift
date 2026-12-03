@@ -6,7 +6,7 @@ import Foundation
 // Zero SDL3, zero macOS default-output hijacking (1:1 parity with Windows BeamPixelAudioEngine.cs):
 //   1. On-demand ADB resolution of the chosen phone only (pinned pixel_usb_serial, else the single USB
 //      device or one at pixel_lan_ip / pixel_tailscale_ip; Wireless debugging via `adb mdns services` / dns-sd)
-//      using ~/.config/pixel-bridge/config.json as the single source of truth.
+//      plus an optional pixel-bridge config.json named by pixel_bridge_config_path.
 //   2. Pushes scrcpy-server to a dedicated path (/data/local/tmp/beam-scrcpy-server.jar)
 //      so it never collides with Pixel.app mirror sessions, with auto-detected scrcpy version.
 //   3. Connects via adb forward TCP socket to scrcpy-server's raw 48 kHz int16 LE stereo PCM stream
@@ -120,7 +120,8 @@ final class BeamPixelAudioBridge: @unchecked Sendable {
     private var jarPushedForSerial: String = ""
     private var lastEmittedKey: String = ""
 
-    // Android/Pixel endpoints loaded from ~/.config/sonos-beam/config.json and optional ~/.config/pixel-bridge/config.json
+    // Android/Pixel endpoints loaded from ~/.config/sonos-beam/config.json and the optional pixel-bridge
+    // config.json named by pixel_bridge_config_path (read only when that key is set).
     private var usbSerial = ""
     private var tailscaleIP = ""
     private var lanIP = ""
@@ -158,8 +159,8 @@ final class BeamPixelAudioBridge: @unchecked Sendable {
     }
 
     private func loadPixelBridgeConfig() {
-        let path = NSHomeDirectory() + "/.config/pixel-bridge/config.json"
-        guard let data = FileManager.default.contents(atPath: path),
+        let path = BeamConfigStore.expandUserPath(MacAudioHelper.loadConfig()["pixel_bridge_config_path"])
+        guard !path.isEmpty, let data = FileManager.default.contents(atPath: path),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
         if let s = obj["usb_serial"] as? String, !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             usbSerial = s.trimmingCharacters(in: .whitespacesAndNewlines)

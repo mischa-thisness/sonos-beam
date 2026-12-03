@@ -1,6 +1,12 @@
 // measure_latency.swift — Precision CoreAudio mHostTime acoustic latency measurer
-// Emits 3 short, gentle logarithmic sine chirps to USB SPDIF Adapter while recording MacBook Pro Microphone.
+// Emits 3 short, gentle logarithmic sine chirps to the S/PDIF adapter while recording a microphone.
 // Cross-correlates via matched filter to measure exact end-to-end acoustic latency (sub-ms precision).
+//
+//   measure_latency [--output <name>] [--input <name>]
+//
+// --output: part of the output device name (default: the first output whose name matches the built-in
+// S/PDIF patterns in config/device-patterns.json: spdif, s/pdif, optical, toslink).
+// --input: part of the input device name (default: the system default input).
 import AudioToolbox
 import CoreAudio
 import Darwin
@@ -55,7 +61,28 @@ final class AcousticMeasurer {
         return ns / 1_000_000.0
     }
 
-    static func findDeviceByName(_ needle: String, isInput: Bool) -> (AudioDeviceID, Double, UInt32, UInt32, UInt32, UInt32)? {
+    /// Built-in S/PDIF name patterns (plain substrings of config/device-patterns.json "spdif").
+    static let spdifNeedles = ["spdif", "s/pdif", "optical", "toslink"]
+
+    /// The value after `flag` on the command line, or nil.
+    static func argument(_ flag: String) -> String? {
+        let args = CommandLine.arguments
+        guard let i = args.firstIndex(of: flag), i + 1 < args.count else { return nil }
+        let v = args[i + 1].trimmingCharacters(in: .whitespacesAndNewlines)
+        return v.isEmpty ? nil : v
+    }
+
+    static func defaultInputDevice() -> AudioDeviceID? {
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultInputDevice, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var dev = AudioDeviceID(0)
+        var sz = UInt32(MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &sz, &dev) == noErr, dev != 0 else { return nil }
+        return dev
+    }
+
+    /// First device in `isInput` scope whose name contains any of `needles` (case-insensitive), or
+    /// exactly `deviceID` when that is given.
+    static func findDevice(_ needles: [String], isInput: Bool, deviceID: AudioDeviceID? = nil) -> (AudioDeviceID, Double, UInt32, UInt32, UInt32, UInt32)? {
         var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
         var sz: UInt32 = 0
         guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &sz) == noErr else { return nil }
@@ -73,7 +100,11 @@ final class AcousticMeasurer {
             var nsz = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
             guard AudioObjectGetPropertyData(d, &naddr, 0, nil, &nsz, &cfStr) == noErr,
                   let name = cfStr?.takeRetainedValue() as String? else { continue }
-            if !name.lowercased().contains(needle.lowercased()) { continue }
+            if let want = deviceID {
+                if d != want { continue }
+            } else if !needles.contains(where: { name.lowercased().contains($0.lowercased()) }) {
+                continue
+            }
 
             var sr: Double = 48000
             var srSz: UInt32 = 8
@@ -99,9 +130,22 @@ final class AcousticMeasurer {
     }
 
     func run() -> Int32 {
-        guard let outInfo = Self.findDeviceByName("USB SPDIF Adapter", isInput: false),
-              let inInfo = Self.findDeviceByName("MacBook Pro Microphone", isInput: true) else {
-            fputs("ERR: Could not find USB SPDIF Adapter or MacBook Pro Microphone\n", stderr)
+        let outArg = Self.argument("--output")
+        let inArg = Self.argument("--input")
+        guard let outInfo = Self.findDevice(outArg.map { [$0] } ?? Self.spdifNeedles, isInput: false) else {
+            fputs("ERR: No output device matches \(outArg ?? "the S/PDIF patterns"); pass --output <name>\n", stderr)
+            return 1
+        }
+        let inInfoFound: (AudioDeviceID, Double, UInt32, UInt32, UInt32, UInt32)?
+        if let inArg = inArg {
+            inInfoFound = Self.findDevice([inArg], isInput: true)
+        } else if let def = Self.defaultInputDevice() {
+            inInfoFound = Self.findDevice([], isInput: true, deviceID: def)
+        } else {
+            inInfoFound = nil
+        }
+        guard let inInfo = inInfoFound else {
+            fputs("ERR: No input device \(inArg ?? "(no default input)"); pass --input <name>\n", stderr)
             return 1
         }
         var outDev = outInfo.0

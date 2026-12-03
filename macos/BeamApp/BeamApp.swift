@@ -8,7 +8,7 @@ import ServiceManagement
 import UniformTypeIdentifiers
 import UserNotifications
 
-// MARK: - Low-Latency Direct-Ethernet UPnP Client (IP_BOUND_IF -> en8)
+// MARK: - Low-Latency UPnP Client (IP_BOUND_IF -> the interface on the speaker's subnet)
 
 /// A speaker command that did not happen: the speaker answered with an HTTP error, usually a UPnP
 /// SOAP fault (HTTP 500 with an errorCode such as 402 invalid args), or it did not answer in time.
@@ -89,26 +89,44 @@ final class SonosUPnPClient: @unchecked Sendable {
     // snapshot per request so a concurrent change never mixes two addresses in one exchange.
     private let stateLock = NSLock()
     private var ipValue: String
-    private var ifaceValue: String
     private var rinconValue: String
 
     var ip: String {
         get { stateLock.lock(); defer { stateLock.unlock() }; return ipValue }
         set { stateLock.lock(); ipValue = newValue; stateLock.unlock() }
     }
-    var iface: String {
-        get { stateLock.lock(); defer { stateLock.unlock() }; return ifaceValue }
-        set { stateLock.lock(); ifaceValue = newValue; stateLock.unlock() }
-    }
     var rincon: String {
         get { stateLock.lock(); defer { stateLock.unlock() }; return rinconValue }
         set { stateLock.lock(); rinconValue = newValue; stateLock.unlock() }
     }
 
-    init(ip: String = "", iface: String = "en8", rincon: String = "") {
+    init(ip: String = "", rincon: String = "") {
         self.ipValue = ip
-        self.ifaceValue = iface
         self.rinconValue = rincon
+    }
+
+    /// Interface index to bind requests for an address to (0: let routing decide), cached for a few
+    /// seconds per address so a poll burst does not walk getifaddrs for every request.
+    private static let bindLock = NSLock()
+    private static var bindCache: [String: (index: UInt32, at: Date)] = [:]
+
+    /// The interface whose own subnet holds the speaker (a direct cable, link-local or the LAN
+    /// port), so a VPN or a second default route cannot carry Sonos traffic elsewhere. Addresses
+    /// that are only reachable through a router are not bound.
+    static func boundInterfaceIndex(for ip: String) -> UInt32 {
+        bindLock.lock()
+        if let hit = bindCache[ip], Date().timeIntervalSince(hit.at) < 5 { bindLock.unlock(); return hit.index }
+        bindLock.unlock()
+        var index: UInt32 = 0
+        if let value = SonosDiscovery.ipValue(ip),
+           let iface = SonosDiscovery.onLinkInterface(for: value, among: SonosDiscovery.ipv4Interfaces()) {
+            index = iface.index
+        }
+        bindLock.lock()
+        if bindCache.count > 32 { bindCache.removeAll() }
+        bindCache[ip] = (index, Date())
+        bindLock.unlock()
+        return index
     }
 
     /// Largest speaker response accepted (headers and body). Anything on the LAN can answer on
@@ -132,7 +150,6 @@ final class SonosUPnPClient: @unchecked Sendable {
         let what = action ?? "\(method) \(path)"
         // One consistent snapshot for the whole exchange (see stateLock).
         let ip = self.ip
-        let iface = self.iface
         func unreachable(_ detail: String) -> SonosSOAPError {
             SonosSOAPError(action: what, httpStatus: nil, upnpErrorCode: nil, upnpErrorDescription: nil, detail: detail)
         }
@@ -147,11 +164,9 @@ final class SonosUPnPClient: @unchecked Sendable {
         var noSigPipe: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
 
-        if ip.hasPrefix("10.99.") {
-            var ifidx = UInt32(if_nametoindex(iface))
-            if ifidx != 0 {
-                setsockopt(fd, IPPROTO_IP, 25 /* IP_BOUND_IF */, &ifidx, socklen_t(MemoryLayout<UInt32>.size))
-            }
+        var ifidx = Self.boundInterfaceIndex(for: ip)
+        if ifidx != 0 {
+            setsockopt(fd, IPPROTO_IP, 25 /* IP_BOUND_IF */, &ifidx, socklen_t(MemoryLayout<UInt32>.size))
         }
 
         var addr = sockaddr_in()
@@ -1781,6 +1796,8 @@ final class BeamViewModel: ObservableObject {
     @Published var renameDraft: String = ""
     @Published var isEditingIp: Bool = false
     @Published var ipDraft: String = ""
+    /// direct_link_cidr from config.json, read at start ("" = only link-local counts as Direct Ethernet).
+    private var directLinkCIDR = ""
 
     let client = SonosUPnPClient()
     let streamServer = LocalLosslessStreamServer()
@@ -1856,6 +1873,7 @@ final class BeamViewModel: ObservableObject {
         self.pixelAudioBridge = BeamPixelAudioBridge(linkEngine: linkEngine)
         self.volumeKeyTap = VolumeKeyTap()
         let cfg = MacAudioHelper.loadConfig()
+        self.directLinkCIDR = ((cfg["direct_link_cidr"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if let bip = cfg["beam_ip"] as? String, !bip.isEmpty {
             self.ip = bip
             self.client.ip = bip
@@ -2286,7 +2304,7 @@ final class BeamViewModel: ObservableObject {
 
     var connectionModeLabel: String {
         if !online { return "Offline" }
-        return ip.hasPrefix("10.99.") ? "Direct Ethernet" : "Wi-Fi / LAN"
+        return SonosDiscovery.isDirectLink(ip, directLinkCIDR: directLinkCIDR) ? "Direct Ethernet" : "Wi-Fi / LAN"
     }
 
     var liveBadgeText: String {
