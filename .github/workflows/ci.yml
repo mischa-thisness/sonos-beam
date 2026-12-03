@@ -98,13 +98,14 @@ jobs:
         with:
           global-json-file: global.json
 
-      # No packages.lock.json yet, so the cache is keyed on the project file and
-      # the pinned SDK; a changed PackageReference gets a fresh cache.
+      # Keyed on packages.lock.json (exact versions and content hashes) and the
+      # pinned SDK. CI=true makes the restore run in locked mode (BeamWin.csproj),
+      # so a dependency change without an updated lock file fails the build.
       - name: Cache NuGet packages
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.nuget/packages
-          key: nuget-${{ runner.os }}-${{ hashFiles('windows/**/*.csproj', 'global.json') }}
+          key: nuget-${{ runner.os }}-${{ hashFiles('windows/**/packages.lock.json', 'global.json') }}
           restore-keys: |
             nuget-${{ runner.os }}-
 
@@ -158,6 +159,28 @@ jobs:
           }
 
       # No .NET test project exists yet; add `dotnet test` here when one lands.
+
+      # Same publish as windows/build.ps1 (framework-dependent win-x64), from a
+      # clean checkout with locked restore, deterministic paths and the PDB
+      # embedded in BeamWin.dll. Download it from the run's artifacts.
+      - name: Publish BeamWin (win-x64, framework-dependent)
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP "BeamWin-win-x64"
+          dotnet publish windows/BeamWin/BeamWin.csproj -c Release -r win-x64 --self-contained false -o $out --nologo
+          if ($LASTEXITCODE) { throw "dotnet publish failed" }
+          $pdbs = @(Get-ChildItem $out -Recurse -Filter *.pdb)
+          if ($pdbs.Count) { $pdbs.FullName; throw "publish output contains separate .pdb files" }
+          if (Select-String -Path (Join-Path $out "BeamWin.dll") -SimpleMatch $env:GITHUB_WORKSPACE -Quiet) {
+            throw "BeamWin.dll records the build directory"
+          }
+
+      - name: Upload BeamWin publish output
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: BeamWin-win-x64
+          path: ${{ runner.temp }}/BeamWin-win-x64/
+          if-no-files-found: error
 
   macos-build:
     name: macOS build (${{ matrix.os }})

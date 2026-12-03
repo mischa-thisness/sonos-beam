@@ -15,11 +15,29 @@
     <Product>BeamWin — Sonos Beam Control Center</Product>
   </PropertyGroup>
 
+  <!-- Pinned restore: packages.lock.json records the exact version and content hash of every NuGet
+       package, direct and transitive, for the portable build and the win-x64 publish
+       (windows/build.ps1). CI (CI=true) restores in locked mode, so a changed dependency graph or
+       a package whose content differs fails the build. Local restores update the file: commit it
+       together with any PackageReference change. -->
+  <PropertyGroup>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
+    <RestoreLockedMode Condition="'$(CI)' == 'true'">true</RestoreLockedMode>
+    <ContinuousIntegrationBuild Condition="'$(CI)' == 'true'">true</ContinuousIntegrationBuild>
+  </PropertyGroup>
+
   <!-- Release builds ignore DOTNET_STARTUP_HOOKS, so a per-user environment variable cannot
        inject code into BeamWin (matters most if it is ever started elevated). Debug builds keep
        startup hooks for Hot Reload / dotnet watch. -->
   <PropertyGroup Condition="'$(Configuration)' == 'Release'">
     <StartupHookSupport>false</StartupHookSupport>
+    <!-- Reproducible release binaries that do not record the builder's local paths: the PDB is
+         embedded in BeamWin.dll (no separate .pdb lands in publish\ or a release zip) and the
+         project directory is mapped to /_/ in the DLL and its debug information. -->
+    <Deterministic>true</Deterministic>
+    <DebugType>embedded</DebugType>
+    <PathMap>$(MSBuildProjectDirectory)\=/_/</PathMap>
   </PropertyGroup>
 
   <ItemGroup>
