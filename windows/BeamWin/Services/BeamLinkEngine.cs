@@ -428,6 +428,7 @@ public sealed class BeamLinkEngine : IDisposable
     private bool _virtualCableReady;
     private bool _peerHasSpdif;
     private string _peerRole = "idle";
+    private string _peerMode = ""; // peer's advertised link mode; "" = not sent (older build)
     private DateTime _peerLastSeen = DateTime.MinValue;
     private string _activeRouteIp = "";
     private string _activeRouteLabel = "Peer offline";
@@ -774,13 +775,22 @@ public sealed class BeamLinkEngine : IDisposable
     public void SetMode(string newMode, bool syncPeer = false)
     {
         if (newMode is not ("auto" or "host" or "client" or "off")) return;
-        lock (_stateLock) _mode = newMode;
+        string peerMode;
+        lock (_stateLock)
+        {
+            _mode = newMode;
+            peerMode = _peerMode;
+        }
         BeamConfig.Update(c => c.LinkMode = newMode);
         if (syncPeer)
         {
             if (newMode == "host") SendPeerCommand("set_mode", "client");
             else if (newMode == "client") SendPeerCommand("set_mode", "host");
             else if (newMode == "auto") SendPeerCommand("set_mode", "auto");
+            // Switching off: a peer that may be sending to us (client or auto, or an older build that
+            // does not report its mode) goes back to auto and re-evaluates now. A peer the user set
+            // to Primary or Off keeps that choice; it never sends audio here anyway.
+            else if (newMode == "off" && peerMode is not ("host" or "off")) SendPeerCommand("set_mode", "auto");
         }
         EvaluateRoleAsync();
     }
@@ -1034,6 +1044,61 @@ public sealed class BeamLinkEngine : IDisposable
         StateChanged?.Invoke(snap);
     }
 
+    /// <summary>
+    /// Role this computer should take ("idle" | "host" | "client") from its own link mode and the peer's
+    /// last heartbeat. Pure, so the decision table can be checked without sockets (see RoleTableSelfCheck).
+    /// </summary>
+    internal static string DecideRole(string mode, bool localSpdif, bool peerAlive, bool peerSpdif,
+                                      string peerRole, string peerMode, bool allowRemoteCapture)
+    {
+        // A peer whose BeamLink is Off drops every PC audio packet, so never send to it. Older builds
+        // do not report their mode (""), and an Off machine on this build also advertises
+        // has_spdif=false and role idle, so they are covered by the checks below as well.
+        bool peerReceives = peerAlive && peerMode != "off";
+        // Auto mode becomes the capturing client only with link_allow_remote_capture; otherwise the
+        // peer's heartbeat claims (has_spdif / role) never start capture on their own.
+        bool peerWantsAudio = PeerWantsAudio(peerAlive, peerSpdif, peerRole, peerMode);
+        return mode switch
+        {
+            "off" => "idle",
+            "host" => "host",
+            "client" => peerReceives ? "client" : "idle",
+            _ => localSpdif ? "host" : (peerWantsAudio && allowRemoteCapture ? "client" : "idle")
+        };
+    }
+
+    /// <summary>True when the peer is online, not Off, and asks for audio (has SPDIF or is Primary).</summary>
+    internal static bool PeerWantsAudio(bool peerAlive, bool peerSpdif, string peerRole, string peerMode) =>
+        peerAlive && peerMode != "off" && (peerSpdif || peerRole == "host");
+
+    /// <summary>Decision-table check for DecideRole, reported by --smoke-test. Returns failing rows ("" = all pass).</summary>
+    internal static string RoleTableSelfCheck()
+    {
+        var rows = new (string Mode, bool Spdif, bool Alive, bool PSpdif, string PRole, string PMode, bool Allow, string Want)[]
+        {
+            ("off",    true,  true,  true,  "host", "auto", true,  "idle"),
+            ("host",   false, false, false, "idle", "",     false, "host"),
+            ("auto",   true,  true,  true,  "host", "auto", true,  "host"),
+            ("auto",   false, true,  true,  "idle", "auto", true,  "client"),
+            ("auto",   false, true,  false, "host", "host", true,  "client"),
+            ("auto",   false, true,  true,  "idle", "",     true,  "client"),  // older peer without mode
+            ("auto",   false, true,  true,  "idle", "auto", false, "idle"),    // remote capture not allowed
+            ("auto",   false, false, true,  "host", "auto", true,  "idle"),    // peer offline
+            ("auto",   false, true,  true,  "idle", "off",  true,  "idle"),    // ENG-V1: peer is Off
+            ("auto",   false, true,  false, "idle", "off",  true,  "idle"),
+            ("client", false, true,  false, "idle", "auto", false, "client"),
+            ("client", false, false, false, "idle", "auto", false, "idle"),
+            ("client", false, true,  true,  "idle", "off",  false, "idle"),    // ENG-V1: peer is Off
+        };
+        var failed = new List<string>();
+        foreach (var r in rows)
+        {
+            string got = DecideRole(r.Mode, r.Spdif, r.Alive, r.PSpdif, r.PRole, r.PMode, r.Allow);
+            if (got != r.Want) failed.Add($"{r.Mode}/{r.PMode}:{got}!={r.Want}");
+        }
+        return string.Join(", ", failed);
+    }
+
     private void EvaluateRoleAsync()
     {
         _ = Task.Run(EvaluateRoleSerial);
@@ -1043,7 +1108,7 @@ public sealed class BeamLinkEngine : IDisposable
     {
         lock (_roleLock)
         {
-            string m, pRole, oldRole;
+            string m, pRole, pMode, oldRole;
             bool isRunning, spdif, pAlive, pSpdif, pxActive;
             double audioIdleSec;
             var now = DateTime.UtcNow;
@@ -1055,22 +1120,15 @@ public sealed class BeamLinkEngine : IDisposable
                 pAlive = (now - _peerLastSeen).TotalSeconds < 6.5;
                 pSpdif = _peerHasSpdif;
                 pRole = _peerRole;
+                pMode = _peerMode;
                 oldRole = _activeRole;
                 pxActive = IsAnyPixelStreamingLocked(now);
                 audioIdleSec = (now - _lastAudioRxTime).TotalSeconds;
             }
             if (!isRunning) return;
 
-            // Auto mode becomes the capturing client only with link_allow_remote_capture; otherwise the
-            // peer's heartbeat claims (has_spdif / role) never start capture on their own.
-            bool peerWantsAudio = pAlive && (pSpdif || pRole == "host");
-            string desired = m switch
-            {
-                "off" => "idle",
-                "host" => "host",
-                "client" => pAlive ? "client" : "idle",
-                _ => spdif ? "host" : (peerWantsAudio && _allowRemoteCapture ? "client" : "idle")
-            };
+            bool peerWantsAudio = PeerWantsAudio(pAlive, pSpdif, pRole, pMode);
+            string desired = DecideRole(m, spdif, pAlive, pSpdif, pRole, pMode, _allowRemoteCapture);
 
             if (desired == oldRole)
             {
@@ -1243,7 +1301,10 @@ public sealed class BeamLinkEngine : IDisposable
     {
         if (mode == "off") return "Disabled";
         if (!LinkUdpEnabled) return _linkKeyProblem;
-        if (mode == "client") return $"Waiting for {RemotePeerName}…";
+        if (mode == "client")
+            return _peerMode == "off" && (DateTime.UtcNow - _peerLastSeen).TotalSeconds < 6.5
+                ? $"{RemotePeerName} has BeamLink off"
+                : $"Waiting for {RemotePeerName}…";
         if (peerWantsAudio && !_allowRemoteCapture) return $"{RemotePeerName} is Primary · choose Secondary to send audio";
         return "Waiting for peer / USB SPDIF";
     }
@@ -1916,6 +1977,7 @@ public sealed class BeamLinkEngine : IDisposable
                     double ts = root.TryGetProperty("ts", out var tsEl) ? tsEl.GetDouble() : 0;
                     bool pSpdif = root.TryGetProperty("has_spdif", out var spEl) && spEl.GetBoolean();
                     string pRole = LanText.Sanitize(root.TryGetProperty("role", out var rEl) ? rEl.GetString() : null, "idle", 16);
+                    string pMode = ReadPeerMode(root);
                     string? pName = LanText.Sanitize(root.TryGetProperty("peer", out var pnEl) ? pnEl.GetString() : null);
 
                     bool localSpdif, roleInputsChanged;
@@ -1923,10 +1985,11 @@ public sealed class BeamLinkEngine : IDisposable
                     lock (_stateLock)
                     {
                         bool wasAlive = (now - _peerLastSeen).TotalSeconds < 6.5;
-                        roleInputsChanged = !wasAlive || _peerHasSpdif != pSpdif || _peerRole != pRole;
+                        roleInputsChanged = !wasAlive || _peerHasSpdif != pSpdif || _peerRole != pRole || _peerMode != pMode;
                         _peerLastSeen = now;
                         _peerHasSpdif = pSpdif;
                         _peerRole = pRole;
+                        _peerMode = pMode;
                         if (!string.IsNullOrWhiteSpace(pName)) RemotePeerName = pName;
                         if (string.IsNullOrEmpty(_activeRouteIp))
                         {
@@ -1936,7 +1999,7 @@ public sealed class BeamLinkEngine : IDisposable
                                 _txAudioEndPoint = new IPEndPoint(parsedIp, AudioPort);
                             roleInputsChanged = true;
                         }
-                        localSpdif = _localHasSpdif;
+                        localSpdif = AdvertisedSpdifLocked();
                         localRole = _activeRole;
                         localMode = _mode;
                     }
@@ -1961,6 +2024,7 @@ public sealed class BeamLinkEngine : IDisposable
                     double rtt = Math.Clamp(nowMs - echoTs, 0.1, 500.0);
                     bool pSpdif = root.TryGetProperty("has_spdif", out var spEl) && spEl.GetBoolean();
                     string pRole = LanText.Sanitize(root.TryGetProperty("role", out var rEl) ? rEl.GetString() : null, "idle", 16);
+                    string pMode = ReadPeerMode(root);
                     string? pName = LanText.Sanitize(root.TryGetProperty("peer", out var pnEl) ? pnEl.GetString() : null);
 
                     bool roleInputsChanged;
@@ -1968,10 +2032,11 @@ public sealed class BeamLinkEngine : IDisposable
                     {
                         bool wasAlive = (now - _peerLastSeen).TotalSeconds < 6.5;
                         string prevRoute = _activeRouteIp;
-                        roleInputsChanged = !wasAlive || _peerHasSpdif != pSpdif || _peerRole != pRole;
+                        roleInputsChanged = !wasAlive || _peerHasSpdif != pSpdif || _peerRole != pRole || _peerMode != pMode;
                         _peerLastSeen = now;
                         _peerHasSpdif = pSpdif;
                         _peerRole = pRole;
+                        _peerMode = pMode;
                         if (!string.IsNullOrWhiteSpace(pName)) RemotePeerName = pName;
                         _routeStats[srcIp] = (rtt, now, LabelForIp(srcIp));
                         PickBestRouteLocked(now);
@@ -2041,6 +2106,19 @@ public sealed class BeamLinkEngine : IDisposable
         }
     }
 
+    /// <summary>Peer's advertised link mode from hb/pong; "" when absent (older build) or not a known mode.</summary>
+    private static string ReadPeerMode(JsonElement root)
+    {
+        string? m = root.TryGetProperty("mode", out var mEl) && mEl.ValueKind == JsonValueKind.String ? mEl.GetString() : null;
+        return m is "auto" or "host" or "client" or "off" ? m : "";
+    }
+
+    /// <summary>
+    /// has_spdif as sent to the peer. With BeamLink Off this PC receives nothing, so it must not invite
+    /// an Auto peer to send it audio (older peers ignore the mode field). Call with _stateLock held.
+    /// </summary>
+    private bool AdvertisedSpdifLocked() => _localHasSpdif && _mode != "off";
+
     private void SendPeerCommand(string cmd, string value)
     {
         var sock = _ctrlSock;
@@ -2085,7 +2163,7 @@ public sealed class BeamLinkEngine : IDisposable
                     {
                         t = "hb",
                         peer = LocalPeerName,
-                        has_spdif = _localHasSpdif,
+                        has_spdif = AdvertisedSpdifLocked(),
                         role = _activeRole,
                         mode = _mode,
                         ts = nowMs

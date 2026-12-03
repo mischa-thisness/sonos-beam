@@ -347,6 +347,8 @@ public partial class App : System.Windows.Application
             var win = new BeamWindow(vm);
             win.Close();
 
+            string roleTableFailures = BeamLinkEngine.RoleTableSelfCheck();
+
             var report = new
             {
                 ok = true,
@@ -367,6 +369,8 @@ public partial class App : System.Windows.Application
                 non_audio_rejected = nonAudioRejected,
                 revoked_url_404 = revokedResp.StatusCode == System.Net.HttpStatusCode.NotFound,
                 xaml_window_loaded = true,
+                link_role_table_ok = roleTableFailures.Length == 0,
+                link_role_table_failures = roleTableFailures,
                 tray_icon_size = $"{icon.Width}x{icon.Height}"
             };
             File.WriteAllText(outPath, JsonSerializer.Serialize(report, new JsonSerializerOptions { WriteIndented = true }));

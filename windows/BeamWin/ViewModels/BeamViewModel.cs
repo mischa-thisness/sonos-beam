@@ -1178,7 +1178,7 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
             _suppressAutoPullUntilHeadphoneChange = true;
             _autoPulledHeadphones = false;
         }
-        LinkEngine.SetMode(mode, syncPeer: mode != "off");
+        LinkEngine.SetMode(mode, syncPeer: true);
         ApplyLinkSnapshot(LinkEngine.GetSnapshot(), force: true);
     }
 
@@ -1263,7 +1263,7 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
                 }
                 if (curLink.Mode == "host" && _modeBeforeAutoPull != "host")
                 {
-                    LinkEngine.SetMode(_modeBeforeAutoPull, syncPeer: _modeBeforeAutoPull != "off");
+                    LinkEngine.SetMode(_modeBeforeAutoPull, syncPeer: true);
                 }
                 ApplyLinkSnapshot(LinkEngine.GetSnapshot(), force: true);
             }
@@ -1335,7 +1335,7 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
             string val = key["beamlink/mode/".Length..];
             if (val is "auto" or "host" or "client" or "off")
             {
-                LinkEngine.SetMode(val, syncPeer: val != "off");
+                LinkEngine.SetMode(val, syncPeer: true);
                 return (200, LinkEngine.GetStatusJsonBytes());
             }
             return (400, "{\"ok\":false,\"error\":\"invalid_mode\"}"u8.ToArray());

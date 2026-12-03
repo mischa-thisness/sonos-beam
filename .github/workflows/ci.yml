@@ -114,7 +114,7 @@ jobs:
           if (-not (Test-Path $report)) { throw "smoke test wrote no report" }
           Get-Content $report -Raw
           $r = Get-Content $report -Raw | ConvertFrom-Json
-          foreach ($k in "ok", "stream_roundtrip_match", "range_206_ok", "media_key_random", "counter_url_404", "non_audio_rejected", "revoked_url_404", "xaml_window_loaded") {
+          foreach ($k in "ok", "stream_roundtrip_match", "range_206_ok", "media_key_random", "counter_url_404", "non_audio_rejected", "revoked_url_404", "xaml_window_loaded", "link_role_table_ok") {
             if ($r.$k -ne $true) { throw "smoke test check failed: $k" }
           }
 

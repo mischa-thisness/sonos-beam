@@ -1392,7 +1392,7 @@ final class BeamViewModel: ObservableObject {
             if key.hasPrefix("beamlink/mode/") {
                 let raw = String(key.dropFirst("beamlink/mode/".count))
                 if let parsed = BeamLinkMode(rawValue: raw) {
-                    self.linkEngine.setMode(parsed, syncPeer: parsed != .off)
+                    self.linkEngine.setMode(parsed, syncPeer: true)
                     return (200, self.linkEngine.statusJSON())
                 }
                 return (400, Data("{\"ok\":false,\"error\":\"invalid_mode\"}".utf8))
@@ -2574,7 +2574,7 @@ final class BeamViewModel: ObservableObject {
             suppressAutoPullUntilHeadphoneChange = true
             autoPulledHeadphones = false
         }
-        linkEngine.setMode(mode, syncPeer: (mode != .off))
+        linkEngine.setMode(mode, syncPeer: true)
         link = linkEngine.snapshot()
         onStatusBarNeedsUpdate?()
     }
@@ -2666,7 +2666,7 @@ final class BeamViewModel: ObservableObject {
                     linkEngine.setHostOutputMode("spdif")
                 }
                 if curLink.mode == .host && modeBeforeAutoPull != .host {
-                    linkEngine.setMode(modeBeforeAutoPull, syncPeer: (modeBeforeAutoPull != .off))
+                    linkEngine.setMode(modeBeforeAutoPull, syncPeer: true)
                 }
                 link = linkEngine.snapshot()
             }

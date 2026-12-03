@@ -363,6 +363,7 @@ final class BeamLinkEngine: @unchecked Sendable {
     private var localHasSpdif: Bool = false
     private var peerHasSpdif: Bool = false
     private var peerRole: String = "idle"
+    private var peerMode: BeamLinkMode? = nil  // peer's advertised link mode; nil = not sent (older build)
     private var peerLastSeen: Date = .distantPast
     private var activeRouteIp: String = ""
     private var activeRouteLabel: String = "Searching…"
@@ -636,12 +637,17 @@ final class BeamLinkEngine: @unchecked Sendable {
     func setMode(_ newMode: BeamLinkMode, syncPeer: Bool = false) {
         stateLock.lock()
         mode = newMode
+        let pMode = peerMode
         stateLock.unlock()
         MacAudioHelper.updateConfig { $0["link_mode"] = newMode.rawValue }
         if syncPeer {
             if newMode == .host { sendPeerCommand("set_mode", value: "client") }
             else if newMode == .client { sendPeerCommand("set_mode", value: "host") }
             else if newMode == .auto { sendPeerCommand("set_mode", value: "auto") }
+            // Switching off: a peer that may be sending to us (client or auto, or an older build that
+            // does not report its mode) goes back to auto and re-evaluates now. A peer the user set
+            // to Primary or Off keeps that choice; it never sends audio here anyway.
+            else if newMode == .off && pMode != .host && pMode != .off { sendPeerCommand("set_mode", value: "auto") }
         }
         evaluateRole()
     }
@@ -902,31 +908,15 @@ final class BeamLinkEngine: @unchecked Sendable {
         let pAlive = now.timeIntervalSince(peerLastSeen) < 6.5
         let pSpdif = peerHasSpdif
         let pRole = peerRole
+        let pMode = peerMode
         let oldRole = activeRole
         stateLock.unlock()
 
         guard isRunning else { return }
 
-        let peerWantsAudio = pAlive && (pSpdif || pRole == "host")
-        let desired: BeamLinkActiveRole
-        switch m {
-        case .off:
-            desired = .idle
-        case .host:
-            desired = .host
-        case .client:
-            desired = pAlive ? .client : .idle
-        case .auto:
-            // Auto becomes the capturing client only with link_allow_remote_capture; otherwise the
-            // peer's heartbeat claims (has_spdif / role) never start capture on their own.
-            if spdif {
-                desired = .host
-            } else if peerWantsAudio && allowRemoteCapture {
-                desired = .client
-            } else {
-                desired = .idle
-            }
-        }
+        let peerWantsAudio = Self.peerWantsAudio(peerAlive: pAlive, peerSpdif: pSpdif, peerRole: pRole, peerMode: pMode)
+        let desired = Self.decideRole(mode: m, localSpdif: spdif, peerAlive: pAlive, peerSpdif: pSpdif,
+                                      peerRole: pRole, peerMode: pMode, allowRemoteCapture: allowRemoteCapture)
 
         if desired == oldRole {
             // Lazy Host mode: keep HALOutput AudioUnit alive while EITHER Peer UDP or Android/Pixel PCM/Direct UDP is active!
@@ -1002,11 +992,51 @@ final class BeamLinkEngine: @unchecked Sendable {
         emitSnapshot()
     }
 
+    /// True when the peer is online, not Off, and asks for audio (has SPDIF or is Primary).
+    static func peerWantsAudio(peerAlive: Bool, peerSpdif: Bool, peerRole: String, peerMode: BeamLinkMode?) -> Bool {
+        return peerAlive && peerMode != .off && (peerSpdif || peerRole == "host")
+    }
+
+    /// Role this Mac should take from its own link mode and the peer's last heartbeat. Pure, mirrors
+    /// BeamLinkEngine.DecideRole in the Windows app (whose --smoke-test checks the decision table).
+    static func decideRole(mode: BeamLinkMode, localSpdif: Bool, peerAlive: Bool, peerSpdif: Bool,
+                           peerRole: String, peerMode: BeamLinkMode?, allowRemoteCapture: Bool) -> BeamLinkActiveRole {
+        // A peer whose BeamLink is Off drops every PC audio packet, so never send to it. Older builds
+        // do not report their mode (nil), and an Off machine on this build also advertises
+        // has_spdif=false and role idle, so they are covered by the checks below as well.
+        let peerReceives = peerAlive && peerMode != .off
+        switch mode {
+        case .off:
+            return .idle
+        case .host:
+            return .host
+        case .client:
+            return peerReceives ? .client : .idle
+        case .auto:
+            // Auto becomes the capturing client only with link_allow_remote_capture; otherwise the
+            // peer's heartbeat claims (has_spdif / role) never start capture on their own.
+            if localSpdif { return .host }
+            if peerWantsAudio(peerAlive: peerAlive, peerSpdif: peerSpdif, peerRole: peerRole, peerMode: peerMode) && allowRemoteCapture {
+                return .client
+            }
+            return .idle
+        }
+    }
+
+    /// has_spdif as sent to the peer. With BeamLink Off this Mac receives nothing, so it must not invite
+    /// an Auto peer to send it audio (older peers ignore the mode field). Caller holds stateLock.
+    private func advertisedSpdifLocked() -> Bool {
+        return localHasSpdif && mode != .off
+    }
+
     /// Status text for the idle role. Caller holds stateLock.
     private func idleStatusLocked(mode m: BeamLinkMode, peerWantsAudio: Bool) -> String {
         if m == .off { return "Disabled" }
         if !linkUdpEnabled { return linkKeyProblem }
-        if m == .client { return "Waiting for \(remotePeerName)…" }
+        if m == .client {
+            if peerMode == .off && Date().timeIntervalSince(peerLastSeen) < 6.5 { return "\(remotePeerName) has BeamLink off" }
+            return "Waiting for \(remotePeerName)…"
+        }
         if peerWantsAudio && !allowRemoteCapture { return "\(remotePeerName) is Primary · choose Secondary to send audio" }
         return "Waiting for peer / USB SPDIF"
     }
@@ -1776,6 +1806,7 @@ final class BeamLinkEngine: @unchecked Sendable {
                 peerLastSeen = now
                 peerHasSpdif = (json["has_spdif"] as? Bool) ?? false
                 peerRole = LanText.sanitize(json["role"] as? String, fallback: "idle", maxLength: 16)
+                peerMode = (json["mode"] as? String).flatMap { BeamLinkMode(rawValue: $0) }
                 if !pName.isEmpty { remotePeerName = pName }
                 let curRoute = activeRouteIp
                 var updatedIp: String? = nil
@@ -1784,7 +1815,7 @@ final class BeamLinkEngine: @unchecked Sendable {
                     activeRouteLabel = labelForIp(srcIp)
                     updatedIp = srcIp
                 }
-                let localSpdif = localHasSpdif
+                let localSpdif = advertisedSpdifLocked()
                 let localRole = activeRole.rawValue
                 let localMode = mode.rawValue
                 stateLock.unlock()
@@ -1813,6 +1844,7 @@ final class BeamLinkEngine: @unchecked Sendable {
                 peerLastSeen = now
                 peerHasSpdif = (json["has_spdif"] as? Bool) ?? false
                 peerRole = LanText.sanitize(json["role"] as? String, fallback: "idle", maxLength: 16)
+                peerMode = (json["mode"] as? String).flatMap { BeamLinkMode(rawValue: $0) }
                 if !pName.isEmpty { remotePeerName = pName }
                 routeStats[srcIp] = (rttMs: rtt, lastSeen: now, label: labelForIp(srcIp))
                 pickBestRouteLocked(now: now)
@@ -1889,7 +1921,7 @@ final class BeamLinkEngine: @unchecked Sendable {
             let hb: [String: Any] = [
                 "t": "hb",
                 "peer": localPeerName,
-                "has_spdif": localHasSpdif,
+                "has_spdif": advertisedSpdifLocked(),
                 "role": activeRole.rawValue,
                 "mode": mode.rawValue,
                 "ts": nowMs,

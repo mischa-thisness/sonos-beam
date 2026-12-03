@@ -60,9 +60,11 @@ Identical binary + JSON protocol implemented in `macos/BeamApp/BeamLinkEngine.sw
   ```json
   {"t":"cmd","cmd":"set_mode","value":"host|client|auto|off"}
   ```
+- **BeamLink Off:** a computer whose `mode` is `off` keeps answering heartbeats (so the peer still shows it online) but advertises `has_spdif: false` and `role: "idle"`, and receivers treat a peer advertising `mode: "off"` as not receiving. Switching a computer to Off sends the peer `set_mode` `auto` so it re-evaluates at once, unless that peer is itself in `host` or `off` mode.
 - **Auto Role Negotiation (`mode == "auto"`):**
   - Local `has_spdif == true` → `host` (Receiver only)
-  - Else if `link_allow_remote_capture` is `true` and the peer is online (`< 6.5 s` since last pong/hb) and `(peer_has_spdif || peer_role == "host")` → `client` (Sender only)
+  - Else if `link_allow_remote_capture` is `true` and the peer is online (`< 6.5 s` since last pong/hb), its advertised `mode` is not `off`, and `(peer_has_spdif || peer_role == "host")` → `client` (Sender only)
+  - A computer in `client` mode also stays `idle` while the peer reports `mode: "off"` (status `<peer> has BeamLink off`).
   - Else → `idle` (never sends and receives simultaneously — zero feedback loops). With `link_allow_remote_capture` off (the default) the status line says the peer is Primary and the user chooses Secondary to send audio.
 - **Capture consent:** `client` captures all audio the computer plays, so a received `set_mode` with `value: "client"` is applied only when `link_allow_remote_capture` is `true`; otherwise it is refused and the status line reports the request. `host`, `auto` and `off` requests are applied as before. Agent `beam_link` calls that would start `client` return `capture_needs_user` under the same rule, and every start of `client` raises a desktop notification.
 

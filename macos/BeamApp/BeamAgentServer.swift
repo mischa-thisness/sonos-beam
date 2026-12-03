@@ -1048,7 +1048,7 @@ final class BeamAgentServer: @unchecked Sendable {
             guard let mStr = (args["mode"] as? String)?.lowercased(), let parsed = BeamLinkMode(rawValue: mStr) else {
                 return (false, ["ok": false, "error": "invalid_mode", "supported": ["auto", "host", "client", "off"]])
             }
-            vm.linkEngine.setMode(parsed, syncPeer: parsed != .off)
+            vm.linkEngine.setMode(parsed, syncPeer: true)
         case "set_output":
             guard let ho = (args["host_output"] as? String)?.lowercased(), (ho == "follow" || ho == "spdif") else {
                 return (false, ["ok": false, "error": "invalid_host_output", "supported": ["follow", "spdif"]])
@@ -1056,7 +1056,7 @@ final class BeamAgentServer: @unchecked Sendable {
             vm.linkEngine.setHostOutputMode(ho)
         case "configure":
             if let mStr = (args["mode"] as? String)?.lowercased(), let parsed = BeamLinkMode(rawValue: mStr) {
-                vm.linkEngine.setMode(parsed, syncPeer: parsed != .off)
+                vm.linkEngine.setMode(parsed, syncPeer: true)
             }
             if let ho = (args["host_output"] as? String)?.lowercased(), (ho == "follow" || ho == "spdif") {
                 vm.linkEngine.setHostOutputMode(ho)
