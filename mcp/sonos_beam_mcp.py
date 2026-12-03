@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import http.client
+import ipaddress
 import json
 import os
 import re
@@ -380,7 +381,13 @@ AGENT_DISABLED = {
 
 def _is_loopback_url(url: str) -> bool:
     host = (urllib.parse.urlsplit(url).hostname or "").lower()
-    return host == "localhost" or host == "::1" or host.startswith("127.")
+    if host == "localhost":
+        return True
+    # An IP literal only: a name such as "127.example.com" is not loopback and must not get the local secret.
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def _is_tailscale_host(host: str) -> bool:
@@ -787,10 +794,18 @@ def execute_standalone_tool(name: str, args: Dict[str, Any], cfg: Optional[Dict[
         if act == "get":
             return True, standalone_status()["sonos"]
         if act in ("mute", "unmute", "toggle_mute"):
-            cur_m = standalone_status()["sonos"]["muted"] if act == "toggle_mute" else (act != "mute")
-            nxt = (not cur_m) if act == "toggle_mute" else (act == "mute")
+            snap = standalone_status()["sonos"] if act != "mute" else None
+            nxt = (not snap["muted"]) if act == "toggle_mute" else (act == "mute")
+            capped_to: Optional[int] = None
+            if not nxt and snap and snap["online"] and snap["muted"] and snap["volume"] > agent_max_volume(cfg):
+                # Unmuting would make a volume above the agent ceiling audible: bring it down to the ceiling first.
+                capped_to = agent_max_volume(cfg)
+                sonos_soap(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetVolume", f"<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>{capped_to}</DesiredVolume>")
             sonos_soap(ip, "/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetMute", f"<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>{1 if nxt else 0}</DesiredMute>")
-            return True, {"ok": True, "muted": nxt}
+            out: Dict[str, Any] = {"ok": True, "muted": nxt}
+            if capped_to is not None:
+                out["volume_capped_to"] = capped_to
+            return True, out
         if act in ("set", "step", "ramp"):
             if "value" not in args:
                 return False, {"ok": False, "error": "missing_value"}
@@ -799,13 +814,14 @@ def execute_standalone_tool(name: str, args: Dict[str, Any], cfg: Optional[Dict[
             if act == "step":
                 snap = standalone_status()["sonos"]
                 val = snap["volume"] + val
-                cur = snap["volume"] if snap["online"] else None
+                # A muted speaker is silent, so its stored volume does not count as "current" for lowering.
+                cur = snap["volume"] if snap["online"] and not snap["muted"] else None
             val = max(0, min(100, val))
             max_v = agent_max_volume(cfg)
             if val > max_v and act != "step":
                 snap = standalone_status()["sonos"]
-                cur = snap["volume"] if snap["online"] else None
-            # No agent override (a caller-set flag would be self-certification); lowering is always allowed.
+                cur = snap["volume"] if snap["online"] and not snap["muted"] else None
+            # No agent override (a caller-set flag would be self-certification); lowering an audible volume is always allowed.
             if val > max_v and not (cur is not None and val <= cur):
                 return False, {"ok": False, "error": "volume_exceeds_agent_max", "requested": val, "agent_max_volume": max_v,
                                "hint": f"Safety ceiling is {max_v}%. Agents cannot override it; only the user can raise agent_max_volume."}

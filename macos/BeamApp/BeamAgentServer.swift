@@ -789,16 +789,24 @@ final class BeamAgentServer: @unchecked Sendable {
             }
             if action == "mute" || action == "unmute" || action == "toggle_mute" {
                 let nextMute = (action == "mute") || (action == "toggle_mute" && !mac.defaultMuted)
+                var result: [String: Any] = ["ok": true, "target": "local", "device": mac.defaultOutputName, "muted": nextMute]
+                let localCap = Self.agentMaxLocalVolume()
+                if !nextMute && mac.defaultMuted && mac.defaultVolumePercent > localCap {
+                    // Unmuting would make a volume above the agent ceiling audible: bring it down first.
+                    MacAudioHelper.setDefaultOutputVolume(localCap)
+                    result["volume_capped_to"] = localCap
+                }
                 MacAudioHelper.setDefaultOutputMute(nextMute)
                 triggerRefresh()
-                return (true, ["ok": true, "target": "local", "device": mac.defaultOutputName, "muted": nextMute])
+                return (true, result)
             }
             if action == "set" || action == "step" || action == "ramp" {
                 guard let rawVal = Self.intArg(args, "value") else {
                     return (false, ["ok": false, "error": "missing_value", "hint": "Provide integer 'value' (0-100 or signed delta for step)."])
                 }
                 let desired = action == "step" ? max(0, min(100, mac.defaultVolumePercent + rawVal)) : max(0, min(100, rawVal))
-                if let err = checkVolumeCeiling(desired, local: true, current: mac.defaultVolumePercent) { return (false, err) }
+                // A muted output is silent, so its stored level does not count as "current" for lowering.
+                if let err = checkVolumeCeiling(desired, local: true, current: mac.defaultMuted ? nil : mac.defaultVolumePercent) { return (false, err) }
                 MacAudioHelper.setDefaultOutputVolume(desired)
                 if desired > 0 && mac.defaultMuted { MacAudioHelper.setDefaultOutputMute(false) }
                 triggerRefresh()
@@ -822,16 +830,29 @@ final class BeamAgentServer: @unchecked Sendable {
 
         if action == "mute" || action == "unmute" || action == "toggle_mute" {
             let nextMute: Bool
-            if action == "toggle_mute" {
-                let mutXml = (try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "GetMute", body: "<InstanceID>0</InstanceID><Channel>Master</Channel>")) ?? ""
-                nextMute = !(SonosUPnPClient.xmlTag("CurrentMute", in: mutXml) == "1")
+            var currentlyMuted = false
+            if action == "mute" {
+                nextMute = true
             } else {
-                nextMute = (action == "mute")
+                let mutXml = (try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "GetMute", body: "<InstanceID>0</InstanceID><Channel>Master</Channel>")) ?? ""
+                currentlyMuted = SonosUPnPClient.xmlTag("CurrentMute", in: mutXml) == "1"
+                nextMute = action == "toggle_mute" && !currentlyMuted
+            }
+            var result: [String: Any] = ["ok": true, "target": "beam", "muted": nextMute]
+            if !nextMute && currentlyMuted {
+                // Unmuting would make a volume above the agent ceiling audible: bring it down first.
+                let beamCap = Self.agentMaxVolume()
+                let volXml = (try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "GetVolume", body: "<InstanceID>0</InstanceID><Channel>Master</Channel>")) ?? ""
+                if let cur = Int(SonosUPnPClient.xmlTag("CurrentVolume", in: volXml) ?? ""), cur > beamCap {
+                    _ = try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetVolume",
+                                         body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>\(beamCap)</DesiredVolume>")
+                    result["volume_capped_to"] = beamCap
+                }
             }
             _ = try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "SetMute",
                                  body: "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>\(nextMute ? 1 : 0)</DesiredMute>")
             triggerRefresh()
-            return (true, ["ok": true, "target": "beam", "muted": nextMute])
+            return (true, result)
         }
 
         if action == "set" || action == "step" || action == "ramp" {
@@ -852,6 +873,11 @@ final class BeamAgentServer: @unchecked Sendable {
                     let volXml = (try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "GetVolume", body: "<InstanceID>0</InstanceID><Channel>Master</Channel>")) ?? ""
                     current = Int(SonosUPnPClient.xmlTag("CurrentVolume", in: volXml) ?? "")
                 }
+            }
+            if current != nil && desired > Self.agentMaxVolume() {
+                // A muted speaker is silent, so its stored volume does not count as "current" for lowering.
+                let mutXml = (try? client.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "GetMute", body: "<InstanceID>0</InstanceID><Channel>Master</Channel>")) ?? ""
+                if SonosUPnPClient.xmlTag("CurrentMute", in: mutXml) != "0" { current = nil }
             }
             if let err = checkVolumeCeiling(desired, current: current) { return (false, err) }
 

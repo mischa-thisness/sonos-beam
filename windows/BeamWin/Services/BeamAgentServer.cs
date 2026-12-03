@@ -553,9 +553,17 @@ public sealed class BeamAgentServer
             if (action is "mute" or "unmute" or "toggle_mute")
             {
                 bool nextMute = action == "mute" || (action == "toggle_mute" && !audio.DefaultMuted);
+                int? cappedTo = null;
+                int localCap = AgentVolumeCeiling(BeamConfig.Load(), local: true);
+                if (!nextMute && audio.DefaultMuted && audio.DefaultVolumePercent > localCap)
+                {
+                    // Unmuting would make a volume above the agent ceiling audible: bring it down first.
+                    WindowsAudioHelper.SetDefaultOutputVolume(localCap);
+                    cappedTo = localCap;
+                }
                 WindowsAudioHelper.SetDefaultOutputMute(nextMute);
                 _ = _vm.RefreshAsync(fullOverride: false);
-                return (true, new { ok = true, target = "local", device = audio.DefaultOutputName, muted = nextMute });
+                return (true, new { ok = true, target = "local", device = audio.DefaultOutputName, muted = nextMute, volume_capped_to = cappedTo });
             }
             if (action is "set" or "step" or "ramp")
             {
@@ -566,7 +574,8 @@ public sealed class BeamAgentServer
                 int desired = action == "step"
                     ? Math.Clamp(audio.DefaultVolumePercent + rawVal.Value, 0, 100)
                     : Math.Clamp(rawVal.Value, 0, 100);
-                var (allowed, err) = CheckVolumeCeiling(desired, local: true, currentVolume: audio.DefaultVolumePercent);
+                // A muted output is silent, so its stored level does not count as "current" for lowering.
+                var (allowed, err) = CheckVolumeCeiling(desired, local: true, currentVolume: audio.DefaultMuted ? null : audio.DefaultVolumePercent);
                 if (!allowed) return (false, err!);
 
                 WindowsAudioHelper.SetDefaultOutputVolume(desired);
@@ -599,19 +608,29 @@ public sealed class BeamAgentServer
         if (action is "mute" or "unmute" or "toggle_mute")
         {
             bool nextMute;
-            if (action == "toggle_mute")
+            BeamStateSnapshot? snap = null;
+            if (action == "mute")
             {
-                var snap = await _vm.Client.PollSnapshotAsync(full: false).ConfigureAwait(false);
-                nextMute = !snap.Muted;
+                nextMute = true;
             }
             else
             {
-                nextMute = action == "mute";
+                snap = await _vm.Client.PollSnapshotAsync(full: false).ConfigureAwait(false);
+                nextMute = action == "toggle_mute" && !snap.Muted;
+            }
+            int? cappedTo = null;
+            int beamCap = AgentVolumeCeiling(BeamConfig.Load(), local: false);
+            if (!nextMute && snap is { Online: true, Muted: true } && snap.Volume > beamCap)
+            {
+                // Unmuting would make a volume above the agent ceiling audible: bring it down first.
+                await _vm.Client.SoapAsync("/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetVolume",
+                    $"<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>{beamCap}</DesiredVolume>").ConfigureAwait(false);
+                cappedTo = beamCap;
             }
             await _vm.Client.SoapAsync("/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetMute",
                 $"<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>{(nextMute ? 1 : 0)}</DesiredMute>").ConfigureAwait(false);
             _ = _vm.RefreshAsync(fullOverride: false);
-            return (true, new { ok = true, target = "beam", muted = nextMute });
+            return (true, new { ok = true, target = "beam", muted = nextMute, volume_capped_to = cappedTo });
         }
 
         if (action is "set" or "step" or "ramp")
@@ -626,16 +645,17 @@ public sealed class BeamAgentServer
             {
                 var curSnap = await _vm.Client.PollSnapshotAsync(full: false).ConfigureAwait(false);
                 desired = Math.Clamp(curSnap.Volume + rawVal.Value, 0, 100);
-                if (curSnap.Online) current = curSnap.Volume;
+                // A muted speaker is silent, so its stored volume does not count as "current" for lowering.
+                if (curSnap.Online && !curSnap.Muted) current = curSnap.Volume;
             }
             else
             {
                 desired = Math.Clamp(rawVal.Value, 0, 100);
                 if (desired > AgentVolumeCeiling(BeamConfig.Load(), local: false))
                 {
-                    // Above the ceiling is still fine when it lowers the current volume.
+                    // Above the ceiling is still fine when it lowers the current (audible) volume.
                     var curSnap = await _vm.Client.PollSnapshotAsync(full: false).ConfigureAwait(false);
-                    if (curSnap.Online) current = curSnap.Volume;
+                    if (curSnap.Online && !curSnap.Muted) current = curSnap.Volume;
                 }
             }
 
@@ -1737,6 +1757,15 @@ public sealed class BeamAgentServer
         {
             var snap = !string.IsNullOrWhiteSpace(client.Ip) ? await client.PollSnapshotAsync(full: true).ConfigureAwait(false) : new BeamStateSnapshot();
             var audio = WindowsAudioHelper.Inspect(false);
+            // Same cleaning as the tray server: the speaker's current URI can be set by any LAN host,
+            // and device names come from drivers and Bluetooth peers.
+            snap.CurrentUri = LanText.Sanitize(snap.CurrentUri, "", 256);
+            audio.DefaultOutputName = LanText.Sanitize(audio.DefaultOutputName);
+            audio.SpdifDeviceName = LanText.Sanitize(audio.SpdifDeviceName);
+            audio.SpeakersDeviceName = LanText.Sanitize(audio.SpeakersDeviceName);
+            audio.HeadphonesDeviceName = LanText.Sanitize(audio.HeadphonesDeviceName);
+            audio.VirtualCableDeviceName = LanText.Sanitize(audio.VirtualCableDeviceName);
+            audio.RenderDevices = audio.RenderDevices.Select(d => d with { Name = LanText.Sanitize(d.Name), ShortName = LanText.Sanitize(d.ShortName) }).ToList();
             return (true, new { ok = true, standalone = true, tray_running = false, untrusted_text = LanText.AgentNote, sonos = snap, host_audio = audio, hint = "Launch BeamWin.exe --tray for BeamLink, Android audio, SSE events, and live Chime/TTS." });
         }
         if (name == "beam_volume" && !string.IsNullOrWhiteSpace(client.Ip))
@@ -1753,8 +1782,20 @@ public sealed class BeamAgentServer
             }
             if (action is "mute" or "unmute")
             {
+                int? cappedTo = null;
+                if (action == "unmute")
+                {
+                    // Unmuting would make a volume above the agent ceiling audible: bring it down first.
+                    var cur = await client.PollSnapshotAsync(full: false).ConfigureAwait(false);
+                    int maxVol = AgentVolumeCeiling(cfg, local: false);
+                    if (cur.Online && cur.Muted && cur.Volume > maxVol)
+                    {
+                        await client.SoapAsync("/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetVolume", $"<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>{maxVol}</DesiredVolume>").ConfigureAwait(false);
+                        cappedTo = maxVol;
+                    }
+                }
                 await client.SoapAsync("/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetMute", $"<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>{(action == "mute" ? 1 : 0)}</DesiredMute>").ConfigureAwait(false);
-                return (true, new { ok = true, standalone = true, muted = action == "mute" });
+                return (true, new { ok = true, standalone = true, muted = action == "mute", volume_capped_to = cappedTo });
             }
         }
         return (false, new

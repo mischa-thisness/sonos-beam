@@ -36,13 +36,14 @@ class StandaloneHarness:
         self.soap = []
         self.speaker_volume = 30
         self.speaker_online = True
+        self.speaker_muted = False
 
         def fake_soap(ip, path_, service, action, body="", timeout=2.5):
             self.soap.append((action, body))
             return "<ok/>"
 
         def fake_status():
-            return {"sonos": {"online": self.speaker_online, "volume": self.speaker_volume, "muted": False}}
+            return {"sonos": {"online": self.speaker_online, "volume": self.speaker_volume, "muted": self.speaker_muted}}
 
         self.mod.sonos_soap = fake_soap
         self.mod.standalone_status = fake_status
@@ -141,6 +142,44 @@ class VolumeCeilingTests(StandaloneHarness, unittest.TestCase):
         self.speaker_volume, self.speaker_online = 80, False
         ok, _ = self.call("beam_volume", {"action": "set", "value": 70})
         self.assertFalse(ok)
+
+    def test_muted_speaker_gives_no_lowering_exemption(self):
+        # Muted at 90: "lowering" to 70 would unmute it at 70, far above the ceiling.
+        self.speaker_volume, self.speaker_muted = 90, True
+        for args in ({"action": "set", "value": 70}, {"action": "step", "value": -5}):
+            with self.subTest(args=args):
+                ok, res = self.call("beam_volume", args)
+                self.assertFalse(ok, res)
+                self.assertEqual(res["error"], "volume_exceeds_agent_max")
+        self.assertNotIn("SetMute", self.actions())
+
+    def test_unmute_above_the_ceiling_lowers_to_the_ceiling_first(self):
+        self.speaker_volume, self.speaker_muted = 90, True
+        for action in ("unmute", "toggle_mute"):
+            with self.subTest(action=action):
+                self.soap.clear()
+                ok, res = self.call("beam_volume", {"action": action})
+                self.assertTrue(ok, res)
+                self.assertEqual(res["volume_capped_to"], 50)
+                self.assertEqual(self.actions(), ["SetVolume", "SetMute"])
+                self.assertIn("<DesiredVolume>50</DesiredVolume>", self.soap[0][1])
+
+    def test_unmute_within_the_ceiling_leaves_the_volume_alone(self):
+        self.speaker_volume, self.speaker_muted = 40, True
+        ok, res = self.call("beam_volume", {"action": "unmute"})
+        self.assertTrue(ok, res)
+        self.assertNotIn("volume_capped_to", res)
+        self.assertEqual(self.actions(), ["SetMute"])
+
+
+class LocalSecretDestinationTests(unittest.TestCase):
+    def test_only_loopback_literals_count_as_loopback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mod = bt.load_script("mcp", Path(tmp) / "config.json")
+        for url, want in (("http://127.0.0.1:18420", True), ("http://localhost:18420", True), ("http://[::1]:18420", True),
+                          ("http://127.example.com:18420", False), ("http://192.0.2.10:18420", False)):
+            with self.subTest(url=url):
+                self.assertIs(mod._is_loopback_url(url), want)
 
 
 if __name__ == "__main__":
