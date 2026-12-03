@@ -203,6 +203,8 @@ sonos-beam/
 | **Windows 11** | Windows 11 (x64), [.NET 10 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/10.0) (or the .NET 10 SDK to build from source; `windows\build.ps1 -SelfContained` bundles the runtime instead) | [VB-Cable](https://vb-audio.com/Cable/) (silent BeamLink Client send), Android Platform-Tools (`adb`) + `scrcpy` (Android Host Bridge), Raycast |
 | **Android** | Android 10+ (API 29+), JDK 17+ + Android SDK (API 35) + `adb` (Gradle comes from the committed wrapper) | Wireless Debugging enabled for zero-cable Host Bridge |
 
+**External tool versions.** The Android Host Bridge is tested with scrcpy 5.0.1 and Android Platform-Tools 37; Wireless debugging relies on `adb mdns services`, so use a current Platform-Tools release. `scrcpy-server` must be started with the exact version of the scrcpy install it comes from: `Beam.app` and `BeamWin` read it from `scrcpy --version` (BeamWin runs the `scrcpy.exe` next to `scrcpy-server`, then falls back to a `v<version>` install folder name and finally assumes 5.0.1), and a mismatch is reported as `scrcpy version mismatch` in the app status. BlackHole 2ch and VB-Cable need no particular version: the apps look only for the `BlackHole 2ch` and `CABLE Input` devices.
+
 *(For ultra-low-latency desktop optical audio into Sonos Beam Gen 2, connect a `48 kHz / 24-bit` USB-to-TOSLINK optical adapter — e.g. USB SPDIF Adapter — into Sonos Beam's included Optical-to-HDMI adapter.)*
 
 ### 2. Build & Run (or Download Prebuilt Releases)

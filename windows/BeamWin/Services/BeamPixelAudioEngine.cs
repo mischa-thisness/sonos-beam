@@ -340,7 +340,7 @@ public sealed class BeamPixelAudioEngine : IDisposable
             return;
         }
 
-        var (jarPath, serverVersion) = ResolveScrcpyServer();
+        var (jarPath, serverVersion, versionDetected) = ResolveScrcpyServer();
         if (string.IsNullOrEmpty(jarPath))
         {
             ClearWantsStreamingAndError("scrcpy-server missing (install scrcpy 5.x)");
@@ -530,9 +530,13 @@ public sealed class BeamPixelAudioEngine : IDisposable
             lock (errLock) errText = errBuf.ToString().Trim();
             if (IsCurrentSession(myToken))
             {
+                // scrcpy-server aborts when the version argument differs from its own
+                // ("The server version (x) does not match the client (y)").
                 string msg = string.IsNullOrEmpty(errText)
                     ? "Audio handshake timed out (is mirror audio busy?)"
-                    : $"Pixel audio error: {Truncate(errText, 58)}";
+                    : errText.Contains("does not match", StringComparison.OrdinalIgnoreCase)
+                        ? $"scrcpy version mismatch (sent {serverVersion}{(versionDetected ? "" : ", guessed")}) — run scrcpy --version"
+                        : $"Pixel audio error: {Truncate(errText, 58)}";
                 ClearWantsStreamingAndError(msg);
             }
             return;
@@ -930,7 +934,13 @@ public sealed class BeamPixelAudioEngine : IDisposable
         return null;
     }
 
-    internal static (string? JarPath, string Version) ResolveScrcpyServer()
+    /// <summary>
+    /// Finds scrcpy-server and the scrcpy version it must be started with. The version comes from
+    /// running <c>scrcpy.exe --version</c> next to the server (as macOS does), then from a
+    /// <c>v1.2.3</c> install directory name; <c>VersionDetected</c> is false when neither worked and
+    /// <see cref="DefaultServerVersion"/> is only a guess.
+    /// </summary>
+    internal static (string? JarPath, string Version, bool VersionDetected) ResolveScrcpyServer()
     {
         try
         {
@@ -947,7 +957,7 @@ public sealed class BeamPixelAudioEngine : IDisposable
                     {
                         string server = Path.Combine(dir, "scrcpy-server");
                         if (File.Exists(server))
-                            return (server, ExtractScrcpyVersion(dir));
+                            return WithScrcpyVersion(server, dir);
                     }
                 }
             }
@@ -962,7 +972,7 @@ public sealed class BeamPixelAudioEngine : IDisposable
                     {
                         string server = Path.Combine(sub, "scrcpy-server");
                         if (File.Exists(server))
-                            return (server, ExtractScrcpyVersion(sub));
+                            return WithScrcpyVersion(server, sub);
                     }
                 }
             }
@@ -974,18 +984,39 @@ public sealed class BeamPixelAudioEngine : IDisposable
                 {
                     string server = Path.Combine(dir.Trim(), "scrcpy-server");
                     if (File.Exists(server))
-                        return (server, ExtractScrcpyVersion(dir));
+                        return WithScrcpyVersion(server, dir.Trim());
                 }
             }
         }
         catch { }
-        return (null, DefaultServerVersion);
+        return (null, DefaultServerVersion, false);
     }
 
-    private static string ExtractScrcpyVersion(string dirPath)
+    private static (string? JarPath, string Version, bool VersionDetected) WithScrcpyVersion(string server, string dirPath)
     {
-        var m = Regex.Match(dirPath, @"v(\d+\.\d+(?:\.\d+)?)", RegexOptions.IgnoreCase);
-        return m.Success ? m.Groups[1].Value : DefaultServerVersion;
+        string? version = null;
+        string scrcpyExe = Path.Combine(dirPath, "scrcpy.exe");
+        if (File.Exists(scrcpyExe))
+        {
+            var (code, output) = RunProcess(scrcpyExe, new[] { "--version" }, timeoutMs: 3000);
+            if (code == 0) version = ParseScrcpyVersionOutput(output);
+        }
+        version ??= ParseScrcpyVersionFromPath(dirPath);
+        return version != null ? (server, version, true) : (server, DefaultServerVersion, false);
+    }
+
+    /// <summary>First line of <c>scrcpy --version</c>, e.g. "scrcpy 3.1 &lt;https://...&gt;".</summary>
+    internal static string? ParseScrcpyVersionOutput(string output)
+    {
+        var m = Regex.Match(output ?? "", @"\bscrcpy\s+v?(\d+\.\d+(?:\.\d+)?)\b", RegexOptions.IgnoreCase);
+        return m.Success ? m.Groups[1].Value : null;
+    }
+
+    /// <summary>Version in an install directory name such as "scrcpy-win64-v3.1".</summary>
+    internal static string? ParseScrcpyVersionFromPath(string dirPath)
+    {
+        var m = Regex.Match(dirPath ?? "", @"v(\d+\.\d+(?:\.\d+)?)", RegexOptions.IgnoreCase);
+        return m.Success ? m.Groups[1].Value : null;
     }
 
     // MARK: - Low-Level TCP & Process Helpers

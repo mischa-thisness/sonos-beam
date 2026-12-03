@@ -439,7 +439,15 @@ final class BeamPixelAudioBridge: @unchecked Sendable {
             if connectedFD >= 0 { Darwin.close(connectedFD) }
             if isCurrentSession(myToken) {
                 let errText = String(data: errPipe.fileHandleForReading.availableData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                clearWantsStreamingAndError(errText.isEmpty ? "Audio handshake timed out (is mirror audio busy?)" : "Pixel audio error: \(errText.prefix(60))")
+                // scrcpy-server aborts when the version argument differs from its own
+                // ("The server version (x) does not match the client (y)").
+                if errText.isEmpty {
+                    clearWantsStreamingAndError("Audio handshake timed out (is mirror audio busy?)")
+                } else if errText.range(of: "does not match", options: .caseInsensitive) != nil {
+                    clearWantsStreamingAndError("scrcpy version mismatch (sent \(serverVersion)) — run scrcpy --version")
+                } else {
+                    clearWantsStreamingAndError("Pixel audio error: \(errText.prefix(60))")
+                }
             }
             return
         }
