@@ -1952,7 +1952,7 @@ def main():
         try:
             r = subprocess.run(
                 # Text goes to say on stdin ("-f -"), never on argv, so it cannot be parsed as an option.
-                ["/usr/bin/say", "-v", "Samantha", "-r", "190", "-o", str(tmp_path), "--file-format=WAVE", "--data-format=LEI16@48000", "-f", "-"],
+                ["/usr/bin/say", "-r", "190", "-o", str(tmp_path), "--file-format=WAVE", "--data-format=LEI16@48000", "-f", "-"],
                 input=msg,
                 capture_output=True,
                 text=True,

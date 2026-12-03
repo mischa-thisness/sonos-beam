@@ -2930,7 +2930,7 @@ final class BeamViewModel: ObservableObject {
                 .appendingPathComponent("beam-tts-\(UUID().uuidString).wav").path
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/say")
-            p.arguments = ["-v", "Samantha", "-r", "190", "-o", tmpPath, "--file-format=WAVE", "--data-format=LEI16@48000", "-f", "-"]
+            p.arguments = ["-r", "190", "-o", tmpPath, "--file-format=WAVE", "--data-format=LEI16@48000", "-f", "-"]
             let stdin = Pipe()
             p.standardInput = stdin
             // If say exits early, a write must fail with EPIPE instead of raising SIGPIPE in the app.

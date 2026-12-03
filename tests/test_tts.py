@@ -55,6 +55,13 @@ class CliTtsTests(unittest.TestCase):
         self.assertEqual(kwargs.get("input"), hostile)
         self.assertEqual(self.pushed[0]["data"], b"RIFF-placeholder")
 
+    def test_uses_system_default_voice(self):
+        # A hard-coded voice (-v Samantha) is missing on non-en_US installs and makes say fail.
+        self.speak("hello")
+        argv, _ = self.calls[0]
+        self.assertNotIn("-v", argv)
+        self.assertFalse(any(a.startswith("--voice") for a in argv))
+
     def test_output_file_is_removed(self):
         self.speak("hello", "world")
         argv, kwargs = self.calls[0]
