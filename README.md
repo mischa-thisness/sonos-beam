@@ -300,6 +300,7 @@ This project — including its native platform implementations, embedded & stdio
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Wire protocol v1 specification, measured acoustic latency benchmarks, and platform engineering notes.
 - [windows/BeamWin/README.md](windows/BeamWin/README.md) — Windows tray applet features and full CLI reference.
 - [config/config.example.json](config/config.example.json) — Shared `~/.config/sonos-beam/config.json` schema.
+- [CHANGELOG.md](CHANGELOG.md) — Release history and notable changes.
 - [SECURITY.md](SECURITY.md) — Local-first threat model, volume/CSRF guardrails, and vulnerability reporting.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Build instructions, parity standards, and PR checklist.
 - [LICENSE](LICENSE) — MIT License.
