@@ -487,11 +487,13 @@ public sealed class BeamLinkEngine : IDisposable
     }
 
     private WasapiOut? _wasapiOut;
+    private volatile bool _wasapiOutFaulted;
     private MMDevice? _activeOutDevice;
     private string _activeOutDeviceId = "";
     private string _activeOutDeviceName = "";
     private string _preferredFollowOutName = "";
     private LowLatencyLoopbackCapture? _loopback;
+    private volatile bool _loopbackFaulted;
     private MMDevice? _activeCaptureDevice;
     private WasapiOut? _clientSilentKeepAlive;
     private MMDevice? _clientSilentDevice;
@@ -514,6 +516,21 @@ public sealed class BeamLinkEngine : IDisposable
     public event Action<BeamLinkSnapshot>? StateChanged;
     public event Action? AudioDevicesChanged;
     public event Action<bool>? DirectPixelUdpChanged;
+    public event Action? HostAudioWoke;
+
+    public bool IsReceivingActiveAudio
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                var now = DateTime.UtcNow;
+                bool peerAudio = _activeRole == "host" && (now - _lastAudioRxTime).TotalSeconds < 2.0 && _ring.CurrentRms >= 5e-4f;
+                bool pixelAudio = IsAnyPixelStreamingLocked(now) && _pixelRing.CurrentRms >= 5e-4f;
+                return peerAudio || pixelAudio;
+            }
+        }
+    }
 
     public BeamLinkEngine()
     {
@@ -1045,7 +1062,7 @@ public sealed class BeamLinkEngine : IDisposable
                             var target = FindPreferredHostDevice();
                             if (target != null)
                             {
-                                if (!string.Equals(target.ID, _activeOutDeviceId, StringComparison.OrdinalIgnoreCase))
+                                if (_wasapiOutFaulted || !string.Equals(target.ID, _activeOutDeviceId, StringComparison.OrdinalIgnoreCase))
                                 {
                                     StartHostReceiver(target);
                                     deviceChanged = true;
@@ -1079,7 +1096,7 @@ public sealed class BeamLinkEngine : IDisposable
                         var target = FindPreferredHostDevice();
                         if (target != null)
                         {
-                            if (_wasapiOut == null || !string.Equals(target.ID, _activeOutDeviceId, StringComparison.OrdinalIgnoreCase))
+                            if (_wasapiOut == null || _wasapiOutFaulted || !string.Equals(target.ID, _activeOutDeviceId, StringComparison.OrdinalIgnoreCase))
                             {
                                 StartHostReceiver(target);
                                 deviceChanged = true;
@@ -1108,8 +1125,13 @@ public sealed class BeamLinkEngine : IDisposable
                 }
                 else if (desired == "client")
                 {
-                    // If capturing default Windows output (no VB-Cable) and user changed Windows default, re-bind loopback
-                    if (!_virtualCableReady)
+                    // Restart a faulted/missing loopback capture, or re-bind if Windows default output changed without VB-Cable
+                    if (_loopback == null || _loopbackFaulted)
+                    {
+                        StartClientSender();
+                        deviceChanged = true;
+                    }
+                    else if (!_virtualCableReady)
                     {
                         var curAudio = WindowsAudioHelper.Inspect(false);
                         if (!string.IsNullOrEmpty(curAudio.DefaultOutputId) &&
@@ -1349,19 +1371,23 @@ public sealed class BeamLinkEngine : IDisposable
             {
                 if (args.Exception != null && _running)
                 {
+                    _wasapiOutFaulted = true;
                     EvaluateRoleAsync();
                 }
             };
             wout.Init(provider);
             wout.Play();
+            _wasapiOutFaulted = false;
             _wasapiOut = wout;
             _activeOutDevice = dev;
             _activeOutDeviceId = dev.ID;
             lock (_stateLock) _activeOutDeviceName = devName;
             UpdateHostStatusDetailLocked();
+            try { HostAudioWoke?.Invoke(); } catch { }
         }
         catch (Exception ex)
         {
+            _wasapiOutFaulted = true;
             try { dev.Dispose(); } catch { }
             lock (_stateLock) _statusDetail = $"WASAPI out err: {ex.Message}";
         }
@@ -1406,8 +1432,17 @@ public sealed class BeamLinkEngine : IDisposable
             _prevResampleR = 0f;
 
             cap.DataAvailable += (_, e) => OnLoopbackAudio(e.Buffer, e.BytesRecorded, cap.WaveFormat);
-            cap.RecordingStopped += (_, _) => { _txRms = 0f; };
+            cap.RecordingStopped += (_, args) =>
+            {
+                _txRms = 0f;
+                if (args.Exception != null && _running)
+                {
+                    _loopbackFaulted = true;
+                    EvaluateRoleAsync();
+                }
+            };
             cap.StartRecording();
+            _loopbackFaulted = false;
             _loopback = cap;
 
             lock (_stateLock)
@@ -1591,6 +1626,7 @@ public sealed class BeamLinkEngine : IDisposable
             try { _wasapiOut.Stop(); } catch { }
             try { _wasapiOut.Dispose(); } catch { }
             _wasapiOut = null;
+            _wasapiOutFaulted = false;
             _activeOutDeviceId = "";
             lock (_stateLock) _activeOutDeviceName = "";
         }
@@ -1604,6 +1640,7 @@ public sealed class BeamLinkEngine : IDisposable
             try { _loopback.StopRecording(); } catch { }
             try { _loopback.Dispose(); } catch { }
             _loopback = null;
+            _loopbackFaulted = false;
             _activeCaptureDeviceId = "";
         }
         if (_activeCaptureDevice != null)
@@ -1873,6 +1910,7 @@ public sealed class BeamLinkEngine : IDisposable
     private static string ClassifyRouteLabel(string ip)
     {
         if (ip.StartsWith("10.99.", StringComparison.Ordinal) || ip.StartsWith("169.254.", StringComparison.Ordinal)) return "Direct Ethernet";
+        if (ip.StartsWith("10.42.", StringComparison.Ordinal)) return "2.5GbE LAN";
         if (ip.StartsWith("100.", StringComparison.Ordinal)) return "Tailscale LAN";
         if (ip.StartsWith("192.168.", StringComparison.Ordinal) || ip.StartsWith("10.", StringComparison.Ordinal) || ip.StartsWith("172.", StringComparison.Ordinal)) return "LAN Wi-Fi";
         return "LAN";
@@ -1970,9 +2008,10 @@ public sealed class BeamLinkEngine : IDisposable
                     bool pxAny = _pixelStreaming || pxUdpActiveNow;
                     bool hostIdleNeedTeardown = _wasapiOut != null && !pxAny &&
                         (_activeRole != "host" || (now - _lastAudioRxTime).TotalSeconds > 8.0);
-                    shouldEvaluate = (peerAliveNow != _lastHbPeerAlive) || directUdpExpired || hostIdleNeedTeardown;
+                    bool faultNeedsRestart = _wasapiOutFaulted || _loopbackFaulted;
+                    shouldEvaluate = (peerAliveNow != _lastHbPeerAlive) || directUdpExpired || hostIdleNeedTeardown || faultNeedsRestart;
                     _lastHbPeerAlive = peerAliveNow;
-                    sleepMs = (_uiActive || peerAliveNow || _wasapiOut != null || _loopback != null || pxAny) ? 1000 : 3000;
+                    sleepMs = (_uiActive || peerAliveNow || _wasapiOut != null || _loopback != null || pxAny || faultNeedsRestart) ? 1000 : 3000;
                 }
                 foreach (var ip in cands) SendUdp(sock, hb, ip, CtrlPort);
                 if (directUdpExpired)

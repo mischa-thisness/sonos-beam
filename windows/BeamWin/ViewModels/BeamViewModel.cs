@@ -59,6 +59,8 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
     private CancellationTokenSource? _heightDebounce;
     private DateTime _lastAutoDiscover = DateTime.MinValue;
     private DateTime _lastUserAdjustUtc = DateTime.MinValue;
+    private DateTime _lastAutoOpticalRestoreUtc = DateTime.MinValue;
+    private bool _opticalKeepAliveEnabled = true;
     private bool _isDiscovering;
     private int _isRefreshing;
     private int _pendingFullRefresh;
@@ -922,6 +924,7 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
         _roomName = string.IsNullOrWhiteSpace(cfg.BeamRoom) ? "Beam" : cfg.BeamRoom;
         _autoMuteOnSleep = cfg.AutoMuteOnSleep;
         _autoReturnToOptical = cfg.AutoReturnOptical;
+        _opticalKeepAliveEnabled = cfg.OpticalKeepAlive;
         _captureVolumeKeys = cfg.CaptureVolumeKeys;
         _autoPullHeadphones = cfg.LinkAutoPullHeadphones;
         _autoPixelOnHeadphones = cfg.PixelAutoOnHeadphones;
@@ -954,6 +957,8 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
         });
         LinkEngine.AudioDevicesChanged += () =>
         {
+            var preAudio = WindowsAudioHelper.Inspect(KeepAlive.IsRunning);
+            KeepAlive.Reconcile(_opticalKeepAliveEnabled, preAudio.SpdifConnected);
             var fresh = WindowsAudioHelper.Inspect(KeepAlive.IsRunning);
             _dispatcher.BeginInvoke(() =>
             {
@@ -963,6 +968,13 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
                 ApplyPixelSnapshot(PixelAudioEngine.GetSnapshot(), force: _isFlyoutVisible);
                 BroadcastSseStatus();
             });
+        };
+        LinkEngine.HostAudioWoke += () =>
+        {
+            if (LinkEngine.IsRoutingToSpdif && AutoReturnToOptical)
+            {
+                _ = RefreshAsync(fullOverride: false);
+            }
         };
         PixelAudioEngine.StateChanged += snap => _dispatcher.BeginInvoke(() =>
         {
@@ -980,6 +992,11 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
             }
         });
         var initAudio = WindowsAudioHelper.Inspect(KeepAlive.IsRunning);
+        if (_opticalKeepAliveEnabled && initAudio.SpdifConnected)
+        {
+            KeepAlive.Reconcile(true, true);
+            initAudio.KeepAliveRunning = KeepAlive.IsRunning;
+        }
         _pcAudio = initAudio;
         _wasHeadphonesSelected = initAudio.IsHeadphonesSelected;
         _localVolume = initAudio.DefaultVolumePercent;
@@ -1483,7 +1500,8 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
             _dispatcher.BeginInvoke(() =>
             {
                 if (!_pollTimer.IsEnabled) _pollTimer.Start();
-                _ = RefreshAsync();
+                LinkEngine.NotifyDefaultOutputChanged();
+                _ = RefreshAsync(fullOverride: true);
             });
         }
     }
@@ -1510,6 +1528,7 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
         }
         else if (e.Mode == PowerModes.Resume)
         {
+            LinkEngine.NotifyDefaultOutputChanged();
             if (_mutedBySleep)
             {
                 _mutedBySleep = false;
@@ -1530,7 +1549,7 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
             }
             else
             {
-                _ = RefreshAsync();
+                _ = RefreshAsync(fullOverride: true);
             }
         }
     }
@@ -1546,13 +1565,23 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
         try
         {
             bool full = wantFull;
-            var audioTask = Task.Run(() => WindowsAudioHelper.Inspect(KeepAlive.IsRunning));
-            var snapTask = Client.PollSnapshotAsync(full);
+            bool needTransport = !IsTvSource;
+            var audioTask = Task.Run(() =>
+            {
+                var st = WindowsAudioHelper.Inspect(KeepAlive.IsRunning);
+                KeepAlive.Reconcile(_opticalKeepAliveEnabled, st.SpdifConnected);
+                st.KeepAliveRunning = KeepAlive.IsRunning;
+                return st;
+            });
+            var snapTask = Client.PollSnapshotAsync(full, includeTransport: needTransport);
             await Task.WhenAll(audioTask, snapTask).ConfigureAwait(false);
 
             var audio = audioTask.Result;
             var snap = snapTask.Result;
             LinkEngine.NotifyLocalHardware(audio.SpdifConnected, audio.HasVirtualCable, audio.DefaultOutputName);
+
+            bool shouldCheckAutoOptical = false;
+            bool shouldRestoreSpdifUnity = false;
 
             await _dispatcher.InvokeAsync(() =>
             {
@@ -1578,35 +1607,65 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
                             _ = Task.Run(() => BeamConfig.Update(c => c.BeamRoom = syncedRoom));
                         }
                         Firmware = snap.Firmware;
-                        AudioInLabel = snap.AudioInLabel;
+                        if (snap.HtAudioInCode.HasValue)
+                            AudioInLabel = snap.AudioInLabel;
                         bool allowUserSync = (DateTime.UtcNow - _lastUserAdjustUtc).TotalSeconds > 1.5;
                         if (allowUserSync)
                         {
-                            Volume = snap.Volume;
-                            Muted = snap.Muted;
+                            if (snap.HasVolume) Volume = snap.Volume;
+                            if (snap.HasMuted) Muted = snap.Muted;
                         }
-                        if (snap.IsFullPoll)
+                        if (snap.HasTransport)
                         {
                             TransportState = snap.TransportState;
+                        }
+                        if (snap.HasMedia)
+                        {
                             IsTvSource = snap.IsTvSource;
                             CurrentUri = snap.CurrentUri;
                             IsPushActive = !snap.IsTvSource && snap.CurrentUri.Contains($":{StreamServer.Port}/", StringComparison.Ordinal);
-                            if (allowUserSync)
-                            {
-                                Bass = snap.Bass;
-                                Treble = snap.Treble;
-                                HeightLevel = snap.HeightLevel;
-                                DialogSync = snap.DialogSync;
-                                Loudness = snap.Loudness;
-                                NightMode = snap.NightMode;
-                                SpeechEnhancement = snap.SpeechEnhancement;
-                                LedOn = snap.LedOn;
-                                ButtonsLocked = snap.ButtonsLocked;
-                                IrRepeaterOn = snap.IrRepeaterOn;
-                                IrLedFeedbackOn = snap.IrLedFeedbackOn;
-                                TvAutoplay = snap.TvAutoplay;
-                                SleepTimer = snap.SleepTimer;
-                            }
+                        }
+                        if (snap.IsFullPoll && allowUserSync)
+                        {
+                            if (snap.HasBass) Bass = snap.Bass;
+                            if (snap.HasTreble) Treble = snap.Treble;
+                            if (snap.HasHeightLevel) HeightLevel = snap.HeightLevel;
+                            if (snap.HasDialogSync) DialogSync = snap.DialogSync;
+                            if (snap.HasLoudness) Loudness = snap.Loudness;
+                            if (snap.HasNightMode) NightMode = snap.NightMode;
+                            if (snap.HasSpeechEnhancement) SpeechEnhancement = snap.SpeechEnhancement;
+                            if (snap.HasLedOn) LedOn = snap.LedOn;
+                            if (snap.HasButtonsLocked) ButtonsLocked = snap.ButtonsLocked;
+                            if (snap.HasIrRepeaterOn) IrRepeaterOn = snap.IrRepeaterOn;
+                            if (snap.HasIrLedFeedbackOn) IrLedFeedbackOn = snap.IrLedFeedbackOn;
+                            if (snap.HasTvAutoplay) TvAutoplay = snap.TvAutoplay;
+                            if (snap.HasSleepTimer) SleepTimer = snap.SleepTimer;
+                        }
+
+                        // Guard against hidden Windows SPDIF attenuation/mute while Beam is active at safe Sonos volume
+                        if (audio.SpdifConnected && audio.IsBeamSelected && IsSonosVolumeActive &&
+                            !string.IsNullOrEmpty(audio.SpdifDeviceId) &&
+                            (audio.DefaultMuted || audio.DefaultVolumePercent < 99) &&
+                            (Volume <= 35 || Muted))
+                        {
+                            shouldRestoreSpdifUnity = true;
+                        }
+
+                        // Auto-Optical Recovery Guard: if Sonos is sitting STOPPED off Optical while this host
+                        // owns USB SPDIF and targets Beam, never leave playback silent!
+                        if (AutoReturnToOptical &&
+                            !string.IsNullOrWhiteSpace(Client.Rincon) &&
+                            audio.SpdifConnected &&
+                            (audio.IsBeamSelected || (_link.ActiveRole == "host" && LinkEngine.IsRoutingToSpdif)) &&
+                            !IsTvSource &&
+                            !IsPushActive &&
+                            snap.HasTransport &&
+                            snap.HasMedia &&
+                            (TransportState is "STOPPED" or "NO_MEDIA_PRESENT") &&
+                            (DateTime.UtcNow - _lastAutoOpticalRestoreUtc).TotalSeconds >= 15.0 &&
+                            (DateTime.UtcNow - _lastUserAdjustUtc).TotalSeconds >= 5.0)
+                        {
+                            shouldCheckAutoOptical = true;
                         }
                     }
                     else
@@ -1622,6 +1681,24 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
                 TrayNeedsUpdate?.Invoke();
                 BroadcastSseStatus();
             });
+
+            if (shouldRestoreSpdifUnity)
+            {
+                _ = Task.Run(() => WindowsAudioHelper.SetDeviceUnityVolume(audio.SpdifDeviceId));
+            }
+
+            if (shouldCheckAutoOptical)
+            {
+                bool emptyUri = string.IsNullOrWhiteSpace(snap.CurrentUri);
+                bool activeAudioOnSpdif = emptyUri ||
+                    LinkEngine.IsReceivingActiveAudio ||
+                    WindowsAudioHelper.GetDevicePeakLevel(audio.SpdifDeviceId) > 0.0005f;
+                if (activeAudioOnSpdif)
+                {
+                    _lastAutoOpticalRestoreUtc = DateTime.UtcNow;
+                    _ = _dispatcher.BeginInvoke(ReturnToOpticalTv);
+                }
+            }
         }
         finally
         {
@@ -2003,8 +2080,8 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
                 $"<InstanceID>0</InstanceID><CurrentURI>{uri}</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>").ConfigureAwait(false);
             await SendSoapSafe("/MediaRenderer/AVTransport/Control", "AVTransport", "Play",
                 "<InstanceID>0</InstanceID><Speed>1</Speed>").ConfigureAwait(false);
-            await Task.Delay(250).ConfigureAwait(false);
-            await RefreshAsync().ConfigureAwait(false);
+            await Task.Delay(450).ConfigureAwait(false);
+            await RefreshAsync(fullOverride: true).ConfigureAwait(false);
         });
     }
 
@@ -2086,6 +2163,10 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
             {
                 // Safe auto-unmute when explicitly selecting Headphones (if volume <= 75%) + AudioGuard Bluetooth mic pin
                 WindowsAudioHelper.SetDefaultOutputDevice(targetId, unmuteIfSafe: mode == "headphones", pinNonBtMicIfBt: true);
+                if (mode == "tv")
+                {
+                    WindowsAudioHelper.SetDeviceUnityVolume(targetId);
+                }
                 LinkEngine.NotifyDefaultOutputChanged();
             }
             if (mode == "tv" && Online)
@@ -2097,7 +2178,7 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
                     "<InstanceID>0</InstanceID><Speed>1</Speed>").ConfigureAwait(false);
             }
             await Task.Delay(140).ConfigureAwait(false);
-            await RefreshAsync().ConfigureAwait(false);
+            await RefreshAsync(fullOverride: true).ConfigureAwait(false);
         });
     }
 
@@ -2111,6 +2192,10 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
             bool isSpdif = dev?.IsSpdif == true;
             bool isPhones = dev?.IsHeadphones == true;
             WindowsAudioHelper.SetDefaultOutputDevice(deviceId, unmuteIfSafe: isPhones, pinNonBtMicIfBt: true);
+            if (isSpdif)
+            {
+                WindowsAudioHelper.SetDeviceUnityVolume(deviceId);
+            }
             LinkEngine.NotifyDefaultOutputChanged();
             if (isSpdif && Online)
             {
@@ -2121,15 +2206,23 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
                     "<InstanceID>0</InstanceID><Speed>1</Speed>").ConfigureAwait(false);
             }
             await Task.Delay(140).ConfigureAwait(false);
-            await RefreshAsync().ConfigureAwait(false);
+            await RefreshAsync(fullOverride: true).ConfigureAwait(false);
         });
+    }
+
+    public void SetKeepAlive(bool enabled)
+    {
+        _opticalKeepAliveEnabled = enabled;
+        BeamConfig.Update(c => c.OpticalKeepAlive = enabled);
+        KeepAlive.Reconcile(enabled, PcAudio.SpdifConnected || OpticalKeepAlive.HasSpdifDevice);
+        if (_dispatcher.CheckAccess()) OnPropertyChanged(nameof(KeepAliveRunning));
+        else _ = _dispatcher.BeginInvoke(() => OnPropertyChanged(nameof(KeepAliveRunning)));
+        _ = RefreshAsync();
     }
 
     public void ToggleKeepAlive()
     {
-        KeepAlive.Toggle();
-        OnPropertyChanged(nameof(KeepAliveRunning));
-        _ = RefreshAsync();
+        SetKeepAlive(!KeepAlive.IsRunning);
     }
 
     private async Task SendSoapSafe(string path, string service, string action, string body)

@@ -27,6 +27,9 @@ public sealed class BeamConfigData
     [JsonPropertyName("auto_return_optical")]
     public bool AutoReturnOptical { get; set; } = true;
 
+    [JsonPropertyName("optical_keepalive")]
+    public bool OpticalKeepAlive { get; set; } = true;
+
     [JsonPropertyName("capture_volume_keys")]
     public bool CaptureVolumeKeys { get; set; } = true;
 

@@ -157,11 +157,14 @@ final class SonosUPnPClient: @unchecked Sendable {
     }
 
     static func xmlTag(_ tag: String, in xml: String) -> String? {
-        guard let s = xml.range(of: "<\(tag)>"),
-              let e = xml.range(of: "</\(tag)>", range: s.upperBound..<xml.endIndex) else {
-            return nil
+        if let s = xml.range(of: "<\(tag)>"),
+           let e = xml.range(of: "</\(tag)>", range: s.upperBound..<xml.endIndex) {
+            return String(xml[s.upperBound..<e.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        return String(xml[s.upperBound..<e.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        if xml.contains("<\(tag)/>") || xml.contains("<\(tag) />") {
+            return ""
+        }
+        return nil
     }
 
     static func decodeHTAudioIn(_ code: Int) -> String {
@@ -1049,28 +1052,29 @@ struct EQPreset: Identifiable {
 private final class SonosPollBox: @unchecked Sendable {
     private let lock = NSLock()
     var isOnline = false
-    var room = "beam"
-    var fw = "98.0-82170"
-    var dsp = "0.25.3"
-    var tState = "STOPPED"
-    var htLabel = "Offline"
-    var isTV = false
-    var uri = ""
-    var vol = 0
-    var isMuted = false
-    var bass = 0
-    var treble = 0
-    var height = 0
-    var dialogSync = 0
-    var loudness = false
-    var night = false
-    var speech = false
-    var led = false
-    var btnLock = false
-    var irRep = false
-    var irLed = false
-    var autoplay = false
-    var sleepRem = ""
+    var room: String?
+    var fw: String?
+    var dsp: String?
+    var htCode: Int?
+    var htLabel: String?
+    var tState: String?
+    var isTV: Bool?
+    var uri: String?
+    var vol: Int?
+    var isMuted: Bool?
+    var bass: Int?
+    var treble: Int?
+    var height: Int?
+    var dialogSync: Int?
+    var loudness: Bool?
+    var night: Bool?
+    var speech: Bool?
+    var led: Bool?
+    var btnLock: Bool?
+    var irRep: Bool?
+    var irLed: Bool?
+    var autoplay: Bool?
+    var sleepRem: String?
 
     func update(_ body: (SonosPollBox) -> Void) {
         lock.lock()
@@ -1151,6 +1155,8 @@ final class BeamViewModel: ObservableObject {
     private var idlePollTick: Int = 0
     private var lastAutoDiscover: Date = .distantPast
     private var lastUserAdjust: Date = .distantPast
+    private var lastAutoOpticalRestore: Date = .distantPast
+    private var wakeObserver: NSObjectProtocol?
     private var isDiscovering: Bool = false
     private var wasHeadphonesSelected: Bool = false
     private var autoPulledHeadphones: Bool = false
@@ -1431,6 +1437,17 @@ final class BeamViewModel: ObservableObject {
             Task { @MainActor in self?.refresh() }
         }
 
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.linkEngine.notifyDefaultOutputChanged()
+                self?.refresh(full: true)
+            }
+        }
+
         refresh(full: true)
         // Adaptive polling: 5s full refresh only while popover is open; lightweight check every 25s when closed
         pollTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
@@ -1468,6 +1485,10 @@ final class BeamViewModel: ObservableObject {
     }
 
     func shutdown() {
+        if let obs = wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            wakeObserver = nil
+        }
         pollTimer?.invalidate()
         meterTimer?.invalidate()
         pushReturnWatcher?.invalidate()
@@ -1613,15 +1634,16 @@ final class BeamViewModel: ObservableObject {
 
     func refresh(full: Bool = true) {
         let currentClient = self.client
+        let wasTVSource = self.isTVSource
         DispatchQueue.global(qos: .userInitiated).async {
             let mac = MacAudioHelper.inspect()
             let box = SonosPollBox()
 
             if let zp = try? currentClient.get(path: "/status/zp") {
                 box.isOnline = true
-                box.room = SonosUPnPClient.xmlTag("ZoneName", in: zp) ?? box.room
-                box.fw = SonosUPnPClient.xmlTag("SoftwareVersion", in: zp) ?? box.fw
-                box.dsp = SonosUPnPClient.xmlTag("DspVersion", in: zp) ?? box.dsp
+                if let r = SonosUPnPClient.xmlTag("ZoneName", in: zp), !r.isEmpty { box.room = r }
+                if let f = SonosUPnPClient.xmlTag("SoftwareVersion", in: zp), !f.isEmpty { box.fw = f }
+                if let d = SonosUPnPClient.xmlTag("DspVersion", in: zp), !d.isEmpty { box.dsp = d }
                 if let uid = SonosUPnPClient.xmlTag("LocalUID", in: zp), !uid.isEmpty {
                     if currentClient.rincon != uid {
                         currentClient.rincon = uid
@@ -1631,16 +1653,22 @@ final class BeamViewModel: ObservableObject {
                     }
                 }
                 if let htStr = SonosUPnPClient.xmlTag("HTAudioInCode", in: zp), let htCode = Int(htStr) {
+                    box.htCode = htCode
                     box.htLabel = SonosUPnPClient.decodeHTAudioIn(htCode)
                 }
 
-                // Execute SOAP queries in parallel (drops full-poll latency from ~350 ms to <40 ms)
+                // Execute SOAP queries with bounded 6-way concurrency so Sonos never drops connections
                 let q = DispatchQueue.global(qos: .userInitiated)
+                let gate = DispatchSemaphore(value: 6)
                 let group = DispatchGroup()
                 func query(_ work: @escaping () -> Void) {
                     group.enter()
                     q.async {
-                        defer { group.leave() }
+                        gate.wait()
+                        defer {
+                            gate.signal()
+                            group.leave()
+                        }
                         work()
                     }
                 }
@@ -1652,12 +1680,13 @@ final class BeamViewModel: ObservableObject {
                     }
                 }
                 query {
-                    if let m = try? currentClient.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "GetMute", body: "<InstanceID>0</InstanceID><Channel>Master</Channel>") {
-                        let mutedVal = SonosUPnPClient.xmlTag("CurrentMute", in: m) == "1"
-                        box.update { $0.isMuted = mutedVal }
+                    if let m = try? currentClient.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "GetMute", body: "<InstanceID>0</InstanceID><Channel>Master</Channel>"),
+                       let mStr = SonosUPnPClient.xmlTag("CurrentMute", in: m) {
+                        box.update { $0.isMuted = (mStr == "1") }
                     }
                 }
-                if full {
+                let needTransport = full || !wasTVSource || box.htCode == 21 || box.htCode == 0
+                if needTransport {
                     query {
                         if let ti = try? currentClient.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "GetTransportInfo", body: "<InstanceID>0</InstanceID>"),
                            let st = SonosUPnPClient.xmlTag("CurrentTransportState", in: ti) {
@@ -1665,17 +1694,19 @@ final class BeamViewModel: ObservableObject {
                         }
                     }
                     query {
-                        if let mi = try? currentClient.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "GetMediaInfo", body: "<InstanceID>0</InstanceID>") {
-                            let curUri = SonosUPnPClient.xmlTag("CurrentURI", in: mi) ?? ""
+                        if let mi = try? currentClient.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "GetMediaInfo", body: "<InstanceID>0</InstanceID>"),
+                           let curUri = SonosUPnPClient.xmlTag("CurrentURI", in: mi) {
                             box.update {
                                 $0.uri = curUri
                                 $0.isTV = curUri.hasPrefix("x-sonos-htastream:")
                             }
                         }
                     }
+                }
+                if full {
                     query {
-                        if let sl = try? currentClient.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "GetRemainingSleepTimerDuration", body: "<InstanceID>0</InstanceID>") {
-                            let rem = SonosUPnPClient.xmlTag("RemainingSleepTimerDuration", in: sl) ?? ""
+                        if let sl = try? currentClient.soap(path: "/MediaRenderer/AVTransport/Control", service: "AVTransport", action: "GetRemainingSleepTimerDuration", body: "<InstanceID>0</InstanceID>"),
+                           let rem = SonosUPnPClient.xmlTag("RemainingSleepTimerDuration", in: sl) {
                             box.update { $0.sleepRem = rem }
                         }
                     }
@@ -1692,9 +1723,9 @@ final class BeamViewModel: ObservableObject {
                         }
                     }
                     query {
-                        if let lx = try? currentClient.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "GetLoudness", body: "<InstanceID>0</InstanceID><Channel>Master</Channel>") {
-                            let v = SonosUPnPClient.xmlTag("CurrentLoudness", in: lx) == "1"
-                            box.update { $0.loudness = v }
+                        if let lx = try? currentClient.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "GetLoudness", body: "<InstanceID>0</InstanceID><Channel>Master</Channel>"),
+                           let lv = SonosUPnPClient.xmlTag("CurrentLoudness", in: lx) {
+                            box.update { $0.loudness = (lv == "1") }
                         }
                     }
                     query {
@@ -1704,15 +1735,15 @@ final class BeamViewModel: ObservableObject {
                         }
                     }
                     query {
-                        if let eq = try? currentClient.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "GetEQ", body: "<InstanceID>0</InstanceID><EQType>NightMode</EQType>") {
-                            let v = SonosUPnPClient.xmlTag("CurrentValue", in: eq) == "1"
-                            box.update { $0.night = v }
+                        if let eq = try? currentClient.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "GetEQ", body: "<InstanceID>0</InstanceID><EQType>NightMode</EQType>"),
+                           let ev = SonosUPnPClient.xmlTag("CurrentValue", in: eq) {
+                            box.update { $0.night = (ev == "1") }
                         }
                     }
                     query {
-                        if let eq = try? currentClient.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "GetEQ", body: "<InstanceID>0</InstanceID><EQType>DialogLevel</EQType>") {
-                            let v = SonosUPnPClient.xmlTag("CurrentValue", in: eq) == "1"
-                            box.update { $0.speech = v }
+                        if let eq = try? currentClient.soap(path: "/MediaRenderer/RenderingControl/Control", service: "RenderingControl", action: "GetEQ", body: "<InstanceID>0</InstanceID><EQType>DialogLevel</EQType>"),
+                           let ev = SonosUPnPClient.xmlTag("CurrentValue", in: eq) {
+                            box.update { $0.speech = (ev == "1") }
                         }
                     }
                     query {
@@ -1722,33 +1753,33 @@ final class BeamViewModel: ObservableObject {
                         }
                     }
                     query {
-                        if let ld = try? currentClient.soap(path: "/DeviceProperties/Control", service: "DeviceProperties", action: "GetLEDState") {
-                            let v = SonosUPnPClient.xmlTag("CurrentLEDState", in: ld) == "On"
-                            box.update { $0.led = v }
+                        if let ld = try? currentClient.soap(path: "/DeviceProperties/Control", service: "DeviceProperties", action: "GetLEDState"),
+                           let lv = SonosUPnPClient.xmlTag("CurrentLEDState", in: ld) {
+                            box.update { $0.led = (lv == "On") }
                         }
                     }
                     query {
-                        if let bl = try? currentClient.soap(path: "/DeviceProperties/Control", service: "DeviceProperties", action: "GetButtonLockState") {
-                            let v = SonosUPnPClient.xmlTag("CurrentButtonLockState", in: bl) == "On"
-                            box.update { $0.btnLock = v }
+                        if let bl = try? currentClient.soap(path: "/DeviceProperties/Control", service: "DeviceProperties", action: "GetButtonLockState"),
+                           let bv = SonosUPnPClient.xmlTag("CurrentButtonLockState", in: bl) {
+                            box.update { $0.btnLock = (bv == "On") }
                         }
                     }
                     query {
-                        if let ap = try? currentClient.soap(path: "/DeviceProperties/Control", service: "DeviceProperties", action: "GetAutoplayRoomUUID", body: "<Source>TV</Source>") {
-                            let v = !(SonosUPnPClient.xmlTag("RoomUUID", in: ap) ?? "").isEmpty
-                            box.update { $0.autoplay = v }
+                        if let ap = try? currentClient.soap(path: "/DeviceProperties/Control", service: "DeviceProperties", action: "GetAutoplayRoomUUID", body: "<Source>TV</Source>"),
+                           let uuid = SonosUPnPClient.xmlTag("RoomUUID", in: ap) {
+                            box.update { $0.autoplay = !uuid.isEmpty }
                         }
                     }
                     query {
-                        if let ir = try? currentClient.soap(path: "/HTControl/Control", service: "HTControl", action: "GetIRRepeaterState") {
-                            let v = SonosUPnPClient.xmlTag("CurrentIRRepeaterState", in: ir) == "On"
-                            box.update { $0.irRep = v }
+                        if let ir = try? currentClient.soap(path: "/HTControl/Control", service: "HTControl", action: "GetIRRepeaterState"),
+                           let iv = SonosUPnPClient.xmlTag("CurrentIRRepeaterState", in: ir) {
+                            box.update { $0.irRep = (iv == "On") }
                         }
                     }
                     query {
-                        if let il = try? currentClient.soap(path: "/HTControl/Control", service: "HTControl", action: "GetLEDFeedbackState") {
-                            let v = SonosUPnPClient.xmlTag("LEDFeedbackState", in: il) == "On"
-                            box.update { $0.irLed = v }
+                        if let il = try? currentClient.soap(path: "/HTControl/Control", service: "HTControl", action: "GetLEDFeedbackState"),
+                           let iv = SonosUPnPClient.xmlTag("LEDFeedbackState", in: il) {
+                            box.update { $0.irLed = (iv == "On") }
                         }
                     }
                 }
@@ -1772,40 +1803,57 @@ final class BeamViewModel: ObservableObject {
                 }
                 if self.online != box.isOnline { self.online = box.isOnline }
                 if box.isOnline {
-                    if !self.isRenaming && self.roomName != box.room {
-                        self.roomName = box.room
+                    if let r = box.room, !self.isRenaming && self.roomName != r {
+                        self.roomName = r
                         MacAudioHelper.updateConfig { cfg in
-                            if (cfg["beam_room"] as? String) != box.room { cfg["beam_room"] = box.room }
+                            if (cfg["beam_room"] as? String) != r { cfg["beam_room"] = r }
                         }
                     }
-                    if self.firmware != box.fw { self.firmware = box.fw }
-                    if self.dspVersion != box.dsp { self.dspVersion = box.dsp }
-                    if self.audioInLabel != box.htLabel { self.audioInLabel = box.htLabel }
+                    if let f = box.fw, self.firmware != f { self.firmware = f }
+                    if let d = box.dsp, self.dspVersion != d { self.dspVersion = d }
+                    if let hl = box.htLabel, self.audioInLabel != hl { self.audioInLabel = hl }
                     if !recentlyAdjusted {
-                        if self.volume != Double(box.vol) { self.volume = Double(box.vol) }
-                        if self.muted != box.isMuted { self.muted = box.isMuted }
+                        if let v = box.vol, self.volume != Double(v) { self.volume = Double(v) }
+                        if let m = box.isMuted, self.muted != m { self.muted = m }
                     }
-                    if full {
-                        if self.transportState != box.tState { self.transportState = box.tState }
-                        if self.isTVSource != box.isTV { self.isTVSource = box.isTV }
-                        if self.currentURI != box.uri { self.currentURI = box.uri }
-                        let pushAct = (!box.isTV && box.uri.contains(":18420/"))
+                    if let ts = box.tState, self.transportState != ts { self.transportState = ts }
+                    if let tv = box.isTV, let u = box.uri {
+                        if self.isTVSource != tv { self.isTVSource = tv }
+                        if self.currentURI != u { self.currentURI = u }
+                        let pushAct = (!tv && u.contains(":18420/"))
                         if self.isPushActive != pushAct { self.isPushActive = pushAct }
-                        if !recentlyAdjusted {
-                            if self.bass != Double(box.bass) { self.bass = Double(box.bass) }
-                            if self.treble != Double(box.treble) { self.treble = Double(box.treble) }
-                            if self.heightLevel != Double(box.height) { self.heightLevel = Double(box.height) }
-                            if self.dialogSync != box.dialogSync { self.dialogSync = box.dialogSync }
-                            if self.loudness != box.loudness { self.loudness = box.loudness }
-                            if self.nightMode != box.night { self.nightMode = box.night }
-                            if self.speechEnhancement != box.speech { self.speechEnhancement = box.speech }
-                            if self.ledOn != box.led { self.ledOn = box.led }
-                            if self.buttonsLocked != box.btnLock { self.buttonsLocked = box.btnLock }
-                            if self.irRepeaterOn != box.irRep { self.irRepeaterOn = box.irRep }
-                            if self.irLedFeedbackOn != box.irLed { self.irLedFeedbackOn = box.irLed }
-                            if self.tvAutoplay != box.autoplay { self.tvAutoplay = box.autoplay }
-                            if self.sleepTimer != box.sleepRem { self.sleepTimer = box.sleepRem }
-                        }
+                    }
+                    if full && !recentlyAdjusted {
+                        if let b = box.bass, self.bass != Double(b) { self.bass = Double(b) }
+                        if let tr = box.treble, self.treble != Double(tr) { self.treble = Double(tr) }
+                        if let h = box.height, self.heightLevel != Double(h) { self.heightLevel = Double(h) }
+                        if let ds = box.dialogSync, self.dialogSync != ds { self.dialogSync = ds }
+                        if let lo = box.loudness, self.loudness != lo { self.loudness = lo }
+                        if let ni = box.night, self.nightMode != ni { self.nightMode = ni }
+                        if let sp = box.speech, self.speechEnhancement != sp { self.speechEnhancement = sp }
+                        if let ld = box.led, self.ledOn != ld { self.ledOn = ld }
+                        if let bl = box.btnLock, self.buttonsLocked != bl { self.buttonsLocked = bl }
+                        if let ir = box.irRep, self.irRepeaterOn != ir { self.irRepeaterOn = ir }
+                        if let il = box.irLed, self.irLedFeedbackOn != il { self.irLedFeedbackOn = il }
+                        if let ap = box.autoplay, self.tvAutoplay != ap { self.tvAutoplay = ap }
+                        if let sl = box.sleepRem, self.sleepTimer != sl { self.sleepTimer = sl }
+                    }
+
+                    // Auto-Optical Recovery Guard (only when THIS Mac owns USB SPDIF and targets Beam)
+                    if self.autoReturnToOptical &&
+                       !self.client.rincon.isEmpty &&
+                       mac.spdifConnected &&
+                       (mac.isBeamSelected || (self.link.activeRole == .host && self.linkEngine.isRoutingToSpdif)) &&
+                       !self.isTVSource &&
+                       !self.isPushActive &&
+                       box.tState != nil &&
+                       box.uri != nil &&
+                       (self.transportState == "STOPPED" || self.transportState == "NO_MEDIA_PRESENT") &&
+                       self.currentURI.isEmpty &&
+                       Date().timeIntervalSince(self.lastAutoOpticalRestore) >= 15.0 &&
+                       Date().timeIntervalSince(self.lastUserAdjust) >= 5.0 {
+                        self.lastAutoOpticalRestore = Date()
+                        self.returnToOpticalTV()
                     }
                 } else {
                     if self.audioInLabel != "Offline" { self.audioInLabel = "Offline" }

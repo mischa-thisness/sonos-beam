@@ -563,8 +563,8 @@ public sealed class BeamAgentServer
                 target = "beam",
                 room = snap.RoomName,
                 ip = _vm.Client.Ip,
-                volume = snap.Volume,
-                muted = snap.Muted,
+                volume = snap.HasVolume ? snap.Volume : (int)Math.Round(_vm.Volume),
+                muted = snap.HasMuted ? snap.Muted : _vm.Muted,
                 agent_max_volume = Math.Clamp(BeamConfig.Load().AgentMaxVolume, 10, 100)
             });
         }
@@ -575,7 +575,7 @@ public sealed class BeamAgentServer
             if (action == "toggle_mute")
             {
                 var snap = await _vm.Client.PollSnapshotAsync(full: false).ConfigureAwait(false);
-                nextMute = !snap.Muted;
+                nextMute = !(snap.HasMuted ? snap.Muted : _vm.Muted);
             }
             else
             {
@@ -597,7 +597,8 @@ public sealed class BeamAgentServer
             if (action == "step")
             {
                 var curSnap = await _vm.Client.PollSnapshotAsync(full: false).ConfigureAwait(false);
-                desired = Math.Clamp(curSnap.Volume + rawVal.Value, 0, 100);
+                int baseVol = curSnap.HasVolume ? curSnap.Volume : (int)Math.Round(_vm.Volume);
+                desired = Math.Clamp(baseVol + rawVal.Value, 0, 100);
             }
             else
             {
@@ -753,12 +754,12 @@ public sealed class BeamAgentServer
         var ka = GetString(args, "keepalive")?.ToLowerInvariant();
         if (ka == "on")
         {
-            _vm.KeepAlive.Start();
+            _vm.SetKeepAlive(true);
             applied["keepalive"] = true;
         }
         else if (ka == "off")
         {
-            _vm.KeepAlive.Stop();
+            _vm.SetKeepAlive(false);
             applied["keepalive"] = false;
         }
 
@@ -1035,7 +1036,8 @@ public sealed class BeamAgentServer
                 int cap = vol ?? Math.Min(18, Math.Clamp(BeamConfig.Load().AgentMaxVolume, 10, 100));
                 await ExecuteEqAndDspAsync(new JsonObject { ["preset"] = "night" }).ConfigureAwait(false);
                 var snap = await _vm.Client.PollSnapshotAsync(full: false).ConfigureAwait(false);
-                if (snap.Online && (vol != null || snap.Volume > cap))
+                int curVol = snap.HasVolume ? snap.Volume : (int)Math.Round(_vm.Volume);
+                if (snap.Online && (vol != null || curVol > cap))
                 {
                     await ExecuteVolumeAsync(new JsonObject { ["target"] = "beam", ["action"] = "ramp", ["value"] = cap, ["force"] = force }).ConfigureAwait(false);
                 }
@@ -1109,24 +1111,24 @@ public sealed class BeamAgentServer
                 rincon = liveSnap?.Rincon ?? _vm.Client.Rincon,
                 room = liveSnap?.RoomName ?? _vm.RoomName,
                 firmware = liveSnap?.Firmware ?? _vm.Firmware,
-                audio_in = liveSnap?.AudioInLabel ?? _vm.AudioInLabel,
-                transport = liveSnap?.TransportState ?? _vm.TransportState,
-                is_tv_source = liveSnap?.IsTvSource ?? _vm.IsTvSource,
-                volume = liveSnap?.Volume ?? (int)Math.Round(_vm.Volume),
-                muted = liveSnap?.Muted ?? _vm.Muted,
-                bass = liveSnap?.Bass ?? (int)Math.Round(_vm.Bass),
-                treble = liveSnap?.Treble ?? (int)Math.Round(_vm.Treble),
-                height = liveSnap?.HeightLevel ?? (int)Math.Round(_vm.HeightLevel),
-                dialog_sync = liveSnap?.DialogSync ?? _vm.DialogSync,
-                loudness = liveSnap?.Loudness ?? _vm.Loudness,
-                night_mode = liveSnap?.NightMode ?? _vm.NightMode,
-                speech_enhancement = liveSnap?.SpeechEnhancement ?? _vm.SpeechEnhancement,
-                led_on = liveSnap?.LedOn ?? _vm.LedOn,
-                buttons_locked = liveSnap?.ButtonsLocked ?? _vm.ButtonsLocked,
-                ir_repeater = liveSnap?.IrRepeaterOn ?? _vm.IrRepeaterOn,
-                ir_led_feedback = liveSnap?.IrLedFeedbackOn ?? _vm.IrLedFeedbackOn,
-                tv_autoplay = liveSnap?.TvAutoplay ?? _vm.TvAutoplay,
-                sleep_timer = liveSnap?.SleepTimer ?? _vm.SleepTimer
+                audio_in = liveSnap?.HtAudioInCode.HasValue == true ? liveSnap.AudioInLabel : _vm.AudioInLabel,
+                transport = liveSnap?.HasTransport == true ? liveSnap.TransportState : _vm.TransportState,
+                is_tv_source = liveSnap?.HasMedia == true ? liveSnap.IsTvSource : _vm.IsTvSource,
+                volume = liveSnap?.HasVolume == true ? liveSnap.Volume : (int)Math.Round(_vm.Volume),
+                muted = liveSnap?.HasMuted == true ? liveSnap.Muted : _vm.Muted,
+                bass = liveSnap?.HasBass == true ? liveSnap.Bass : (int)Math.Round(_vm.Bass),
+                treble = liveSnap?.HasTreble == true ? liveSnap.Treble : (int)Math.Round(_vm.Treble),
+                height = liveSnap?.HasHeightLevel == true ? liveSnap.HeightLevel : (int)Math.Round(_vm.HeightLevel),
+                dialog_sync = liveSnap?.HasDialogSync == true ? liveSnap.DialogSync : _vm.DialogSync,
+                loudness = liveSnap?.HasLoudness == true ? liveSnap.Loudness : _vm.Loudness,
+                night_mode = liveSnap?.HasNightMode == true ? liveSnap.NightMode : _vm.NightMode,
+                speech_enhancement = liveSnap?.HasSpeechEnhancement == true ? liveSnap.SpeechEnhancement : _vm.SpeechEnhancement,
+                led_on = liveSnap?.HasLedOn == true ? liveSnap.LedOn : _vm.LedOn,
+                buttons_locked = liveSnap?.HasButtonsLocked == true ? liveSnap.ButtonsLocked : _vm.ButtonsLocked,
+                ir_repeater = liveSnap?.HasIrRepeaterOn == true ? liveSnap.IrRepeaterOn : _vm.IrRepeaterOn,
+                ir_led_feedback = liveSnap?.HasIrLedFeedbackOn == true ? liveSnap.IrLedFeedbackOn : _vm.IrLedFeedbackOn,
+                tv_autoplay = liveSnap?.HasTvAutoplay == true ? liveSnap.TvAutoplay : _vm.TvAutoplay,
+                sleep_timer = liveSnap?.HasSleepTimer == true ? liveSnap.SleepTimer : _vm.SleepTimer
             },
             host_audio = new
             {

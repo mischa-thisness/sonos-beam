@@ -1,6 +1,7 @@
 using System.IO;
 using System.Net.Sockets;
 using System.Text;
+using System.Text.Json.Serialization;
 
 namespace BeamWin.Services;
 
@@ -24,6 +25,7 @@ public sealed class BeamStateSnapshot
     public string Rincon { get; set; } = "";
     public string TransportState { get; set; } = "STOPPED";
     public string AudioInLabel { get; set; } = "Offline";
+    public int? HtAudioInCode { get; set; }
     public bool IsTvSource { get; set; }
     public string CurrentUri { get; set; } = "";
     public int Volume { get; set; }
@@ -42,6 +44,25 @@ public sealed class BeamStateSnapshot
     public bool TvAutoplay { get; set; }
     public string SleepTimer { get; set; } = "";
     public bool IsFullPoll { get; set; } = true;
+
+    // Explicit presence flags so a timed-out/failed SOAP call never overwrites live state with 0/false
+    [JsonIgnore] public bool HasVolume { get; set; }
+    [JsonIgnore] public bool HasMuted { get; set; }
+    [JsonIgnore] public bool HasTransport { get; set; }
+    [JsonIgnore] public bool HasMedia { get; set; }
+    [JsonIgnore] public bool HasSleepTimer { get; set; }
+    [JsonIgnore] public bool HasBass { get; set; }
+    [JsonIgnore] public bool HasTreble { get; set; }
+    [JsonIgnore] public bool HasLoudness { get; set; }
+    [JsonIgnore] public bool HasDialogSync { get; set; }
+    [JsonIgnore] public bool HasNightMode { get; set; }
+    [JsonIgnore] public bool HasSpeechEnhancement { get; set; }
+    [JsonIgnore] public bool HasHeightLevel { get; set; }
+    [JsonIgnore] public bool HasLedOn { get; set; }
+    [JsonIgnore] public bool HasButtonsLocked { get; set; }
+    [JsonIgnore] public bool HasTvAutoplay { get; set; }
+    [JsonIgnore] public bool HasIrRepeaterOn { get; set; }
+    [JsonIgnore] public bool HasIrLedFeedbackOn { get; set; }
 }
 
 public sealed class SonosUpnpClient
@@ -200,13 +221,13 @@ public sealed class SonosUpnpClient
             ct);
     }
 
-    public async Task<BeamStateSnapshot> PollSnapshotAsync(bool full = true, CancellationToken ct = default)
+    public async Task<BeamStateSnapshot> PollSnapshotAsync(bool full = true, bool includeTransport = false, CancellationToken ct = default)
     {
         var snap = new BeamStateSnapshot { Rincon = Rincon, IsFullPoll = full };
         string zp;
         try
         {
-            zp = await GetAsync("/status/zp", 1500, ct).ConfigureAwait(false);
+            zp = await GetAsync("/status/zp", 1800, ct).ConfigureAwait(false);
             if (string.IsNullOrWhiteSpace(zp) || !zp.Contains("<ZPSupportInfo", StringComparison.OrdinalIgnoreCase))
             {
                 return snap;
@@ -229,27 +250,65 @@ public sealed class SonosUpnpClient
         }
         if (int.TryParse(XmlTag("HTAudioInCode", zp), out var htCode))
         {
+            snap.HtAudioInCode = htCode;
             snap.AudioInLabel = DecodeHtAudioIn(htCode);
         }
 
+        // Bound concurrency to 6 in-flight sockets so Sonos's embedded HTTP server never drops requests under burst
+        using var gate = new SemaphoreSlim(6, 6);
         async Task<string?> TrySoap(string path, string svc, string act, string body = "")
         {
-            try { return await SoapAsync(path, svc, act, body, 1800, ct).ConfigureAwait(false); }
+            await gate.WaitAsync(ct).ConfigureAwait(false);
+            try { return await SoapAsync(path, svc, act, body, 2200, ct).ConfigureAwait(false); }
             catch { return null; }
+            finally { gate.Release(); }
         }
 
         var tVol = TrySoap("/MediaRenderer/RenderingControl/Control", "RenderingControl", "GetVolume", "<InstanceID>0</InstanceID><Channel>Master</Channel>");
         var tMut = TrySoap("/MediaRenderer/RenderingControl/Control", "RenderingControl", "GetMute", "<InstanceID>0</InstanceID><Channel>Master</Channel>");
 
+        // Even on lightweight background polls, inspect AVTransport whenever Sonos reports Other Source (21)
+        // or No Signal (0) or was previously off Optical so closed-flyout apps stay accurate and auto-recover.
+        bool needTransport = full || includeTransport || snap.HtAudioInCode is 0 or 21;
+
         if (!full)
         {
-            await Task.WhenAll(tVol, tMut).ConfigureAwait(false);
-            if (tVol.Result != null && int.TryParse(XmlTag("CurrentVolume", tVol.Result), out var lv)) snap.Volume = lv;
-            if (tMut.Result != null) snap.Muted = XmlTag("CurrentMute", tMut.Result) == "1";
+            if (needTransport)
+            {
+                var tTiLite = TrySoap("/MediaRenderer/AVTransport/Control", "AVTransport", "GetTransportInfo", "<InstanceID>0</InstanceID>");
+                var tMiLite = TrySoap("/MediaRenderer/AVTransport/Control", "AVTransport", "GetMediaInfo", "<InstanceID>0</InstanceID>");
+                await Task.WhenAll(tVol, tMut, tTiLite, tMiLite).ConfigureAwait(false);
+                if (tTiLite.Result != null && XmlTag("CurrentTransportState", tTiLite.Result) is string stLite)
+                {
+                    snap.TransportState = stLite;
+                    snap.HasTransport = true;
+                }
+                if (tMiLite.Result != null && XmlTag("CurrentURI", tMiLite.Result) is string uriLite)
+                {
+                    snap.CurrentUri = uriLite;
+                    snap.IsTvSource = uriLite.StartsWith("x-sonos-htastream:", StringComparison.OrdinalIgnoreCase);
+                    snap.HasMedia = true;
+                }
+            }
+            else
+            {
+                await Task.WhenAll(tVol, tMut).ConfigureAwait(false);
+            }
+
+            if (tVol.Result != null && int.TryParse(XmlTag("CurrentVolume", tVol.Result), out var lv))
+            {
+                snap.Volume = lv;
+                snap.HasVolume = true;
+            }
+            if (tMut.Result != null && XmlTag("CurrentMute", tMut.Result) is string lm)
+            {
+                snap.Muted = lm == "1";
+                snap.HasMuted = true;
+            }
             return snap;
         }
 
-        // Run all secondary SOAP reads in parallel for snappy <40ms full refresh
+        // Run secondary SOAP reads with bounded concurrency (6-way) for snappy, drop-free full refresh
         var tTi = TrySoap("/MediaRenderer/AVTransport/Control", "AVTransport", "GetTransportInfo", "<InstanceID>0</InstanceID>");
         var tMi = TrySoap("/MediaRenderer/AVTransport/Control", "AVTransport", "GetMediaInfo", "<InstanceID>0</InstanceID>");
         var tSl = TrySoap("/MediaRenderer/AVTransport/Control", "AVTransport", "GetRemainingSleepTimerDuration", "<InstanceID>0</InstanceID>");
@@ -269,27 +328,28 @@ public sealed class SonosUpnpClient
         await Task.WhenAll(tTi, tMi, tSl, tVol, tMut, tBas, tTrb, tLou, tDel, tNgt, tSpc, tHgt, tLed, tBtn, tAut, tIrr, tIrl)
             .ConfigureAwait(false);
 
-        if (tTi.Result != null) snap.TransportState = XmlTag("CurrentTransportState", tTi.Result) ?? snap.TransportState;
-        if (tMi.Result != null)
+        if (tTi.Result != null && XmlTag("CurrentTransportState", tTi.Result) is string ts) { snap.TransportState = ts; snap.HasTransport = true; }
+        if (tMi.Result != null && XmlTag("CurrentURI", tMi.Result) is string curUri)
         {
-            snap.CurrentUri = XmlTag("CurrentURI", tMi.Result) ?? "";
-            snap.IsTvSource = snap.CurrentUri.StartsWith("x-sonos-htastream:", StringComparison.OrdinalIgnoreCase);
+            snap.CurrentUri = curUri;
+            snap.IsTvSource = curUri.StartsWith("x-sonos-htastream:", StringComparison.OrdinalIgnoreCase);
+            snap.HasMedia = true;
         }
-        if (tSl.Result != null) snap.SleepTimer = XmlTag("RemainingSleepTimerDuration", tSl.Result) ?? "";
-        if (tVol.Result != null && int.TryParse(XmlTag("CurrentVolume", tVol.Result), out var v)) snap.Volume = v;
-        if (tMut.Result != null) snap.Muted = XmlTag("CurrentMute", tMut.Result) == "1";
-        if (tBas.Result != null && int.TryParse(XmlTag("CurrentBass", tBas.Result), out var b)) snap.Bass = b;
-        if (tTrb.Result != null && int.TryParse(XmlTag("CurrentTreble", tTrb.Result), out var tr)) snap.Treble = tr;
-        if (tLou.Result != null) snap.Loudness = XmlTag("CurrentLoudness", tLou.Result) == "1";
-        if (tDel.Result != null && int.TryParse(XmlTag("CurrentValue", tDel.Result), out var dl)) snap.DialogSync = dl;
-        if (tNgt.Result != null) snap.NightMode = XmlTag("CurrentValue", tNgt.Result) == "1";
-        if (tSpc.Result != null) snap.SpeechEnhancement = XmlTag("CurrentValue", tSpc.Result) == "1";
-        if (tHgt.Result != null && int.TryParse(XmlTag("CurrentValue", tHgt.Result), out var h)) snap.HeightLevel = h;
-        if (tLed.Result != null) snap.LedOn = XmlTag("CurrentLEDState", tLed.Result) == "On";
-        if (tBtn.Result != null) snap.ButtonsLocked = XmlTag("CurrentButtonLockState", tBtn.Result) == "On";
-        if (tAut.Result != null) snap.TvAutoplay = !string.IsNullOrWhiteSpace(XmlTag("RoomUUID", tAut.Result));
-        if (tIrr.Result != null) snap.IrRepeaterOn = XmlTag("CurrentIRRepeaterState", tIrr.Result) == "On";
-        if (tIrl.Result != null) snap.IrLedFeedbackOn = XmlTag("LEDFeedbackState", tIrl.Result) == "On";
+        if (tSl.Result != null && XmlTag("RemainingSleepTimerDuration", tSl.Result) is string sl) { snap.SleepTimer = sl; snap.HasSleepTimer = true; }
+        if (tVol.Result != null && int.TryParse(XmlTag("CurrentVolume", tVol.Result), out var v)) { snap.Volume = v; snap.HasVolume = true; }
+        if (tMut.Result != null && XmlTag("CurrentMute", tMut.Result) is string mVal) { snap.Muted = mVal == "1"; snap.HasMuted = true; }
+        if (tBas.Result != null && int.TryParse(XmlTag("CurrentBass", tBas.Result), out var b)) { snap.Bass = b; snap.HasBass = true; }
+        if (tTrb.Result != null && int.TryParse(XmlTag("CurrentTreble", tTrb.Result), out var tr)) { snap.Treble = tr; snap.HasTreble = true; }
+        if (tLou.Result != null && XmlTag("CurrentLoudness", tLou.Result) is string lou) { snap.Loudness = lou == "1"; snap.HasLoudness = true; }
+        if (tDel.Result != null && int.TryParse(XmlTag("CurrentValue", tDel.Result), out var dl)) { snap.DialogSync = dl; snap.HasDialogSync = true; }
+        if (tNgt.Result != null && XmlTag("CurrentValue", tNgt.Result) is string ngt) { snap.NightMode = ngt == "1"; snap.HasNightMode = true; }
+        if (tSpc.Result != null && XmlTag("CurrentValue", tSpc.Result) is string spc) { snap.SpeechEnhancement = spc == "1"; snap.HasSpeechEnhancement = true; }
+        if (tHgt.Result != null && int.TryParse(XmlTag("CurrentValue", tHgt.Result), out var h)) { snap.HeightLevel = h; snap.HasHeightLevel = true; }
+        if (tLed.Result != null && XmlTag("CurrentLEDState", tLed.Result) is string led) { snap.LedOn = led == "On"; snap.HasLedOn = true; }
+        if (tBtn.Result != null && XmlTag("CurrentButtonLockState", tBtn.Result) is string btn) { snap.ButtonsLocked = btn == "On"; snap.HasButtonsLocked = true; }
+        if (tAut.Result != null && XmlTag("RoomUUID", tAut.Result) is string aut) { snap.TvAutoplay = !string.IsNullOrWhiteSpace(aut); snap.HasTvAutoplay = true; }
+        if (tIrr.Result != null && XmlTag("CurrentIRRepeaterState", tIrr.Result) is string irr) { snap.IrRepeaterOn = irr == "On"; snap.HasIrRepeaterOn = true; }
+        if (tIrl.Result != null && XmlTag("LEDFeedbackState", tIrl.Result) is string irl) { snap.IrLedFeedbackOn = irl == "On"; snap.HasIrLedFeedbackOn = true; }
 
         return snap;
     }
@@ -305,7 +365,12 @@ public sealed class SonosUpnpClient
         var open = $"<{tag}>";
         var close = $"</{tag}>";
         var s = xml.IndexOf(open, StringComparison.Ordinal);
-        if (s < 0) return null;
+        if (s < 0)
+        {
+            if (xml.Contains($"<{tag}/>", StringComparison.Ordinal) || xml.Contains($"<{tag} />", StringComparison.Ordinal))
+                return "";
+            return null;
+        }
         s += open.Length;
         var e = xml.IndexOf(close, s, StringComparison.Ordinal);
         if (e < 0) return null;

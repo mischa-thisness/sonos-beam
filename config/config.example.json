@@ -5,6 +5,7 @@
   "beam_model": "Sonos Beam",
   "auto_mute_on_sleep": true,
   "auto_return_optical": true,
+  "optical_keepalive": true,
   "capture_volume_keys": true,
   "link_mode": "auto",
   "link_host_output": "follow",

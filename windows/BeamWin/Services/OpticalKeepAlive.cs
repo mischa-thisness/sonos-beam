@@ -10,10 +10,17 @@ public sealed class OpticalKeepAlive : IDisposable
 {
     private const uint WHDR_DONE = 0x00000001;
 
+    private readonly object _lock = new();
     private CancellationTokenSource? _cts;
     private Thread? _worker;
 
-    public bool IsRunning => _worker is { IsAlive: true };
+    public bool IsRunning
+    {
+        get
+        {
+            lock (_lock) return _worker is { IsAlive: true };
+        }
+    }
     public static bool HasSpdifDevice => FindSpdifWaveOutDevice().HasValue;
 
     public void Toggle()
@@ -22,26 +29,49 @@ public sealed class OpticalKeepAlive : IDisposable
         else Start();
     }
 
+    public void Reconcile(bool desired, bool spdifConnected)
+    {
+        if (desired && spdifConnected)
+        {
+            if (!IsRunning) Start();
+        }
+        else
+        {
+            if (IsRunning) Stop();
+        }
+    }
+
     public void Start()
     {
-        if (IsRunning) return;
-        _cts = new CancellationTokenSource();
-        var token = _cts.Token;
-        _worker = new Thread(() => RunLoop(token))
+        lock (_lock)
         {
-            IsBackground = true,
-            Name = "OpticalKeepAlive"
-        };
-        _worker.Start();
+            if (_worker is { IsAlive: true }) return;
+            _cts?.Dispose();
+            _cts = new CancellationTokenSource();
+            var token = _cts.Token;
+            _worker = new Thread(() => RunLoop(token))
+            {
+                IsBackground = true,
+                Name = "OpticalKeepAlive"
+            };
+            _worker.Start();
+        }
     }
 
     public void Stop()
     {
-        try { _cts?.Cancel(); } catch { }
-        try { _worker?.Join(800); } catch { }
-        _cts?.Dispose();
-        _cts = null;
-        _worker = null;
+        CancellationTokenSource? cts;
+        Thread? worker;
+        lock (_lock)
+        {
+            cts = _cts;
+            worker = _worker;
+            _cts = null;
+            _worker = null;
+        }
+        try { cts?.Cancel(); } catch { }
+        try { worker?.Join(800); } catch { }
+        try { cts?.Dispose(); } catch { }
     }
 
     private static uint? FindSpdifWaveOutDevice()
@@ -101,21 +131,40 @@ public sealed class OpticalKeepAlive : IDisposable
         {
             Marshal.StructureToPtr(h0, pH0, false);
             Marshal.StructureToPtr(h1, pH1, false);
-            waveOutPrepareHeader(hWaveOut, pH0, hdrSize);
-            waveOutPrepareHeader(hWaveOut, pH1, hdrSize);
-            waveOutWrite(hWaveOut, pH0, hdrSize);
-            waveOutWrite(hWaveOut, pH1, hdrSize);
+            if (waveOutPrepareHeader(hWaveOut, pH0, hdrSize) != 0) return;
+            if (waveOutPrepareHeader(hWaveOut, pH1, hdrSize) != 0) return;
+            if (waveOutWrite(hWaveOut, pH0, hdrSize) != 0) return;
+            if (waveOutWrite(hWaveOut, pH1, hdrSize) != 0) return;
 
+            var lastProgressUtc = DateTime.UtcNow;
             while (!ct.IsCancellationRequested)
             {
                 Thread.Sleep(150);
+                bool progressed = false;
+
                 var cur0 = Marshal.PtrToStructure<WAVEHDR>(pH0);
                 if ((cur0.dwFlags & WHDR_DONE) != 0 && !ct.IsCancellationRequested)
-                    waveOutWrite(hWaveOut, pH0, hdrSize);
+                {
+                    if (waveOutWrite(hWaveOut, pH0, hdrSize) != 0) break;
+                    progressed = true;
+                }
 
                 var cur1 = Marshal.PtrToStructure<WAVEHDR>(pH1);
                 if ((cur1.dwFlags & WHDR_DONE) != 0 && !ct.IsCancellationRequested)
-                    waveOutWrite(hWaveOut, pH1, hdrSize);
+                {
+                    if (waveOutWrite(hWaveOut, pH1, hdrSize) != 0) break;
+                    progressed = true;
+                }
+
+                if (progressed)
+                {
+                    lastProgressUtc = DateTime.UtcNow;
+                }
+                else if ((DateTime.UtcNow - lastProgressUtc).TotalSeconds > 3.0)
+                {
+                    // Device stalled (e.g. USB unplug/sleep reset); exit so Reconcile can restart cleanly.
+                    break;
+                }
             }
         }
         finally

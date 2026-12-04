@@ -608,6 +608,25 @@ public static class WindowsAudioHelper
         }
     }
 
+    /// <summary>
+    /// Reads the live hardware/CoreAudio peak meter (0.0..1.0) on a specific render endpoint.
+    /// Used by Auto-Optical Recovery to detect active playback headed for USB SPDIF while Sonos is STOPPED.
+    /// </summary>
+    public static float GetDevicePeakLevel(string deviceId)
+    {
+        if (string.IsNullOrWhiteSpace(deviceId)) return 0f;
+        try
+        {
+            using var enumerator = new MMDeviceEnumerator();
+            using var dev = enumerator.GetDevice(deviceId);
+            return dev?.AudioMeterInformation?.MasterPeakValue ?? 0f;
+        }
+        catch
+        {
+            return 0f;
+        }
+    }
+
     private static (int VolumePercent, bool Muted) ReadEndpointVolume(IMMDevice dev)
     {
         try
