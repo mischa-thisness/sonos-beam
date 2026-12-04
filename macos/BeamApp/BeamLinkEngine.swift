@@ -1717,6 +1717,7 @@ final class BeamLinkEngine: @unchecked Sendable {
 
     private static func classifyRouteLabel(_ ip: String) -> String {
         if ip.hasPrefix("10.99.") || ip.hasPrefix("169.254.") { return "Direct Ethernet" }
+        if ip.hasPrefix("10.42.") { return "2.5GbE LAN" }
         if ip.hasPrefix("100.") { return "Tailscale LAN" }
         if ip.hasPrefix("192.168.") || ip.hasPrefix("10.") || ip.hasPrefix("172.") { return "LAN Wi-Fi" }
         return "LAN"
