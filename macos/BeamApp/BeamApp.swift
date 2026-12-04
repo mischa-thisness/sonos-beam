@@ -2332,6 +2332,12 @@ final class BeamViewModel: ObservableObject {
         MacAudioHelper.updateConfig { cfg in
             cfg["auto_mute_on_sleep"] = on
         }
+        DistributedNotificationCenter.default().postNotificationName(
+            NSNotification.Name("us.thisness.beam.configChanged"),
+            object: nil,
+            userInfo: nil,
+            deliverImmediately: true
+        )
     }
 
     func setCaptureVolumeKeys(_ on: Bool) {

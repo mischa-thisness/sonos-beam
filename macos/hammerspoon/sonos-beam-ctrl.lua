@@ -32,11 +32,19 @@ local function loadSonosCfg()
   return cfg
 end
 
-local function isBeamOutputActive()
+local function isSpdifOutputActive()
   local curOut = hs.audiodevice.defaultOutputDevice()
   local name = curOut and curOut:name() or ""
   local low = name:lower()
-  return (low:find("spdif") ~= nil) or (low:find("optical") ~= nil) or (low:find("blackhole") ~= nil)
+  return (low:find("spdif") ~= nil) or (low:find("optical") ~= nil)
+end
+
+local function isBeamOutputActive()
+  if isSpdifOutputActive() then return true end
+  local curOut = hs.audiodevice.defaultOutputDevice()
+  local name = curOut and curOut:name() or ""
+  local low = name:lower()
+  return (low:find("blackhole") ~= nil)
 end
 
 local function hideBeamHUD()
@@ -279,26 +287,27 @@ SonosBeamCtrl.screenWatcher = hs.screen.watcher.new(function()
   hs.timer.doAfter(2.5, rearmBeamMediaTap)
 end):start()
 
--- Optional Auto-Mute on Mac Sleep / Screen Lock (toggled via Beam.app -> config.json auto_mute_on_sleep)
+-- Optional Auto-Mute on Mac System Sleep (toggled via Beam.app -> config.json auto_mute_on_sleep).
+-- Never triggers on display timeout / screen lock, and never triggers from a BeamLink client
+-- (BlackHole 2ch) — only when THIS Mac physically drives the local USB SPDIF/Optical output.
 SonosBeamCtrl.sleepWatcher = hs.caffeinate.watcher.new(function(ev)
   if ev == hs.caffeinate.watcher.systemDidWake then
     hs.timer.doAfter(1.5, rearmBeamMediaTap)
-  end
-  local cfg = loadSonosCfg()
-  if not cfg.auto_mute_on_sleep then return end
-  if ev == hs.caffeinate.watcher.systemWillSleep or ev == hs.caffeinate.watcher.screensDidLock then
-    if isBeamOutputActive() and not SonosBeamCtrl.muted then
-      SonosBeamCtrl.mutedBySleep = true
-      SonosBeamCtrl.muted = true
-      beamSOAPAsync("/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetMute",
-        "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>1</DesiredMute>", notifyBeamApp)
-    end
-  elseif ev == hs.caffeinate.watcher.systemDidWake or ev == hs.caffeinate.watcher.screensDidUnlock then
     if SonosBeamCtrl.mutedBySleep then
       SonosBeamCtrl.mutedBySleep = false
       SonosBeamCtrl.muted = false
       beamSOAPAsync("/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetMute",
         "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>0</DesiredMute>", notifyBeamApp)
+    end
+    return
+  end
+  if ev == hs.caffeinate.watcher.systemWillSleep then
+    local cfg = loadSonosCfg()
+    if cfg.auto_mute_on_sleep and isSpdifOutputActive() and not SonosBeamCtrl.muted then
+      SonosBeamCtrl.mutedBySleep = true
+      SonosBeamCtrl.muted = true
+      beamSOAPAsync("/MediaRenderer/RenderingControl/Control", "RenderingControl", "SetMute",
+        "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredMute>1</DesiredMute>", notifyBeamApp)
     end
   end
 end):start()

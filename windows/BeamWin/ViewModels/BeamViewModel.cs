@@ -1508,7 +1508,9 @@ public sealed class BeamViewModel : INotifyPropertyChanged, IDisposable
 
     private void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
     {
-        if (e.Mode == PowerModes.Suspend && AutoMuteOnSleep && Online && !Muted && !IsLocalOutputVolumeActive)
+        // Only auto-mute on actual system suspend when THIS machine physically owns the active USB SPDIF output
+        // (never from a BeamLink client routing via VB-Cable while the peer host is driving the Beam).
+        if (e.Mode == PowerModes.Suspend && AutoMuteOnSleep && Online && !Muted && PcAudio.SpdifConnected && PcAudio.IsBeamSelected)
         {
             _mutedBySleep = true;
             // Non-blocking fire-and-forget so SystemEvents message window thread never stalls
