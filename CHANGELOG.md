@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [v1.5.1] — 2026-12-04
+
+### Highlights
+- **CI & Repo Hygiene:** Upgraded CI to Node 24-compatible Actions (`@v7`/`@v6`) with concurrency/timeouts, and added Dependabot & Issue/PR templates.
+
 ### Fixed & Hardened
 - **Display-Timeout & BeamLink Client Sleep Guard (`239b5a4`):** Prevented Sonos Beam from being auto-muted on display timeout or from a connected BeamLink client.
 - **Auto-Optical, Keep-Alive, SOAP & WASAPI Recovery (`67e7eeb`):** Added automatic optical SPDIF input recovery, persistent self-healing audio keep-alive, null-safe UPnP/SOAP polling, and Windows WASAPI fault recovery.
