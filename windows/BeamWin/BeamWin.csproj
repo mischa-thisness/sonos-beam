@@ -16,7 +16,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="NAudio.Wasapi" Version="2.2.1" />
+    <PackageReference Include="NAudio.Wasapi" Version="2.4.0" />
     <PackageReference Include="System.Speech" Version="8.0.0" />
   </ItemGroup>
 </Project>
