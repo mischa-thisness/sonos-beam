@@ -28,8 +28,11 @@ cp "${DIR}/Info.plist" "${APP_BUNDLE}/Contents/Info.plist"
 chmod +x "${APP_BUNDLE}/Contents/MacOS/Beam"
 rm -f "$OUT_BIN"
 
-SIGN_ID="${BEAM_SIGN_IDENTITY:-B5CED3A0D92C6E2576BB4B5A8F2B20467B1D3109}"
-if security find-identity -v -p codesigning 2>/dev/null | grep -q "$SIGN_ID"; then
+SIGN_ID="${BEAM_SIGN_IDENTITY:-${CODESIGN_IDENTITY:-${SIGN_IDENTITY:-}}}"
+if [ -z "$SIGN_ID" ]; then
+  SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/^[[:space:]]*[0-9]*)[[:space:]]*\([0-9A-Fa-f]\{40\}\)[[:space:]]*"Apple Development:.*".*/\1/p' | head -n1 || true)"
+fi
+if [ -n "$SIGN_ID" ] && security find-identity -v -p codesigning 2>/dev/null | grep -qi "$SIGN_ID"; then
   codesign --force --deep --sign "$SIGN_ID" --identifier "us.thisness.beam" "$APP_BUNDLE"
 else
   codesign --force --deep --sign - --identifier "us.thisness.beam" "$APP_BUNDLE"
