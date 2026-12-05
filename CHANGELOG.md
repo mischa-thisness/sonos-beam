@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **BeamLink `autoreleasepool` Memory Leak (`BeamLinkEngine.swift`):** Wrapped `audioRecvLoop()`, `ctrlRecvLoop()`, and `heartbeatLoop()` iterations in `autoreleasepool { ... }` so `JSONSerialization` `NSConcreteData` / `_NSJSONWriter.tempBuffer` objects drain immediately instead of accumulating ~`55 MB/hr` (`+1.3 GB/day`) in undrained background-thread autorelease pools.
+- **BeamLink Client AUHAL Churn (`BeamLinkEngine.swift`):** Paused existing `inAU` (`AudioOutputUnitStop`) with a `150 ms` CoreAudio settle window before probing `DeviceIsRunningSomewhere`, reusing the existing AudioUnit in 512-frame standby with exponential probe backoff (`30s → 60s → 120s`) instead of disposing and reallocating `AUHAL` every 15 seconds (eliminates ~`24 min/day` `coreaudiod`/`BlackHole2ch` churn).
+- **Stable macOS Code Signing (`macos/BeamApp/build.sh`):** Prefer the persistent Apple Development signing identity (`TeamIdentifier=Z56T4XGCNY`) with `--verify --deep --strict` when present so local rebuilds preserve macOS TCC grants.
+
 ## [v1.5.1] — 2026-12-04
 
 ### Highlights

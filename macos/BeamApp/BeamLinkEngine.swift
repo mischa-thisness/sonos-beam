@@ -393,6 +393,7 @@ final class BeamLinkEngine: @unchecked Sendable {
     private var clientBlackHoleListener: AudioObjectPropertyListenerBlock?
     private var clientCaptureBufFrames: UInt32 = 192
     private var clientSilenceProbeAfter: Date = .distantPast
+    private var clientSilenceProbeBackoffSec: Double = 30.0
     private var previousOutputBeforeClient: String?
     private var lastAudioRxTime: Date = .distantPast
     private var cachedBlackHoleReady: Bool = false
@@ -1197,31 +1198,43 @@ final class BeamLinkEngine: @unchecked Sendable {
         stateLock.unlock()
         if keepForPixel { return }
 
+        guard let iau = inAU else { return }
         let bhDev = clientBlackHoleDeviceId
-        if let iau = inAU {
-            AudioOutputUnitStop(iau)
-            AudioUnitUninitialize(iau)
-            AudioComponentInstanceDispose(iau)
-            inAU = nil
-        }
+
+        // Pause existing AUHAL without disposing first: prevents CoreAudio AUHAL constructor
+        // Malloc Small leaks (~55 MB/hr) when another app holds an idle stream on BlackHole.
+        AudioOutputUnitStop(iau)
         txSilentFrames = 0
         txAccumFrames = 0
         txRms = 0
 
         if bhDev != 0 {
-            setClientBufferFrames(dev: bhDev, frames: 512)
-            // Brief check: if another app (e.g. paused Chrome tab) still holds an output stream on BlackHole,
-            // fall back to a low-CPU 512-frame (93.75 Hz, zero <2ms deadlines) monitor and re-probe every 15s;
-            // otherwise stay 100% stopped (0 Hz coreaudiod, zero sleep assertion!) until DeviceIsRunningSomewhere fires.
-            usleep(20_000)
+            // Allow coreaudiod 150ms (was 20ms) to clear Beam's own IOProc before probing DeviceIsRunningSomewhere.
+            usleep(150_000)
             if Self.isDeviceRunningSomewhere(bhDev) {
-                clientSilenceProbeAfter = Date().addingTimeInterval(15.0)
-                startClientCaptureUnit(deviceId: bhDev, bufferFrames: 512)
-                stateLock.lock()
-                statusDetail = "Standby (512f idle → \(remotePeerName))"
-                stateLock.unlock()
-                return
+                // Another app holds BlackHole open: reuse the existing AUHAL in low-CPU 512f standby
+                // with exponential probe backoff (30s -> 60s -> 120s) instead of churning AudioComponentInstanceNew!
+                if clientCaptureBufFrames < 512 {
+                    setClientBufferFrames(dev: bhDev, frames: 512)
+                }
+                if AudioOutputUnitStart(iau) == noErr {
+                    clientSilenceProbeAfter = Date().addingTimeInterval(clientSilenceProbeBackoffSec)
+                    clientSilenceProbeBackoffSec = min(120.0, clientSilenceProbeBackoffSec * 2.0)
+                    stateLock.lock()
+                    statusDetail = "Standby (512f idle → \(remotePeerName))"
+                    stateLock.unlock()
+                    return
+                }
             }
+        }
+
+        // Truly idle: dispose AUHAL completely so coreaudiod drops to 0 Hz and releases sleep assertions.
+        AudioUnitUninitialize(iau)
+        AudioComponentInstanceDispose(iau)
+        inAU = nil
+        clientSilenceProbeBackoffSec = 30.0
+        if bhDev != 0 {
+            setClientBufferFrames(dev: bhDev, frames: 512)
         }
         stateLock.lock()
         if activeRole == .client {
@@ -1321,6 +1334,7 @@ final class BeamLinkEngine: @unchecked Sendable {
 
         txAccumFrames = 0
         txSilentFrames = 0
+        clientSilenceProbeBackoffSec = 30.0
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
         var cb = AURenderCallbackStruct(
             inputProc: { refCon, ioActionFlags, inTimeStamp, inBusNumber, inNumberFrames, _ -> OSStatus in
@@ -1386,6 +1400,7 @@ final class BeamLinkEngine: @unchecked Sendable {
             }
         } else {
             txSilentFrames = 0
+            clientSilenceProbeBackoffSec = 30.0
             if clientCaptureBufFrames > 192 {
                 let dev = clientBlackHoleDeviceId
                 if dev != 0 {
@@ -1559,77 +1574,79 @@ final class BeamLinkEngine: @unchecked Sendable {
         var buf = [UInt8](repeating: 0, count: 4096)
         var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
         while running {
-            guard audioSock >= 0 else { usleep(100_000); continue }
-            var src = sockaddr_in()
-            var srcLen = socklen_t(MemoryLayout<sockaddr_in>.size)
-            let n = withUnsafeMutablePointer(to: &src) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                    Darwin.recvfrom(audioSock, &buf, buf.count, 0, sa, &srcLen)
-                }
-            }
-            if n < 20 { continue }
-            guard buf[0] == 0x42 && buf[1] == 0x4C && buf[2] == 0x4E && buf[3] == 0x4B && buf[4] == 1 else { continue }
-            let flags = buf[5]
-            let frames = Int(UInt16(buf[6]) | (UInt16(buf[7]) << 8))
-            if frames <= 0 || 16 + frames * 4 > n { continue }
-
-            var sinAddr = src.sin_addr
-            inet_ntop(AF_INET, &sinAddr, &ipBuf, socklen_t(INET_ADDRSTRLEN))
-            let srcIp = String(cString: ipBuf)
-
-            // flags == 1: Direct Pixel UDP stream (BeamPixel Android app -> pixelRing, zero ADB required)
-            if flags == 1 {
-                guard isAllowedPixelIP(srcIp) else { continue }
-                let now = Date()
-                var becameActive = false
-                var needHostStart = false
-                var needClientStart = false
-                stateLock.lock()
-                if !directPixelUdpActiveFlag {
-                    directPixelUdpActiveFlag = true
-                    becameActive = true
-                }
-                lastDirectPixelUdpTime = now
-                lastPixelRxTime = now
-                directPixelUdpSourceIp = srcIp
-                directPixelUdpPacketsRx &+= 1
-                needHostStart = (running && activeRole != .client && outAU == nil)
-                needClientStart = (running && activeRole == .client && inAU == nil)
-                stateLock.unlock()
-
-                if needHostStart {
-                    ensureHostReceiverActive(allowWhenIdle: true)
-                } else if needClientStart {
-                    ensureClientCaptureActive()
-                }
-                buf.withUnsafeBytes { raw in
-                    let pcmPtr = raw.baseAddress!.advanced(by: 16).assumingMemoryBound(to: Int16.self)
-                    pixelRing.pushInt16Stereo(pcmPtr, frameCount: frames)
-                }
-                if becameActive {
-                    DispatchQueue.main.async { [weak self] in
-                        self?.onDirectPixelUdpChanged?(true)
+            autoreleasepool {
+                guard audioSock >= 0 else { usleep(100_000); return }
+                var src = sockaddr_in()
+                var srcLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let n = withUnsafeMutablePointer(to: &src) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        Darwin.recvfrom(audioSock, &buf, buf.count, 0, sa, &srcLen)
                     }
-                    emitSnapshot()
                 }
-                continue
-            }
+                if n < 20 { return }
+                guard buf[0] == 0x42 && buf[1] == 0x4C && buf[2] == 0x4E && buf[3] == 0x4B && buf[4] == 1 else { return }
+                let flags = buf[5]
+                let frames = Int(UInt16(buf[6]) | (UInt16(buf[7]) << 8))
+                if frames <= 0 || 16 + frames * 4 > n { return }
 
-            // flags == 0: Symmetrical Peer PC BeamLink UDP audio
-            guard isAllowedPeerIP(srcIp) else { continue }
-            if activeRole == .host {
-                stateLock.lock()
-                lastAudioRxTime = Date()
-                let needStart = (outAU == nil)
-                stateLock.unlock()
-                if needStart {
-                    ensureHostReceiverActive()
+                var sinAddr = src.sin_addr
+                inet_ntop(AF_INET, &sinAddr, &ipBuf, socklen_t(INET_ADDRSTRLEN))
+                let srcIp = String(cString: ipBuf)
+
+                // flags == 1: Direct Pixel UDP stream (BeamPixel Android app -> pixelRing, zero ADB required)
+                if flags == 1 {
+                    guard isAllowedPixelIP(srcIp) else { return }
+                    let now = Date()
+                    var becameActive = false
+                    var needHostStart = false
+                    var needClientStart = false
+                    stateLock.lock()
+                    if !directPixelUdpActiveFlag {
+                        directPixelUdpActiveFlag = true
+                        becameActive = true
+                    }
+                    lastDirectPixelUdpTime = now
+                    lastPixelRxTime = now
+                    directPixelUdpSourceIp = srcIp
+                    directPixelUdpPacketsRx &+= 1
+                    needHostStart = (running && activeRole != .client && outAU == nil)
+                    needClientStart = (running && activeRole == .client && inAU == nil)
+                    stateLock.unlock()
+
+                    if needHostStart {
+                        ensureHostReceiverActive(allowWhenIdle: true)
+                    } else if needClientStart {
+                        ensureClientCaptureActive()
+                    }
+                    buf.withUnsafeBytes { raw in
+                        let pcmPtr = raw.baseAddress!.advanced(by: 16).assumingMemoryBound(to: Int16.self)
+                        pixelRing.pushInt16Stereo(pcmPtr, frameCount: frames)
+                    }
+                    if becameActive {
+                        DispatchQueue.main.async { [weak self] in
+                            self?.onDirectPixelUdpChanged?(true)
+                        }
+                        emitSnapshot()
+                    }
+                    return
                 }
-                buf.withUnsafeBytes { raw in
-                    let pcmPtr = raw.baseAddress!.advanced(by: 16).assumingMemoryBound(to: Int16.self)
-                    ring.pushInt16Stereo(pcmPtr, frameCount: frames)
+
+                // flags == 0: Symmetrical Peer PC BeamLink UDP audio
+                guard isAllowedPeerIP(srcIp) else { return }
+                if activeRole == .host {
+                    stateLock.lock()
+                    lastAudioRxTime = Date()
+                    let needStart = (outAU == nil)
+                    stateLock.unlock()
+                    if needStart {
+                        ensureHostReceiverActive()
+                    }
+                    buf.withUnsafeBytes { raw in
+                        let pcmPtr = raw.baseAddress!.advanced(by: 16).assumingMemoryBound(to: Int16.self)
+                        ring.pushInt16Stereo(pcmPtr, frameCount: frames)
+                    }
+                    packetsRx &+= 1
                 }
-                packetsRx &+= 1
             }
         }
     }
@@ -1637,79 +1654,81 @@ final class BeamLinkEngine: @unchecked Sendable {
     private func ctrlRecvLoop() {
         var buf = [UInt8](repeating: 0, count: 2048)
         while running {
-            guard ctrlSock >= 0 else { usleep(100_000); continue }
-            var src = sockaddr_in()
-            var srcLen = socklen_t(MemoryLayout<sockaddr_in>.size)
-            let n = withUnsafeMutablePointer(to: &src) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                    Darwin.recvfrom(ctrlSock, &buf, buf.count, 0, sa, &srcLen)
+            autoreleasepool {
+                guard ctrlSock >= 0 else { usleep(100_000); return }
+                var src = sockaddr_in()
+                var srcLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let n = withUnsafeMutablePointer(to: &src) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        Darwin.recvfrom(ctrlSock, &buf, buf.count, 0, sa, &srcLen)
+                    }
                 }
-            }
-            if n <= 0 { continue }
-            var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-            var sinAddr = src.sin_addr
-            inet_ntop(AF_INET, &sinAddr, &ipBuf, socklen_t(INET_ADDRSTRLEN))
-            let srcIp = String(cString: ipBuf)
-            guard isAllowedPeerIP(srcIp) else { continue }
+                if n <= 0 { return }
+                var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                var sinAddr = src.sin_addr
+                inet_ntop(AF_INET, &sinAddr, &ipBuf, socklen_t(INET_ADDRSTRLEN))
+                let srcIp = String(cString: ipBuf)
+                guard isAllowedPeerIP(srcIp) else { return }
 
-            let data = Data(buf[0..<n])
-            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let kind = json["t"] as? String else { continue }
+                let data = Data(buf[0..<n])
+                guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let kind = json["t"] as? String else { return }
 
-            let now = Date()
-            if kind == "hb" {
-                let ts = (json["ts"] as? Double) ?? 0
-                let pName = (json["peer"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                stateLock.lock()
-                peerLastSeen = now
-                peerHasSpdif = (json["has_spdif"] as? Bool) ?? false
-                peerRole = (json["role"] as? String) ?? "idle"
-                if !pName.isEmpty { remotePeerName = pName }
-                let curRoute = activeRouteIp
-                var updatedIp: String? = nil
-                if curRoute.isEmpty {
-                    activeRouteIp = srcIp
-                    activeRouteLabel = labelForIp(srcIp)
-                    updatedIp = srcIp
-                }
-                let localSpdif = localHasSpdif
-                let localRole = activeRole.rawValue
-                let localMode = mode.rawValue
-                stateLock.unlock()
-                if let ip = updatedIp { updateTxTarget(ip) }
+                let now = Date()
+                if kind == "hb" {
+                    let ts = (json["ts"] as? Double) ?? 0
+                    let pName = (json["peer"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    stateLock.lock()
+                    peerLastSeen = now
+                    peerHasSpdif = (json["has_spdif"] as? Bool) ?? false
+                    peerRole = (json["role"] as? String) ?? "idle"
+                    if !pName.isEmpty { remotePeerName = pName }
+                    let curRoute = activeRouteIp
+                    var updatedIp: String? = nil
+                    if curRoute.isEmpty {
+                        activeRouteIp = srcIp
+                        activeRouteLabel = labelForIp(srcIp)
+                        updatedIp = srcIp
+                    }
+                    let localSpdif = localHasSpdif
+                    let localRole = activeRole.rawValue
+                    let localMode = mode.rawValue
+                    stateLock.unlock()
+                    if let ip = updatedIp { updateTxTarget(ip) }
 
-                // Reply immediately with pong for exact RTT measurement
-                let pong: [String: Any] = [
-                    "t": "pong",
-                    "peer": localPeerName,
-                    "has_spdif": localSpdif,
-                    "role": localRole,
-                    "mode": localMode,
-                    "echo_ts": ts,
-                ]
-                if let pdata = try? JSONSerialization.data(withJSONObject: pong) {
-                    sendUDP(ctrlSock, data: pdata, ip: srcIp, port: Self.ctrlPort)
-                }
-                evaluateRole()
-            } else if kind == "pong" {
-                let echoTs = (json["echo_ts"] as? Double) ?? 0
-                let nowMs = now.timeIntervalSince1970 * 1000.0
-                let rtt = max(0.1, min(500.0, nowMs - echoTs))
-                let pName = (json["peer"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    // Reply immediately with pong for exact RTT measurement
+                    let pong: [String: Any] = [
+                        "t": "pong",
+                        "peer": localPeerName,
+                        "has_spdif": localSpdif,
+                        "role": localRole,
+                        "mode": localMode,
+                        "echo_ts": ts,
+                    ]
+                    if let pdata = try? JSONSerialization.data(withJSONObject: pong) {
+                        sendUDP(ctrlSock, data: pdata, ip: srcIp, port: Self.ctrlPort)
+                    }
+                    evaluateRole()
+                } else if kind == "pong" {
+                    let echoTs = (json["echo_ts"] as? Double) ?? 0
+                    let nowMs = now.timeIntervalSince1970 * 1000.0
+                    let rtt = max(0.1, min(500.0, nowMs - echoTs))
+                    let pName = (json["peer"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
-                stateLock.lock()
-                peerLastSeen = now
-                peerHasSpdif = (json["has_spdif"] as? Bool) ?? false
-                peerRole = (json["role"] as? String) ?? "idle"
-                if !pName.isEmpty { remotePeerName = pName }
-                routeStats[srcIp] = (rttMs: rtt, lastSeen: now, label: labelForIp(srcIp))
-                pickBestRouteLocked(now: now)
-                stateLock.unlock()
-                evaluateRole()
-            } else if kind == "cmd" {
-                if let cmd = json["cmd"] as? String, cmd == "set_mode",
-                   let val = json["value"] as? String, let parsed = BeamLinkMode(rawValue: val) {
-                    setMode(parsed, syncPeer: false)
+                    stateLock.lock()
+                    peerLastSeen = now
+                    peerHasSpdif = (json["has_spdif"] as? Bool) ?? false
+                    peerRole = (json["role"] as? String) ?? "idle"
+                    if !pName.isEmpty { remotePeerName = pName }
+                    routeStats[srcIp] = (rttMs: rtt, lastSeen: now, label: labelForIp(srcIp))
+                    pickBestRouteLocked(now: now)
+                    stateLock.unlock()
+                    evaluateRole()
+                } else if kind == "cmd" {
+                    if let cmd = json["cmd"] as? String, cmd == "set_mode",
+                       let val = json["value"] as? String, let parsed = BeamLinkMode(rawValue: val) {
+                        setMode(parsed, syncPeer: false)
+                    }
                 }
             }
         }
@@ -1751,44 +1770,47 @@ final class BeamLinkEngine: @unchecked Sendable {
 
     private func heartbeatLoop() {
         while running {
-            let now = Date()
-            let nowMs = now.timeIntervalSince1970 * 1000.0
-            var directUdpExpired = false
-            stateLock.lock()
-            let peerAlive = now.timeIntervalSince(peerLastSeen) < 6.5
-            let pxUdpActiveNow = now.timeIntervalSince(lastDirectPixelUdpTime) < 3.5
-            if directPixelUdpActiveFlag && !pxUdpActiveNow {
-                directPixelUdpActiveFlag = false
-                directUdpExpired = true
-                pixelRing.reset()
-                pixelBufferMs = 0
-            }
-            let hasActiveAudio = (outAU != nil || inAU != nil || pixelStreaming || pxUdpActiveNow)
-            let hb: [String: Any] = [
-                "t": "hb",
-                "peer": localPeerName,
-                "has_spdif": localHasSpdif,
-                "role": activeRole.rawValue,
-                "mode": mode.rawValue,
-                "ts": nowMs,
-            ]
-            let cands = candidateIps.map { $0.ip }
-            pickBestRouteLocked(now: now)
-            stateLock.unlock()
+            let sleepUs: useconds_t = autoreleasepool {
+                let now = Date()
+                let nowMs = now.timeIntervalSince1970 * 1000.0
+                var directUdpExpired = false
+                stateLock.lock()
+                let peerAlive = now.timeIntervalSince(peerLastSeen) < 6.5
+                let pxUdpActiveNow = now.timeIntervalSince(lastDirectPixelUdpTime) < 3.5
+                if directPixelUdpActiveFlag && !pxUdpActiveNow {
+                    directPixelUdpActiveFlag = false
+                    directUdpExpired = true
+                    pixelRing.reset()
+                    pixelBufferMs = 0
+                }
+                let hasActiveAudio = (outAU != nil || inAU != nil || pixelStreaming || pxUdpActiveNow)
+                let hb: [String: Any] = [
+                    "t": "hb",
+                    "peer": localPeerName,
+                    "has_spdif": localHasSpdif,
+                    "role": activeRole.rawValue,
+                    "mode": mode.rawValue,
+                    "ts": nowMs,
+                ]
+                let cands = candidateIps.map { $0.ip }
+                pickBestRouteLocked(now: now)
+                stateLock.unlock()
 
-            if let data = try? JSONSerialization.data(withJSONObject: hb) {
-                for ip in cands {
-                    sendUDP(ctrlSock, data: data, ip: ip, port: Self.ctrlPort)
+                if let data = try? JSONSerialization.data(withJSONObject: hb) {
+                    for ip in cands {
+                        sendUDP(ctrlSock, data: data, ip: ip, port: Self.ctrlPort)
+                    }
                 }
-            }
-            if directUdpExpired {
-                DispatchQueue.main.async { [weak self] in
-                    self?.onDirectPixelUdpChanged?(false)
+                if directUdpExpired {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onDirectPixelUdpChanged?(false)
+                    }
                 }
+                evaluateRole()
+                return (peerAlive || hasActiveAudio) ? 1_000_000 : 3_000_000
             }
-            evaluateRole()
             // Back off idle peer discovery heartbeat from 1 Hz -> 0.33 Hz when peer is offline and no stream is active
-            usleep((peerAlive || hasActiveAudio) ? 1_000_000 : 3_000_000)
+            usleep(sleepUs)
         }
     }
 
