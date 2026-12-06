@@ -1,6 +1,6 @@
 # MCP & AI Agent Integration (`sonos-beam` v1.5.0)
 
-`sonos-beam` ships as a **first-class, AI-agent-native audio platform** with zero cloud dependencies. Whenever `Beam.app` (macOS) or `BeamWin.exe` (Windows) is running, it exposes:
+`sonos-beam` ships with an embedded **Streamable HTTP MCP, REST v1, OpenAPI 3.1, and SSE audio control server** (`127.0.0.1:18420`). Whenever `Beam.app` (macOS) or `BeamWin.exe` (Windows) is running, it exposes:
 
 - **Embedded Streamable HTTP MCP:** `POST http://127.0.0.1:18420/mcp` (zero runtime dependencies)
 - **Universal Stdio MCP:** `python3 mcp/sonos_beam_mcp.py` (macOS / Windows / Linux, zero pip packages, with standalone UPnP fallback when the GUI app is closed) or native `BeamWin.exe --mcp` (Windows, zero Python needed)

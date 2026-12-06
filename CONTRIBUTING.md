@@ -36,7 +36,7 @@ python3 mcp/sonos_beam_mcp.py --self-test
 ## Feature Parity & Engineering Standards
 
 - **macOS ↔ Windows ↔ Python Parity:** Keep config keys (`config/config.example.json`), the `BLNK` wire protocol (`docs/ARCHITECTURE.md`), MCP tool/resource/prompt schemas (10 tools, 4 resources, 4 prompts), REST endpoints (`/api/v1/*`), and safety guardrails aligned across `BeamAgentServer.swift`, `BeamAgentServer.cs`, and `mcp/sonos_beam_mcp.py`.
-- **Zero-Cloud Architecture:** All Sonos UPnP, BeamLink UDP, Android audio, and AI agent traffic must remain strictly local or over your private network.
+- **Direct LAN/Loopback Transport:** Keep all Sonos UPnP/SOAP, BeamLink UDP, Android audio, and MCP/REST traffic direct on LAN or private Tailscale interfaces with no external relay dependencies.
 - **Zero-PII Hygiene:** Never commit personal hostnames, private Tailscale domains, LAN/Tailscale IPs, Sonos UDNs, device serial numbers, tokens, emails, or hardcoded user home directories. Use RFC 5737 / RFC 6598 documentation placeholders (`192.168.1.20`, `100.64.0.20`, `Studio-Mac`, `Desk-PC`) in examples and docs.
 
 ## Pull Request Checklist

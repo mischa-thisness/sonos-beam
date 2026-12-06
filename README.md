@@ -1,8 +1,8 @@
-<!-- sovereign-studio:hero:start -->
+<!-- oled-neon:hero:start -->
 <p align="center">
-  <img src="docs/assets/hero-banner.png" alt="Sonos Beam — SOVEREIGN AUDIO SUITE" width="100%" />
+  <img src="docs/assets/hero-banner.png" alt="Sonos Beam — 24-Bit Audio DSP & UPnP Suite" width="100%" />
 </p>
-<!-- sovereign-studio:hero:end -->
+<!-- oled-neon:hero:end -->
 
 # Sonos Beam Control Suite, BeamLink & BeamPixel
 
@@ -11,9 +11,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
 [![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%2011%20%7C%20Android-222222?style=flat-square)](#quick-start)
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP%20%26%20Stdio-6E56CF?style=flat-square)](#ai-agent--mcp-integration)
-[![Zero Cloud](https://img.shields.io/badge/Cloud-Zero%20Cloud%20Local%20LAN-16A34A?style=flat-square)](#security-model)
+[![Audio DSP](https://img.shields.io/badge/BeamLink-4ms_24--Bit_Cubic_Hermite_DSP-FF7A00?style=flat-square)](#highlights)
 
-Zero-cloud, ultra-low-latency desktop control center, symmetrical dual-computer live audio bridge (**BeamLink**), native Android Quick Settings / Widget controller (**BeamPixel**), and **native embedded MCP / REST / OpenAPI / SSE AI-agent server** for **Sonos Beam (Gen 2)** (and compatible Sonos soundbars) across **macOS**, **Windows 11**, and **Android**.
+Native Swift/WPF/Kotlin Sonos Beam Gen 2 control center, 4ms 24-bit symmetrical dual-PC live audio bridge (**BeamLink**), native Android Quick Settings / Widget controller (**BeamPixel**), and **native embedded MCP / REST / OpenAPI / SSE AI-agent server** for **Sonos Beam (Gen 2)** (and compatible Sonos soundbars) across **macOS**, **Windows 11**, and **Android**.
 
 [Highlights](#highlights) · [AI Agent & MCP](#ai-agent--mcp-integration) · [Quick Start](#quick-start) · [Configuration](#configuration-configsonos-beamconfigjson) · [Security Model](#security-model) · [Repository Layout](#repository-layout) · [Documentation](#documentation) · [Changelog](CHANGELOG.md)
 
@@ -21,13 +21,13 @@ Licensed under the [MIT License](LICENSE).
 
 ---
 
-<!-- sovereign-studio:showcase:start -->
+<!-- oled-neon:showcase:start -->
 ## Visual Showcase
 
 <p align="center">
   <img src="docs/assets/showcase-desktop.png" alt="Sonos Beam Visual Showcase" width="100%" />
 </p>
-<!-- sovereign-studio:showcase:end -->
+<!-- oled-neon:showcase:end -->
 
 ---
 
@@ -40,7 +40,7 @@ Licensed under the [MIT License](LICENSE).
   - **Local REST API v1 + OpenAPI 3.1 + Live SSE Events:** `/api/v1/*`, `/openapi.json`, `/.well-known/agent.json`, and `/api/v1/events` real-time SSE stream, plus repo-root [llms.txt](llms.txt) and portable [skills/sonos-beam/SKILL.md](skills/sonos-beam/SKILL.md).
   - **Built-In Safety Guardrails:** Configurable **Max Agent Volume** ceiling (`agent_max_volume`, default `50%`), loopback-only default with browser `Origin:` CSRF blocking, optional remote Bearer token, and 1-click **AI Agent / MCP** toggle + **Copy MCP Config** right in the **Hardware** tab.
 
-- **Zero-Cloud Local UPnP Control (macOS `Beam.app` + Windows `BeamWin`):**
+- **Direct LAN UPnP/SOAP Control (macOS `Beam.app` + Windows `BeamWin`):**
   - Direct local LAN UPnP/SOAP on port `1400` with automatic SSDP + subnet auto-discovery on first launch — no Sonos cloud account or official app required.
   - 1:1 4-tab dark Control Center (`DSP & EQ`, `Link`, `Push`, `Hardware`) and synchronized dynamic menu bar / system tray icons across macOS and Windows.
   - Context-aware volume slider & global volume-key / rotary-knob hook (controls Sonos Beam when USB SPDIF / BeamLink is active, and yields natively when Headphones or PC Speakers are selected).
@@ -140,13 +140,13 @@ See [mcp/README.md](mcp/README.md) for full schemas, remote Bearer token auth, a
 
 ---
 
-<!-- sovereign-studio:arch:start -->
+<!-- oled-neon:arch:start -->
 ## Architecture & Signal Flow
 
 <p align="center">
   <img src="docs/assets/architecture.png" alt="Sonos Beam Architecture & Signal Flow" width="100%" />
 </p>
-<!-- sovereign-studio:arch:end -->
+<!-- oled-neon:arch:end -->
 
 ---
 
@@ -279,7 +279,7 @@ Both `Beam.app` and `BeamWin` share the exact same config schema at `~/.config/s
 
 ## Security Model
 
-- **Zero Cloud:** All Sonos UPnP, BeamLink UDP, Android bridge, and MCP/REST/SSE traffic stays strictly on your local network (or private Tailscale mesh).
+- **Direct LAN & Loopback Boundary:** All Sonos UPnP/SOAP (`:1400`), BeamLink UDP (`:18422`), Android audio bridge, and MCP/REST/SSE (`127.0.0.1:18420`) traffic runs directly over LAN or private Tailscale links without external relays.
 - **Strict IP Allowlists:** `UDP :18422` (audio) and `UDP :18423` (control) drop packets from any IP not in your configured `link_peer_ips` / `pixel_allowed_ips`.
 - **Browser CSRF / DNS-Rebinding Defense:** All control endpoints on `TCP :18420` reject any request carrying a browser `Origin:` header (`403`) and return `Cache-Control: no-store`. BeamLink role-control routes are loopback-only (`127.0.0.1`), MCP/REST routes require loopback or a constant-time `Authorization: Bearer <agent_remote_token>`, and Android remote control requires either an allowlisted IP or a constant-time `X-Beam-Token` match.
 - **Secret Redaction & Agent Volume Cap:** `beam://config` and `GET /api/v1/config` automatically redact `agent_remote_token` and `pixel_control_token`, and `agent_max_volume` protects against runaway volume commands.
@@ -302,6 +302,6 @@ This project — including its native platform implementations, embedded & stdio
 - [windows/BeamWin/README.md](windows/BeamWin/README.md) — Windows tray applet features and full CLI reference.
 - [config/config.example.json](config/config.example.json) — Shared `~/.config/sonos-beam/config.json` schema.
 - [CHANGELOG.md](CHANGELOG.md) — Release history and notable changes.
-- [SECURITY.md](SECURITY.md) — Local-first threat model, volume/CSRF guardrails, and vulnerability reporting.
+- [SECURITY.md](SECURITY.md) — Network threat model, max-volume & CSRF guardrails, and vulnerability reporting.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Build instructions, parity standards, and PR checklist.
 - [LICENSE](LICENSE) — MIT License.

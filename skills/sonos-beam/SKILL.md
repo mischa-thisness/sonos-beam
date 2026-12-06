@@ -1,6 +1,6 @@
 ---
 name: sonos-beam
-description: Control local Sonos Beam (Gen 2), symmetrical dual-PC BeamLink audio routing, Android/Pixel 48 kHz raw-PCM streaming, and non-destructive Chime/TTS announcements via embedded MCP (:18420/mcp), REST/SSE, or CLI with zero cloud dependency.
+description: Control local Sonos Beam (Gen 2), symmetrical dual-PC BeamLink audio routing, Android/Pixel 48 kHz raw-PCM streaming, and non-destructive Chime/TTS announcements via direct UPnP/SOAP (:1400), 4ms 24-bit UDP BeamLink (:18422), embedded MCP (:18420/mcp), REST/SSE, or CLI.
 ---
 
 # Sonos Beam & BeamLink — Portable AI Agent Skill

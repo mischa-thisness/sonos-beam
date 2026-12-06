@@ -1,6 +1,6 @@
 # BeamWin — Native Windows 11 Sonos Beam Tray Applet, CLI & MCP Server (v1.5.0)
 
-Native `.NET 8` WPF + Win32 system-tray control center for Sonos Beam Gen 2 (and compatible Sonos soundbars) with 1:1 feature parity with macOS `Beam.app` — direct UPnP/SOAP on port `1400` over Wi-Fi/LAN or direct Ethernet, zero cloud dependency.
+Native `.NET 8` WPF + Win32 system-tray control center for Sonos Beam Gen 2 (and compatible Sonos soundbars) with 1:1 feature parity with macOS `Beam.app` — direct UPnP/SOAP on port `1400` over Wi-Fi/LAN or direct Ethernet, 4ms 24-bit BeamLink UDP mixing, and embedded MCP (`:18420`).
 
 ## Features
 - **Native Win32 Tray & Top/Bottom Bar Flyout:** Direct `Shell_NotifyIconW` host with `TaskbarCreated` auto-recovery, exact `Shell_NotifyIconGetRect` anchoring (supports top or bottom taskbars, Per-Monitor V2 DPI aware), cached high-DPI dynamic soundbar `HICON`, dynamic right-click context menu with live checkmarks, global **`Ctrl+Alt+B`** flyout toggle, single-instance wake, software WPF rendering resilient to GPU TDR resets, lightweight background polling (3 requests when hidden vs 18 when open), and `SessionLock` polling pause.

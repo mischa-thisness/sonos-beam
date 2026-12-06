@@ -1,8 +1,8 @@
 # Security Policy
 
-## Local-First Security Architecture
+## Network & Control-Plane Security Architecture
 
-**Sonos Beam Control Suite (`sonos-beam`)** is designed to operate with **zero cloud dependencies**. All Sonos UPnP/SOAP traffic (`:1400`), BeamLink dual-PC raw-PCM audio/control packets (`UDP :18422` / `:18423`), Android audio bridge control, and AI-agent MCP / REST / OpenAPI / SSE endpoints (`TCP :18420`) remain strictly on localhost or your private local/Tailscale network.
+**Sonos Beam Control Suite (`sonos-beam`)** communicates directly over LAN and loopback interfaces with no external relay servers. All Sonos UPnP/SOAP traffic (`:1400`), BeamLink dual-PC raw-PCM audio/control packets (`UDP :18422` / `:18423`), Android audio bridge control, and AI-agent MCP / REST / OpenAPI / SSE endpoints (`TCP :18420`) remain strictly on localhost or your private local/Tailscale network.
 
 ### Built-In Guardrails
 
