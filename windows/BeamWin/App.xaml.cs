@@ -80,6 +80,20 @@ public partial class App : System.Windows.Application
             return;
         }
 
+        // Scheduled Tasks default to Priority=7 (BelowNormal), which starves real-time WASAPI/UDP audio.
+        // Elevate the interactive tray daemon to AboveNormal so BeamLink stays glitch-free under load.
+        try
+        {
+            using var proc = System.Diagnostics.Process.GetCurrentProcess();
+            if (proc.PriorityClass is System.Diagnostics.ProcessPriorityClass.BelowNormal
+                or System.Diagnostics.ProcessPriorityClass.Idle
+                or System.Diagnostics.ProcessPriorityClass.Normal)
+            {
+                proc.PriorityClass = System.Diagnostics.ProcessPriorityClass.AboveNormal;
+            }
+        }
+        catch { }
+
         _wakeEvent = new EventWaitHandle(false, EventResetMode.AutoReset, WakeEventName);
         _wakeRegistration = ThreadPool.RegisterWaitForSingleObject(
             _wakeEvent,

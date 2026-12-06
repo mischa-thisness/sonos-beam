@@ -26,17 +26,19 @@ Measured via `macos/cli/measure_latency.swift` (3-chirp acoustic loopback benchm
 Identical binary + JSON protocol implemented in `macos/BeamApp/BeamLinkEngine.swift`, `windows/BeamWin/Services/BeamLinkEngine.cs`, and `android/BeamPixel/.../BeamLinkUdpPacket.kt`:
 
 ### Audio Stream — `UDP :18422`
-- **Packet Size:** `784 bytes` total (safely below Tailscale's 1280 MTU — zero fragmentation)
+- **Packet Size:** `1168 bytes` (`flags=2`, 24-bit lossless desktop peer) or `784 bytes` (`flags=0|1`, 16-bit fallback / Android) — both safely below Tailscale's 1280 MTU (zero fragmentation)
 - **16-byte Little-Endian Header:**
   - Bytes `0..3`: Magic `"BLNK"` (`0x42, 0x4C, 0x4E, 0x4B`)
   - Byte `4`: Protocol version (`1`)
   - Byte `5`: Flags:
-    - `0` = Desktop Peer interleaved `int16 LE` stereo PCM → fed to `ring` (must originate from allowlisted peer IP in `link_peer_ip` / `link_peer_ips`)
+    - `0` = Desktop Peer interleaved `int16 LE` stereo PCM (TPDF-dithered fallback for legacy peers) → fed to `ring` (must originate from allowlisted peer IP in `link_peer_ip` / `link_peer_ips`)
     - `1` = **Android Direct UDP** interleaved `int16 LE` stereo PCM → fed to `pixelRing` (must originate from allowlisted IP in `pixel_allowed_ips` / `pixel_lan_ip` / `pixel_tailscale_ip` / optional `~/.config/pixel-bridge/config.json`; 3.5 s inactivity auto-timeout)
+    - `2` = Desktop Peer **lossless `int24 LE` stereo PCM** (auto-negotiated via `"pcm24": true` in UDP `:18423` heartbeats/pongs, matching 48 kHz / 24-bit USB SPDIF end-to-end) → fed to `ring`
   - Bytes `6..7`: `frames` (`uint16 LE`, `192` frames = `4.0 ms` @ 48 kHz)
-  - Bytes `8..11`: `seq` (`uint32 LE`, monotonic sequence counter)
+  - Bytes `8..11`: `seq` (`uint32 LE`, monotonic sequence counter; receivers track `packets_lost` and drop stale/reordered duplicates)
   - Bytes `12..15`: `sr` (`uint32 LE`, `48000`)
-- **Payload (`16..783`):** `192 * 4 = 768 bytes` interleaved `int16 LE` stereo PCM.
+- **Payload:** `192 * 6 = 1152 bytes` interleaved `int24 LE` stereo PCM (`flags=2`) or `192 * 4 = 768 bytes` interleaved `int16 LE` stereo PCM (`flags=0|1`).
+- **Adaptive Jitter Buffer & DSP:** Regulates **post-pull** headroom (`avail - pullQuantum`) to `target_buffer_ms` (keeping full jitter cushion even on 10 ms / 480-frame Windows WASAPI shared periods), uses 4-point Cubic Hermite (Catmull-Rom) interpolation with ±600 ppm pitch-transparent crystal-drift lock, and a bit-transparent `-0.17 dBFS` (`0.98`) soft-clip limiter.
 - **Silence Gate:** Stops transmitting after `1.5 s` of `< 1e-4` peak silence; wakes immediately on first non-zero sample. Both macOS and Windows Host receivers tear down their output engine after `8 s` idle (lazy 0%-CPU standby) and wake instantaneously on first peer or Android packet.
 
 ### Control & Multi-Route RTT Probe — `UDP :18423` (UTF-8 JSON, Peer-IP Allowlisted)

@@ -20,13 +20,10 @@ swiftc -O -whole-module-optimization \
   -o "$OUT_BIN"
 
 echo "==> 2. Installing & signing ${APP_BUNDLE}..."
-pkill -x Beam 2>/dev/null || true
-sleep 0.3
 mkdir -p "${APP_BUNDLE}/Contents/MacOS"
-cp "$OUT_BIN" "${APP_BUNDLE}/Contents/MacOS/Beam"
+chmod +x "$OUT_BIN"
+mv -f "$OUT_BIN" "${APP_BUNDLE}/Contents/MacOS/Beam"
 cp "${DIR}/Info.plist" "${APP_BUNDLE}/Contents/Info.plist"
-chmod +x "${APP_BUNDLE}/Contents/MacOS/Beam"
-rm -f "$OUT_BIN"
 
 SIGN_ID="${BEAM_SIGN_IDENTITY:-${CODESIGN_IDENTITY:-${SIGN_IDENTITY:-}}}"
 if [ -z "$SIGN_ID" ]; then
@@ -38,4 +35,11 @@ else
   codesign --force --deep --sign - --identifier "us.thisness.beam" "$APP_BUNDLE"
 fi
 codesign --verify --deep --strict "$APP_BUNDLE"
+
+# Restart cleanly AFTER signing so launchd KeepAlive never respawns a pre-copy/unsigned binary
+if launchctl print "gui/$(id -u)/us.thisness.beam" >/dev/null 2>&1; then
+  launchctl kickstart -k "gui/$(id -u)/us.thisness.beam"
+else
+  pkill -x Beam 2>/dev/null || true
+fi
 ls -lh "${APP_BUNDLE}/Contents/MacOS/Beam"

@@ -52,12 +52,14 @@ struct BeamLinkSnapshot: Equatable {
     var txRms: Float = 0
     var packetsRx: UInt64 = 0
     var packetsTx: UInt64 = 0
+    var packetsLost: UInt64 = 0
     var underruns: UInt64 = 0
+    var wireBits: Int = 16
     var blackHoleReady: Bool = false
     var statusDetail: String = "Standby"
 }
 
-// Lock-free-style ring buffer with smooth fractional clock-drift compensation (10-30 ppm crystal match)
+// Lock-free-style ring buffer with smooth fractional clock-drift compensation (10-50 ppm crystal match)
 final class AdaptiveAudioRingBuffer: @unchecked Sendable {
     private let capacity: Int
     private let maxCreepFrames: Int
@@ -66,6 +68,8 @@ final class AdaptiveAudioRingBuffer: @unchecked Sendable {
     private var writeIdx: Int = 0
     private var readPos: Double = 0.0
     private var availableFrames: Int = 0
+    private var pullQuantumFrames: Int
+    private var prevPullFrames: Int = 0
     private var avgFill: Double
     private var primed: Bool = false
     private var fadeInRemaining: Int = 0
@@ -77,20 +81,33 @@ final class AdaptiveAudioRingBuffer: @unchecked Sendable {
     var underrunCount: UInt64 = 0
     var currentRms: Float = 0
 
-    init(capacity: Int = 8192, targetFrames: Int = 480, maxCreepFrames: Int = 1920) {
+    init(capacity: Int = 8192, targetFrames: Int = 480, maxCreepFrames: Int = 1920, pullQuantumFrames: Int = 64) {
         self.capacity = capacity
         self.targetFrames = targetFrames
         self.maxCreepFrames = maxCreepFrames
+        self.pullQuantumFrames = max(32, min(960, pullQuantumFrames))
         self.avgFill = Double(targetFrames)
         self.left = [Float](repeating: 0, count: capacity)
         self.right = [Float](repeating: 0, count: capacity)
     }
 
+    func setPullQuantumFrames(_ frames: Int) {
+        os_unfair_lock_lock(&lock)
+        pullQuantumFrames = max(32, min(960, frames))
+        prevPullFrames = 0
+        os_unfair_lock_unlock(&lock)
+    }
+
     func reset() {
         os_unfair_lock_lock(&lock)
+        for i in 0..<capacity {
+            left[i] = 0
+            right[i] = 0
+        }
         writeIdx = 0
         readPos = 0.0
         availableFrames = 0
+        prevPullFrames = 0
         primed = false
         fadeInRemaining = 0
         avgFill = Double(targetFrames)
@@ -101,18 +118,36 @@ final class AdaptiveAudioRingBuffer: @unchecked Sendable {
         os_unfair_lock_unlock(&lock)
     }
 
-    func pushInt16Stereo(_ samples: UnsafePointer<Int16>, frameCount: Int) {
-        guard frameCount > 0 else { return }
-        os_unfair_lock_lock(&lock)
+    private func preparePushLocked(frameCount: Int) {
         let cap = capacity
-        let maxAllowed = min(cap - 256, targetFrames + maxCreepFrames)
+        let effectiveTarget = targetFrames + pullQuantumFrames
+        let maxAllowed = min(cap - 256, effectiveTarget + maxCreepFrames)
         if availableFrames + frameCount > maxAllowed {
-            // Trim oldest excess back to targetFrames cleanly
-            let drop = (availableFrames + frameCount) - targetFrames
+            // Trim oldest excess back to effectiveTarget cleanly
+            let drop = (availableFrames + frameCount) - effectiveTarget
             let actualDrop = min(drop, availableFrames)
             readPos = (readPos + Double(actualDrop)).truncatingRemainder(dividingBy: Double(cap))
             availableFrames -= actualDrop
         }
+    }
+
+    private func finishPushLocked(frameCount: Int, sumSq: Float) {
+        availableFrames += frameCount
+        let primeThreshold = targetFrames + pullQuantumFrames
+        if !primed && availableFrames >= primeThreshold {
+            primed = true
+            avgFill = Double(targetFrames)
+            fadeInRemaining = 96 // 2 ms de-click ramp
+        }
+        let rms = sqrtf(sumSq / Float(max(1, frameCount * 2)))
+        currentRms = currentRms * 0.7 + rms * 0.3
+    }
+
+    func pushInt16Stereo(_ samples: UnsafePointer<Int16>, frameCount: Int) {
+        guard frameCount > 0 else { return }
+        os_unfair_lock_lock(&lock)
+        let cap = capacity
+        preparePushLocked(frameCount: frameCount)
 
         let scale: Float = 1.0 / 32768.0
         var sumSq: Float = 0
@@ -125,27 +160,75 @@ final class AdaptiveAudioRingBuffer: @unchecked Sendable {
             if writeIdx >= cap { writeIdx = 0 }
             sumSq += l * l + r * r
         }
-        availableFrames += frameCount
-        if !primed && availableFrames >= targetFrames {
-            primed = true
-            fadeInRemaining = 96 // 2 ms de-click ramp
+        finishPushLocked(frameCount: frameCount, sumSq: sumSq)
+        os_unfair_lock_unlock(&lock)
+    }
+
+    func pushInt24Stereo(_ bytes: UnsafePointer<UInt8>, frameCount: Int) {
+        guard frameCount > 0 else { return }
+        os_unfair_lock_lock(&lock)
+        let cap = capacity
+        preparePushLocked(frameCount: frameCount)
+
+        let scale: Float = 1.0 / 8388608.0
+        var sumSq: Float = 0
+        for i in 0..<frameCount {
+            let o = i * 6
+            let uL: UInt32 = (UInt32(bytes[o]) << 8) | (UInt32(bytes[o + 1]) << 16) | (UInt32(bytes[o + 2]) << 24)
+            let uR: UInt32 = (UInt32(bytes[o + 3]) << 8) | (UInt32(bytes[o + 4]) << 16) | (UInt32(bytes[o + 5]) << 24)
+            let l = Float(Int32(bitPattern: uL) >> 8) * scale
+            let r = Float(Int32(bitPattern: uR) >> 8) * scale
+            left[writeIdx] = l
+            right[writeIdx] = r
+            writeIdx += 1
+            if writeIdx >= cap { writeIdx = 0 }
+            sumSq += l * l + r * r
         }
-        let rms = sqrtf(sumSq / Float(max(1, frameCount * 2)))
-        currentRms = currentRms * 0.7 + rms * 0.3
+        finishPushLocked(frameCount: frameCount, sumSq: sumSq)
         os_unfair_lock_unlock(&lock)
     }
 
     private static func softClip(_ x: Float) -> Float {
-        let knee: Float = 0.90
+        // Bit-transparent up to -0.17 dBFS (0.98); smoothly catches mixed-stream overs < 1.0
+        let knee: Float = 0.98
         let a = fabsf(x)
         if a <= knee { return x }
         let excess = a - knee
-        let shaped = knee + 0.10 * (excess / (0.10 + excess))
+        let shaped = knee + 0.019 * (excess / (0.019 + excess))
         return x < 0 ? -shaped : shaped
+    }
+
+    private static func cubicHermite(_ ym1: Float, _ y0: Float, _ y1: Float, _ y2: Float, _ t: Float) -> Float {
+        let c1 = 0.5 * (y1 - ym1)
+        let c2 = ym1 - 2.5 * y0 + 2.0 * y1 - 0.5 * y2
+        let c3 = 0.5 * (y2 - ym1) + 1.5 * (y0 - y1)
+        return ((c3 * t + c2) * t + c1) * t + y0
+    }
+
+    private func observePullQuantumLocked(frameCount: Int) {
+        if frameCount >= 32 && frameCount <= 960 {
+            if frameCount == prevPullFrames {
+                pullQuantumFrames = frameCount
+            }
+            prevPullFrames = frameCount
+        }
+    }
+
+    private func computeDriftStepLocked(availNow: Int, frameCount: Int) -> Double {
+        // Regulate POST-PULL headroom (availNow - frameCount) to targetFrames so large pull blocks
+        // (e.g. Bluetooth 512f or Windows 480f) always retain targetFrames of genuine jitter cushion.
+        let predictedPostAvail = max(0, availNow - frameCount)
+        let dt = max(0.0005, min(0.05, Double(frameCount) / 48000.0))
+        let alpha = 1.0 - exp(-dt / 0.5) // callback-size-invariant 500ms EMA
+        avgFill += (Double(predictedPostAvail) - avgFill) * alpha
+        let err = avgFill - Double(targetFrames)
+        if abs(err) < 72.0 { return 1.0 } // +/- 1.5ms unity deadband
+        return 1.0 + max(-0.0006, min(0.0006, err / 1_200_000.0)) // +/- 600 ppm pitch-transparent lock
     }
 
     func pullFloatStereo(outPtr: UnsafeMutablePointer<Float>, frameCount: Int, gain: Float, muted: Bool) -> Double {
         os_unfair_lock_lock(&lock)
+        observePullQuantumLocked(frameCount: frameCount)
         let cap = capacity
         let availNow = availableFrames
 
@@ -173,19 +256,15 @@ final class AdaptiveAudioRingBuffer: @unchecked Sendable {
             return 0.0
         }
 
-        // Smooth crystal-drift tracking (+/- 0.15% max, inaudible)
-        avgFill = avgFill * 0.992 + Double(availNow) * 0.008
-        let err = avgFill - Double(targetFrames)
-        var step = 1.0 + max(-0.0015, min(0.0015, err / 480_000.0))
-        if abs(err) < 48.0 { step = 1.0 } // deadband +/- 1 ms = exact 1:1 unity playback
-
+        let step = computeDriftStepLocked(availNow: availNow, frameCount: frameCount)
         let effectiveGain: Float = muted ? 0.0 : gain
         var consumed = 0
         var rp = readPos
         var didUnderrunThisBlock = false
 
         for i in 0..<frameCount {
-            if availableFrames - consumed < 2 {
+            let rem = availableFrames - consumed
+            if rem < 2 {
                 // Mid-block underrun: smooth fade out (count once per block, not per sample)
                 lastL *= 0.88
                 lastR *= 0.88
@@ -201,10 +280,23 @@ final class AdaptiveAudioRingBuffer: @unchecked Sendable {
                 continue
             }
             let idx0 = Int(rp) % cap
-            let idx1 = (idx0 + 1) % cap
             let frac = Float(rp - floor(rp))
-            var l = (left[idx0] * (1.0 - frac) + left[idx1] * frac) * effectiveGain
-            var r = (right[idx0] * (1.0 - frac) + right[idx1] * frac) * effectiveGain
+            var l: Float
+            var r: Float
+            if frac < 1e-6 {
+                l = left[idx0] * effectiveGain
+                r = right[idx0] * effectiveGain
+            } else if rem >= 3 {
+                let idxM1 = idx0 == 0 ? cap - 1 : idx0 - 1
+                let idx1 = idx0 + 1 == cap ? 0 : idx0 + 1
+                let idx2 = idx1 + 1 == cap ? 0 : idx1 + 1
+                l = Self.cubicHermite(left[idxM1], left[idx0], left[idx1], left[idx2], frac) * effectiveGain
+                r = Self.cubicHermite(right[idxM1], right[idx0], right[idx1], right[idx2], frac) * effectiveGain
+            } else {
+                let idx1 = idx0 + 1 == cap ? 0 : idx0 + 1
+                l = (left[idx0] * (1.0 - frac) + left[idx1] * frac) * effectiveGain
+                r = (right[idx0] * (1.0 - frac) + right[idx1] * frac) * effectiveGain
+            }
 
             if fadeInRemaining > 0 {
                 let f = Float(96 - fadeInRemaining) / 96.0
@@ -238,6 +330,7 @@ final class AdaptiveAudioRingBuffer: @unchecked Sendable {
     /// Zero-allocation additive mixer into an already-populated float stereo buffer (with smooth soft-clip knee).
     func pullAndMixFloatStereo(into outPtr: UnsafeMutablePointer<Float>, frameCount: Int, gain: Float, muted: Bool) -> Double {
         os_unfair_lock_lock(&lock)
+        observePullQuantumLocked(frameCount: frameCount)
         let cap = capacity
         let availNow = availableFrames
 
@@ -266,18 +359,15 @@ final class AdaptiveAudioRingBuffer: @unchecked Sendable {
             return 0.0
         }
 
-        avgFill = avgFill * 0.992 + Double(availNow) * 0.008
-        let err = avgFill - Double(targetFrames)
-        var step = 1.0 + max(-0.0015, min(0.0015, err / 480_000.0))
-        if abs(err) < 48.0 { step = 1.0 }
-
+        let step = computeDriftStepLocked(availNow: availNow, frameCount: frameCount)
         let effectiveGain: Float = muted ? 0.0 : gain
         var consumed = 0
         var rp = readPos
         var didUnderrunThisBlock = false
 
         for i in 0..<frameCount {
-            if availableFrames - consumed < 2 {
+            let rem = availableFrames - consumed
+            if rem < 2 {
                 lastL *= 0.88
                 lastR *= 0.88
                 outPtr[i * 2] = Self.softClip(outPtr[i * 2] + lastL)
@@ -292,10 +382,23 @@ final class AdaptiveAudioRingBuffer: @unchecked Sendable {
                 continue
             }
             let idx0 = Int(rp) % cap
-            let idx1 = (idx0 + 1) % cap
             let frac = Float(rp - floor(rp))
-            var l = (left[idx0] * (1.0 - frac) + left[idx1] * frac) * effectiveGain
-            var r = (right[idx0] * (1.0 - frac) + right[idx1] * frac) * effectiveGain
+            var l: Float
+            var r: Float
+            if frac < 1e-6 {
+                l = left[idx0] * effectiveGain
+                r = right[idx0] * effectiveGain
+            } else if rem >= 3 {
+                let idxM1 = idx0 == 0 ? cap - 1 : idx0 - 1
+                let idx1 = idx0 + 1 == cap ? 0 : idx0 + 1
+                let idx2 = idx1 + 1 == cap ? 0 : idx1 + 1
+                l = Self.cubicHermite(left[idxM1], left[idx0], left[idx1], left[idx2], frac) * effectiveGain
+                r = Self.cubicHermite(right[idxM1], right[idx0], right[idx1], right[idx2], frac) * effectiveGain
+            } else {
+                let idx1 = idx0 + 1 == cap ? 0 : idx0 + 1
+                l = (left[idx0] * (1.0 - frac) + left[idx1] * frac) * effectiveGain
+                r = (right[idx0] * (1.0 - frac) + right[idx1] * frac) * effectiveGain
+            }
 
             if fadeInRemaining > 0 {
                 let f = Float(96 - fadeInRemaining) / 96.0
@@ -345,7 +448,7 @@ final class BeamLinkEngine: @unchecked Sendable {
     private var txAddrLock = os_unfair_lock_s()
     private var txAddr = sockaddr_in()
     private var txAddrValid = false
-    private var txPacketBuf = [UInt8](repeating: 0, count: 16 + 192 * 4)
+    private var txPacketBuf = [UInt8](repeating: 0, count: 16 + 192 * 6)
 
     private var mode: BeamLinkMode = .auto
     private var hostOutputMode: String = "follow" // follow | spdif
@@ -365,7 +468,13 @@ final class BeamLinkEngine: @unchecked Sendable {
     private var currentBufferMs: Double = 0
     private var packetsRx: UInt64 = 0
     private var packetsTx: UInt64 = 0
+    private var packetsLost: UInt64 = 0
     private var txSeq: UInt32 = 0
+    private var hasRxSeq: Bool = false
+    private var expectedRxSeq: UInt32 = 0
+    private var lastPeerPktTime: CFAbsoluteTime = 0
+    private var peerSupportsPcm24: Bool = false
+    private var activeWireBits: Int = 16
     private var txRms: Float = 0
     private var statusDetail: String = "Standby"
 
@@ -392,6 +501,7 @@ final class BeamLinkEngine: @unchecked Sendable {
     private var clientBlackHoleDeviceId: AudioDeviceID = 0
     private var clientBlackHoleListener: AudioObjectPropertyListenerBlock?
     private var clientCaptureBufFrames: UInt32 = 192
+    private var lastBufEnforceTime: CFAbsoluteTime = 0
     private var clientSilenceProbeAfter: Date = .distantPast
     private var clientSilenceProbeBackoffSec: Double = 30.0
     private var previousOutputBeforeClient: String?
@@ -400,9 +510,10 @@ final class BeamLinkEngine: @unchecked Sendable {
     private var lastEmittedKey: String = ""
 
     // Capture packetizer staging buffer
-    private var txAccum = [Int16](repeating: 0, count: 192 * 2)
+    private var txAccum = [Float](repeating: 0, count: 192 * 2)
     private var txAccumFrames: Int = 0
     private var txSilentFrames: Int = 0
+    private var ditherRng: UInt32 = 0x9E3779B9
     private var captureBuf = [Float](repeating: 0, count: 4096)
 
     var onStateChanged: ((BeamLinkSnapshot) -> Void)?
@@ -517,7 +628,7 @@ final class BeamLinkEngine: @unchecked Sendable {
         installCoreAudioListeners()
 
         DispatchQueue.global(qos: .userInteractive).async { [weak self] in self?.audioRecvLoop() }
-        DispatchQueue.global(qos: .utility).async { [weak self] in self?.ctrlRecvLoop() }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in self?.ctrlRecvLoop() }
         DispatchQueue.global(qos: .utility).async { [weak self] in self?.heartbeatLoop() }
     }
 
@@ -776,7 +887,9 @@ final class BeamLinkEngine: @unchecked Sendable {
             txRms: txRms,
             packetsRx: packetsRx,
             packetsTx: packetsTx,
+            packetsLost: packetsLost,
             underruns: ring.underrunCount,
+            wireBits: activeWireBits,
             blackHoleReady: cachedBlackHoleReady,
             statusDetail: statusDetail
         )
@@ -833,7 +946,9 @@ final class BeamLinkEngine: @unchecked Sendable {
             "tx_rms": Double(s.txRms),
             "packets_rx": s.packetsRx,
             "packets_tx": s.packetsTx,
+            "packets_lost": s.packetsLost,
             "underruns": s.underruns,
+            "wire_bits": s.wireBits,
             "blackhole_ready": s.blackHoleReady,
             "pixel_direct_udp_active": pxUdp.active,
             "pixel_direct_udp_ip": pxUdp.sourceIp,
@@ -1036,6 +1151,7 @@ final class BeamLinkEngine: @unchecked Sendable {
     private func startHostReceiver(deviceId: AudioDeviceID) {
         stopAudioUnits(restoreOutput: false)
         ring.reset()
+        hasRxSeq = false
 
         var desc = AudioComponentDescription(
             componentType: kAudioUnitType_Output,
@@ -1056,6 +1172,11 @@ final class BeamLinkEngine: @unchecked Sendable {
             var bufFrames: UInt32 = 64
             var baddr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyBufferFrameSize, mScope: kAudioDevicePropertyScopeOutput, mElement: kAudioObjectPropertyElementMain)
             AudioObjectSetPropertyData(dev, &baddr, 0, nil, 4, &bufFrames)
+            ring.setPullQuantumFrames(64)
+            pixelRing.setPullQuantumFrames(64)
+        } else {
+            ring.setPullQuantumFrames(512)
+            pixelRing.setPullQuantumFrames(512)
         }
 
         var fmt = AudioStreamBasicDescription(
@@ -1185,11 +1306,24 @@ final class BeamLinkEngine: @unchecked Sendable {
         }
     }
 
-    private func setClientBufferFrames(dev: AudioDeviceID, frames: UInt32) {
+    private func setClientBufferFrames(dev: AudioDeviceID, frames: UInt32, audioUnit: AudioUnit? = nil) {
         var bufFrames = frames
-        var baddr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyBufferFrameSize, mScope: kAudioDevicePropertyScopeInput, mElement: kAudioObjectPropertyElementMain)
-        AudioObjectSetPropertyData(dev, &baddr, 0, nil, 4, &bufFrames)
-        clientCaptureBufFrames = frames
+        if let au = audioUnit ?? inAU {
+            AudioUnitSetProperty(au, kAudioDevicePropertyBufferFrameSize, kAudioUnitScope_Global, 0, &bufFrames, 4)
+        }
+        var gaddr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyBufferFrameSize, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        AudioObjectSetPropertyData(dev, &gaddr, 0, nil, 4, &bufFrames)
+        var iaddr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyBufferFrameSize, mScope: kAudioDevicePropertyScopeInput, mElement: kAudioObjectPropertyElementMain)
+        AudioObjectSetPropertyData(dev, &iaddr, 0, nil, 4, &bufFrames)
+
+        // Read back the actual negotiated device buffer size instead of assuming CoreAudio honored it.
+        var actual: UInt32 = frames
+        var sz: UInt32 = 4
+        if AudioObjectGetPropertyData(dev, &gaddr, 0, nil, &sz, &actual) == noErr, actual > 0 {
+            clientCaptureBufFrames = actual
+        } else {
+            clientCaptureBufFrames = frames
+        }
     }
 
     private func stopClientCaptureIdle() {
@@ -1317,7 +1451,7 @@ final class BeamLinkEngine: @unchecked Sendable {
         AudioUnitSetProperty(iau, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &dev, 4)
 
         // 192 frames (4.0 ms) matches Self.packetFrames 1:1 (zero extra latency, 3x fewer interrupts, 0 <2ms deadlines!)
-        setClientBufferFrames(dev: dev, frames: bufferFrames)
+        setClientBufferFrames(dev: dev, frames: bufferFrames, audioUnit: iau)
 
         var fmt = AudioStreamBasicDescription(
             mSampleRate: Self.sampleRate,
@@ -1401,32 +1535,45 @@ final class BeamLinkEngine: @unchecked Sendable {
         } else {
             txSilentFrames = 0
             clientSilenceProbeBackoffSec = 30.0
-            if clientCaptureBufFrames > 192 {
-                let dev = clientBlackHoleDeviceId
-                if dev != 0 {
-                    roleQueue.async { [weak self] in
-                        guard let self = self, self.inAU != nil, self.clientCaptureBufFrames > 192 else { return }
-                        self.setClientBufferFrames(dev: dev, frames: 192)
-                        self.stateLock.lock()
-                        self.statusDetail = "Streaming BlackHole → \(self.remotePeerName)"
-                        self.stateLock.unlock()
-                        self.emitSnapshot()
+            // Detect BOTH internal 512f standby AND external apps (e.g. Chrome) bumping BlackHole back to 512f!
+            if frameCount > 192 || clientCaptureBufFrames > 192 {
+                let nowT = CFAbsoluteTimeGetCurrent()
+                if nowT - lastBufEnforceTime >= 2.0 {
+                    lastBufEnforceTime = nowT
+                    let dev = clientBlackHoleDeviceId
+                    if dev != 0 {
+                        roleQueue.async { [weak self] in
+                            guard let self = self, self.inAU != nil else { return }
+                            self.setClientBufferFrames(dev: dev, frames: 192, audioUnit: self.inAU)
+                            self.stateLock.lock()
+                            self.statusDetail = "Streaming BlackHole → \(self.remotePeerName)"
+                            self.stateLock.unlock()
+                            self.emitSnapshot()
+                        }
                     }
                 }
             }
         }
 
         for i in 0..<frameCount {
-            let l = max(-1.0, min(1.0, captureBuf[i * 2]))
-            let r = max(-1.0, min(1.0, captureBuf[i * 2 + 1]))
-            txAccum[txAccumFrames * 2] = Int16(l * 32767.0)
-            txAccum[txAccumFrames * 2 + 1] = Int16(r * 32767.0)
+            txAccum[txAccumFrames * 2] = max(-1.0, min(1.0, captureBuf[i * 2]))
+            txAccum[txAccumFrames * 2 + 1] = max(-1.0, min(1.0, captureBuf[i * 2 + 1]))
             txAccumFrames += 1
             if txAccumFrames >= Self.packetFrames {
                 sendAudioPacket(frames: Self.packetFrames)
                 txAccumFrames = 0
             }
         }
+    }
+
+    private func nextTpdfDither16() -> Float {
+        var x = ditherRng
+        x ^= x &<< 13; x ^= x &>> 17; x ^= x &<< 5
+        let r1 = Int32(x & 0xFFFF)
+        x ^= x &<< 13; x ^= x &>> 17; x ^= x &<< 5
+        let r2 = Int32(x & 0xFFFF)
+        ditherRng = (x == 0) ? 0x9E3779B9 : x
+        return Float(r1 - r2) * (1.0 / 65536.0)
     }
 
     private func sendAudioPacket(frames: Int) {
@@ -1438,13 +1585,15 @@ final class BeamLinkEngine: @unchecked Sendable {
         os_unfair_lock_unlock(&txAddrLock)
         guard ok else { return }
 
-        let totalBytes = 16 + frames * 4
+        let use24 = peerSupportsPcm24
+        activeWireBits = use24 ? 24 : 16
+        let totalBytes = 16 + frames * (use24 ? 6 : 4)
         if txPacketBuf.count < totalBytes {
             txPacketBuf = [UInt8](repeating: 0, count: totalBytes)
         }
         txPacketBuf[0] = 0x42; txPacketBuf[1] = 0x4C; txPacketBuf[2] = 0x4E; txPacketBuf[3] = 0x4B // "BLNK"
         txPacketBuf[4] = 1 // version
-        txPacketBuf[5] = 0 // int16 stereo
+        txPacketBuf[5] = use24 ? 2 : 0 // 2 = int24 LE stereo, 0 = int16 LE stereo
         let f16 = UInt16(frames)
         txPacketBuf[6] = UInt8(f16 & 0xFF)
         txPacketBuf[7] = UInt8((f16 >> 8) & 0xFF)
@@ -1460,11 +1609,23 @@ final class BeamLinkEngine: @unchecked Sendable {
         txPacketBuf[14] = UInt8((sr >> 16) & 0xFF)
         txPacketBuf[15] = UInt8((sr >> 24) & 0xFF)
 
-        txAccum.withUnsafeBytes { raw in
-            guard let src = raw.baseAddress else { return }
-            txPacketBuf.withUnsafeMutableBytes { dstRaw in
-                guard let dst = dstRaw.baseAddress else { return }
-                memcpy(dst.advanced(by: 16), src, frames * 4)
+        var dst = 16
+        if use24 {
+            for i in 0..<(frames * 2) {
+                let s24 = Int32(max(-8388608, min(8388607, Int(lrintf(txAccum[i] * 8388607.0)))))
+                let u24 = UInt32(bitPattern: s24)
+                txPacketBuf[dst] = UInt8(u24 & 0xFF)
+                txPacketBuf[dst + 1] = UInt8((u24 >> 8) & 0xFF)
+                txPacketBuf[dst + 2] = UInt8((u24 >> 16) & 0xFF)
+                dst += 3
+            }
+        } else {
+            for i in 0..<(frames * 2) {
+                let s16 = Int16(max(-32768, min(32767, Int(lrintf(txAccum[i] * 32767.0 + nextTpdfDither16())))))
+                let u16 = UInt16(bitPattern: s16)
+                txPacketBuf[dst] = UInt8(u16 & 0xFF)
+                txPacketBuf[dst + 1] = UInt8((u16 >> 8) & 0xFF)
+                dst += 2
             }
         }
 
@@ -1496,6 +1657,7 @@ final class BeamLinkEngine: @unchecked Sendable {
             inAU = nil
         }
         ring.reset()
+        hasRxSeq = false
         if restoreOutput {
             removeBlackHoleActivityListener()
             // Only restore previous output if macOS is STILL on BlackHole (never clobber newly plugged-in Headphones!)
@@ -1522,8 +1684,10 @@ final class BeamLinkEngine: @unchecked Sendable {
         var yes: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
         setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &yes, socklen_t(MemoryLayout<Int32>.size))
-        var rcvBuf: Int32 = 262144
+        var rcvBuf: Int32 = 524288
         setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, socklen_t(MemoryLayout<Int32>.size))
+        var sndBuf: Int32 = 262144
+        setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size))
         var tv = timeval(tv_sec: 1, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
@@ -1587,7 +1751,8 @@ final class BeamLinkEngine: @unchecked Sendable {
                 guard buf[0] == 0x42 && buf[1] == 0x4C && buf[2] == 0x4E && buf[3] == 0x4B && buf[4] == 1 else { return }
                 let flags = buf[5]
                 let frames = Int(UInt16(buf[6]) | (UInt16(buf[7]) << 8))
-                if frames <= 0 || 16 + frames * 4 > n { return }
+                let bytesPerFrame = (flags == 2) ? 6 : 4
+                if frames <= 0 || 16 + frames * bytesPerFrame > n { return }
 
                 var sinAddr = src.sin_addr
                 inet_ntop(AF_INET, &sinAddr, &ipBuf, socklen_t(INET_ADDRSTRLEN))
@@ -1631,9 +1796,31 @@ final class BeamLinkEngine: @unchecked Sendable {
                     return
                 }
 
-                // flags == 0: Symmetrical Peer PC BeamLink UDP audio
+                // flags == 0 (int16) or flags == 2 (int24): Symmetrical Peer PC BeamLink UDP audio
+                guard flags == 0 || flags == 2 else { return }
                 guard isAllowedPeerIP(srcIp) else { return }
                 if activeRole == .host {
+                    let seq: UInt32 = UInt32(buf[8]) | (UInt32(buf[9]) << 8) | (UInt32(buf[10]) << 16) | (UInt32(buf[11]) << 24)
+                    let nowT = CFAbsoluteTimeGetCurrent()
+                    if !hasRxSeq || (nowT - lastPeerPktTime) > 0.25 {
+                        hasRxSeq = true
+                        expectedRxSeq = seq &+ 1
+                    } else {
+                        let delta = Int32(bitPattern: seq &- expectedRxSeq)
+                        if delta == 0 {
+                            expectedRxSeq = seq &+ 1
+                        } else if delta > 0 && delta < 500 {
+                            packetsLost &+= UInt64(delta)
+                            expectedRxSeq = seq &+ 1
+                        } else if delta < 0 && delta > -64 {
+                            // Stale/duplicate/reordered packet — drop cleanly
+                            return
+                        } else {
+                            expectedRxSeq = seq &+ 1
+                        }
+                    }
+                    lastPeerPktTime = nowT
+
                     stateLock.lock()
                     lastAudioRxTime = Date()
                     let needStart = (outAU == nil)
@@ -1641,9 +1828,16 @@ final class BeamLinkEngine: @unchecked Sendable {
                     if needStart {
                         ensureHostReceiverActive()
                     }
+                    activeWireBits = (flags == 2) ? 24 : 16
                     buf.withUnsafeBytes { raw in
-                        let pcmPtr = raw.baseAddress!.advanced(by: 16).assumingMemoryBound(to: Int16.self)
-                        ring.pushInt16Stereo(pcmPtr, frameCount: frames)
+                        guard let base = raw.baseAddress else { return }
+                        if flags == 2 {
+                            let pcm24Ptr = base.advanced(by: 16).assumingMemoryBound(to: UInt8.self)
+                            ring.pushInt24Stereo(pcm24Ptr, frameCount: frames)
+                        } else {
+                            let pcm16Ptr = base.advanced(by: 16).assumingMemoryBound(to: Int16.self)
+                            ring.pushInt16Stereo(pcm16Ptr, frameCount: frames)
+                        }
                     }
                     packetsRx &+= 1
                 }
@@ -1678,6 +1872,7 @@ final class BeamLinkEngine: @unchecked Sendable {
                 if kind == "hb" {
                     let ts = (json["ts"] as? Double) ?? 0
                     let pName = (json["peer"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    if let p24 = json["pcm24"] as? Bool { peerSupportsPcm24 = p24 }
                     stateLock.lock()
                     peerLastSeen = now
                     peerHasSpdif = (json["has_spdif"] as? Bool) ?? false
@@ -1703,6 +1898,7 @@ final class BeamLinkEngine: @unchecked Sendable {
                         "has_spdif": localSpdif,
                         "role": localRole,
                         "mode": localMode,
+                        "pcm24": true,
                         "echo_ts": ts,
                     ]
                     if let pdata = try? JSONSerialization.data(withJSONObject: pong) {
@@ -1714,6 +1910,7 @@ final class BeamLinkEngine: @unchecked Sendable {
                     let nowMs = now.timeIntervalSince1970 * 1000.0
                     let rtt = max(0.1, min(500.0, nowMs - echoTs))
                     let pName = (json["peer"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    if let p24 = json["pcm24"] as? Bool { peerSupportsPcm24 = p24 }
 
                     stateLock.lock()
                     peerLastSeen = now
@@ -1790,6 +1987,7 @@ final class BeamLinkEngine: @unchecked Sendable {
                     "has_spdif": localHasSpdif,
                     "role": activeRole.rawValue,
                     "mode": mode.rawValue,
+                    "pcm24": true,
                     "ts": nowMs,
                 ]
                 let cands = candidateIps.map { $0.ip }

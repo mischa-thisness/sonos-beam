@@ -38,7 +38,9 @@ public sealed class BeamLinkSnapshot
     public float TxRms { get; init; }
     public ulong PacketsRx { get; init; }
     public ulong PacketsTx { get; init; }
+    public ulong PacketsLost { get; init; }
     public ulong Underruns { get; init; }
+    public int WireBits { get; init; } = 16;
     public bool VirtualCableReady { get; init; }
     public string StatusDetail { get; init; } = "Standby";
 }
@@ -54,6 +56,8 @@ internal sealed class AdaptiveAudioRingBuffer
     private int _writeIdx;
     private double _readPos;
     private int _availableFrames;
+    private int _pullQuantumFrames;
+    private int _prevPullFrames;
     private double _avgFill;
     private bool _primed;
     private int _fadeInRemaining;
@@ -64,23 +68,36 @@ internal sealed class AdaptiveAudioRingBuffer
     public ulong UnderrunCount { get; private set; }
     public float CurrentRms { get; private set; }
 
-    public AdaptiveAudioRingBuffer(int capacity = 8192, int targetFrames = 480, int maxCreepFrames = 1920)
+    public AdaptiveAudioRingBuffer(int capacity = 8192, int targetFrames = 480, int maxCreepFrames = 1920, int pullQuantumFrames = 480)
     {
         _capacity = capacity;
         TargetFrames = targetFrames;
         _maxCreepFrames = maxCreepFrames;
+        _pullQuantumFrames = Math.Clamp(pullQuantumFrames, 32, 960);
         _avgFill = targetFrames;
         _left = new float[capacity];
         _right = new float[capacity];
+    }
+
+    public void SetPullQuantumFrames(int frames)
+    {
+        lock (_lock)
+        {
+            _pullQuantumFrames = Math.Clamp(frames, 32, 960);
+            _prevPullFrames = 0;
+        }
     }
 
     public void Reset()
     {
         lock (_lock)
         {
+            Array.Clear(_left, 0, _capacity);
+            Array.Clear(_right, 0, _capacity);
             _writeIdx = 0;
             _readPos = 0.0;
             _availableFrames = 0;
+            _prevPullFrames = 0;
             _primed = false;
             _fadeInRemaining = 0;
             _avgFill = TargetFrames;
@@ -91,20 +108,41 @@ internal sealed class AdaptiveAudioRingBuffer
         }
     }
 
+    private void PreparePushLocked(int frameCount)
+    {
+        int cap = _capacity;
+        int effectiveTarget = TargetFrames + _pullQuantumFrames;
+        int maxAllowed = Math.Min(cap - 256, effectiveTarget + _maxCreepFrames);
+        if (_availableFrames + frameCount > maxAllowed)
+        {
+            int drop = (_availableFrames + frameCount) - effectiveTarget;
+            int actualDrop = Math.Min(drop, _availableFrames);
+            _readPos = (_readPos + actualDrop) % cap;
+            _availableFrames -= actualDrop;
+        }
+    }
+
+    private void FinishPushLocked(int frameCount, float sumSq)
+    {
+        _availableFrames += frameCount;
+        int primeThreshold = TargetFrames + _pullQuantumFrames;
+        if (!_primed && _availableFrames >= primeThreshold)
+        {
+            _primed = true;
+            _avgFill = TargetFrames;
+            _fadeInRemaining = 96; // 2 ms de-click ramp
+        }
+        float rms = MathF.Sqrt(sumSq / Math.Max(1, frameCount * 2));
+        CurrentRms = CurrentRms * 0.7f + rms * 0.3f;
+    }
+
     public void PushInt16Stereo(ReadOnlySpan<byte> pcmBytes, int frameCount)
     {
         if (frameCount <= 0 || pcmBytes.Length < frameCount * 4) return;
         lock (_lock)
         {
             int cap = _capacity;
-            int maxAllowed = Math.Min(cap - 256, TargetFrames + _maxCreepFrames);
-            if (_availableFrames + frameCount > maxAllowed)
-            {
-                int drop = (_availableFrames + frameCount) - TargetFrames;
-                int actualDrop = Math.Min(drop, _availableFrames);
-                _readPos = (_readPos + actualDrop) % cap;
-                _availableFrames -= actualDrop;
-            }
+            PreparePushLocked(frameCount);
 
             const float scale = 1.0f / 32768.0f;
             float sumSq = 0f;
@@ -120,31 +158,87 @@ internal sealed class AdaptiveAudioRingBuffer
                 if (_writeIdx >= cap) _writeIdx = 0;
                 sumSq += l * l + r * r;
             }
-            _availableFrames += frameCount;
-            if (!_primed && _availableFrames >= TargetFrames)
+            FinishPushLocked(frameCount, sumSq);
+        }
+    }
+
+    public void PushInt24Stereo(ReadOnlySpan<byte> pcmBytes, int frameCount)
+    {
+        if (frameCount <= 0 || pcmBytes.Length < frameCount * 6) return;
+        lock (_lock)
+        {
+            int cap = _capacity;
+            PreparePushLocked(frameCount);
+
+            const float scale = 1.0f / 8388608.0f;
+            float sumSq = 0f;
+            unchecked
             {
-                _primed = true;
-                _fadeInRemaining = 96; // 2 ms de-click ramp
+                for (int i = 0; i < frameCount; i++)
+                {
+                    int o = i * 6;
+                    int rawL = (pcmBytes[o] << 8) | (pcmBytes[o + 1] << 16) | (pcmBytes[o + 2] << 24);
+                    int rawR = (pcmBytes[o + 3] << 8) | (pcmBytes[o + 4] << 16) | (pcmBytes[o + 5] << 24);
+                    float l = (rawL >> 8) * scale;
+                    float r = (rawR >> 8) * scale;
+                    _left[_writeIdx] = l;
+                    _right[_writeIdx] = r;
+                    _writeIdx++;
+                    if (_writeIdx >= cap) _writeIdx = 0;
+                    sumSq += l * l + r * r;
+                }
             }
-            float rms = MathF.Sqrt(sumSq / Math.Max(1, frameCount * 2));
-            CurrentRms = CurrentRms * 0.7f + rms * 0.3f;
+            FinishPushLocked(frameCount, sumSq);
         }
     }
 
     private static float SoftClip(float x)
     {
-        const float knee = 0.90f;
+        // Bit-transparent up to -0.17 dBFS (0.98); smoothly catches mixed-stream overs < 1.0
+        const float knee = 0.98f;
         float a = MathF.Abs(x);
         if (a <= knee) return x;
         float excess = a - knee;
-        float shaped = knee + 0.10f * (excess / (0.10f + excess));
+        float shaped = knee + 0.019f * (excess / (0.019f + excess));
         return x < 0f ? -shaped : shaped;
+    }
+
+    private static float CubicHermite(float ym1, float y0, float y1, float y2, float t)
+    {
+        float c1 = 0.5f * (y1 - ym1);
+        float c2 = ym1 - 2.5f * y0 + 2.0f * y1 - 0.5f * y2;
+        float c3 = 0.5f * (y2 - ym1) + 1.5f * (y0 - y1);
+        return ((c3 * t + c2) * t + c1) * t + y0;
+    }
+
+    private double ComputeDriftStepLocked(int availNow, int frameCount)
+    {
+        // Regulate POST-PULL headroom (availNow - frameCount) to TargetFrames so 10ms WASAPI pulls
+        // always retain TargetFrames of genuine jitter cushion instead of draining to 0ms.
+        int predictedPostAvail = Math.Max(0, availNow - frameCount);
+        double dt = Math.Clamp(frameCount / 48000.0, 0.0005, 0.05);
+        double alpha = 1.0 - Math.Exp(-dt / 0.5); // callback-size-invariant 500ms EMA
+        _avgFill += (predictedPostAvail - _avgFill) * alpha;
+        double err = _avgFill - TargetFrames;
+        if (Math.Abs(err) < 72.0) return 1.0; // +/- 1.5ms unity deadband
+        return 1.0 + Math.Clamp(err / 1_200_000.0, -0.0006, 0.0006); // +/- 600 ppm pitch-transparent lock
+    }
+
+    private void ObservePullQuantumLocked(int frameCount)
+    {
+        if (frameCount >= 32 && frameCount <= 960)
+        {
+            if (frameCount == _prevPullFrames)
+                _pullQuantumFrames = frameCount;
+            _prevPullFrames = frameCount;
+        }
     }
 
     public double PullFloatStereo(float[] outBuf, int offset, int frameCount, float gain, bool muted)
     {
         lock (_lock)
         {
+            ObservePullQuantumLocked(frameCount);
             int cap = _capacity;
             int availNow = _availableFrames;
             if (!_primed || availNow < 4)
@@ -172,11 +266,7 @@ internal sealed class AdaptiveAudioRingBuffer
                 return 0.0;
             }
 
-            _avgFill = _avgFill * 0.992 + availNow * 0.008;
-            double err = _avgFill - TargetFrames;
-            double step = 1.0 + Math.Clamp(err / 480_000.0, -0.0015, 0.0015);
-            if (Math.Abs(err) < 48.0) step = 1.0;
-
+            double step = ComputeDriftStepLocked(availNow, frameCount);
             float effectiveGain = muted ? 0f : gain;
             int consumed = 0;
             double rp = _readPos;
@@ -184,7 +274,8 @@ internal sealed class AdaptiveAudioRingBuffer
 
             for (int i = 0; i < frameCount; i++)
             {
-                if (_availableFrames - consumed < 2)
+                int rem = _availableFrames - consumed;
+                if (rem < 2)
                 {
                     _lastL *= 0.88f;
                     _lastR *= 0.88f;
@@ -201,10 +292,27 @@ internal sealed class AdaptiveAudioRingBuffer
                 }
 
                 int idx0 = ((int)rp) % cap;
-                int idx1 = (idx0 + 1) % cap;
                 float frac = (float)(rp - Math.Floor(rp));
-                float l = (_left[idx0] * (1f - frac) + _left[idx1] * frac) * effectiveGain;
-                float r = (_right[idx0] * (1f - frac) + _right[idx1] * frac) * effectiveGain;
+                float l, r;
+                if (frac < 1e-6f)
+                {
+                    l = _left[idx0] * effectiveGain;
+                    r = _right[idx0] * effectiveGain;
+                }
+                else if (rem >= 3)
+                {
+                    int idxM1 = idx0 == 0 ? cap - 1 : idx0 - 1;
+                    int idx1 = idx0 + 1 == cap ? 0 : idx0 + 1;
+                    int idx2 = idx1 + 1 == cap ? 0 : idx1 + 1;
+                    l = CubicHermite(_left[idxM1], _left[idx0], _left[idx1], _left[idx2], frac) * effectiveGain;
+                    r = CubicHermite(_right[idxM1], _right[idx0], _right[idx1], _right[idx2], frac) * effectiveGain;
+                }
+                else
+                {
+                    int idx1 = idx0 + 1 == cap ? 0 : idx0 + 1;
+                    l = (_left[idx0] * (1f - frac) + _left[idx1] * frac) * effectiveGain;
+                    r = (_right[idx0] * (1f - frac) + _right[idx1] * frac) * effectiveGain;
+                }
 
                 if (_fadeInRemaining > 0)
                 {
@@ -242,6 +350,7 @@ internal sealed class AdaptiveAudioRingBuffer
     {
         lock (_lock)
         {
+            ObservePullQuantumLocked(frameCount);
             int cap = _capacity;
             int availNow = _availableFrames;
             if (!_primed || availNow < 4)
@@ -271,11 +380,7 @@ internal sealed class AdaptiveAudioRingBuffer
                 return 0.0;
             }
 
-            _avgFill = _avgFill * 0.992 + availNow * 0.008;
-            double err = _avgFill - TargetFrames;
-            double step = 1.0 + Math.Clamp(err / 480_000.0, -0.0015, 0.0015);
-            if (Math.Abs(err) < 48.0) step = 1.0;
-
+            double step = ComputeDriftStepLocked(availNow, frameCount);
             float effectiveGain = muted ? 0f : gain;
             int consumed = 0;
             double rp = _readPos;
@@ -283,7 +388,8 @@ internal sealed class AdaptiveAudioRingBuffer
 
             for (int i = 0; i < frameCount; i++)
             {
-                if (_availableFrames - consumed < 2)
+                int rem = _availableFrames - consumed;
+                if (rem < 2)
                 {
                     _lastL *= 0.88f;
                     _lastR *= 0.88f;
@@ -300,10 +406,27 @@ internal sealed class AdaptiveAudioRingBuffer
                 }
 
                 int idx0 = ((int)rp) % cap;
-                int idx1 = (idx0 + 1) % cap;
                 float frac = (float)(rp - Math.Floor(rp));
-                float l = (_left[idx0] * (1f - frac) + _left[idx1] * frac) * effectiveGain;
-                float r = (_right[idx0] * (1f - frac) + _right[idx1] * frac) * effectiveGain;
+                float l, r;
+                if (frac < 1e-6f)
+                {
+                    l = _left[idx0] * effectiveGain;
+                    r = _right[idx0] * effectiveGain;
+                }
+                else if (rem >= 3)
+                {
+                    int idxM1 = idx0 == 0 ? cap - 1 : idx0 - 1;
+                    int idx1 = idx0 + 1 == cap ? 0 : idx0 + 1;
+                    int idx2 = idx1 + 1 == cap ? 0 : idx1 + 1;
+                    l = CubicHermite(_left[idxM1], _left[idx0], _left[idx1], _left[idx2], frac) * effectiveGain;
+                    r = CubicHermite(_right[idxM1], _right[idx0], _right[idx1], _right[idx2], frac) * effectiveGain;
+                }
+                else
+                {
+                    int idx1 = idx0 + 1 == cap ? 0 : idx0 + 1;
+                    l = (_left[idx0] * (1f - frac) + _left[idx1] * frac) * effectiveGain;
+                    r = (_right[idx0] * (1f - frac) + _right[idx1] * frac) * effectiveGain;
+                }
 
                 if (_fadeInRemaining > 0)
                 {
@@ -362,6 +485,13 @@ internal sealed class RingSampleProvider : ISampleProvider
     private readonly Func<(float Gain, bool Muted)> _pixelGainProvider;
     private readonly Action<double> _onFillMs;
     private readonly Action<double> _onPixelFillMs;
+    private bool _mmcssAttempted;
+    private IntPtr _mmcssHandle;
+
+    [DllImport("avrt.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr AvSetMmThreadCharacteristicsW(string taskName, ref uint taskIndex);
+    [DllImport("avrt.dll")]
+    private static extern bool AvRevertMmThreadCharacteristics(IntPtr avrtHandle);
 
     public WaveFormat WaveFormat { get; } = WaveFormat.CreateIeeeFloatWaveFormat(48000, 2);
 
@@ -383,6 +513,16 @@ internal sealed class RingSampleProvider : ISampleProvider
 
     public int Read(float[] buffer, int offset, int count)
     {
+        if (!_mmcssAttempted)
+        {
+            _mmcssAttempted = true;
+            try
+            {
+                uint taskIdx = 0;
+                _mmcssHandle = AvSetMmThreadCharacteristicsW("Pro Audio", ref taskIdx);
+            }
+            catch { }
+        }
         int frames = count / 2;
         var (gain, muted) = _gainProvider();
         double fillMs = _ring.PullFloatStereo(buffer, offset, frames, gain, muted);
@@ -392,6 +532,15 @@ internal sealed class RingSampleProvider : ISampleProvider
         double pxFillMs = _pixelRing.PullAndMixFloatStereo(buffer, offset, frames, pxGain, pxMuted);
         _onPixelFillMs(pxFillMs);
         return frames * 2;
+    }
+
+    public void RevertMmcss()
+    {
+        var h = Interlocked.Exchange(ref _mmcssHandle, IntPtr.Zero);
+        if (h != IntPtr.Zero)
+        {
+            try { AvRevertMmThreadCharacteristics(h); } catch { }
+        }
     }
 }
 
@@ -432,7 +581,13 @@ public sealed class BeamLinkEngine : IDisposable
     private double _currentBufferMs;
     private long _packetsRx;
     private long _packetsTx;
+    private long _packetsLost;
     private uint _txSeq;
+    private bool _hasRxSeq;
+    private uint _expectedRxSeq;
+    private DateTime _lastPeerPktUtc = DateTime.MinValue;
+    private volatile bool _peerSupportsPcm24;
+    private volatile int _activeWireBits = 16;
     private volatile float _txRms;
     private string _statusDetail = "Standby";
 
@@ -487,6 +642,7 @@ public sealed class BeamLinkEngine : IDisposable
     }
 
     private WasapiOut? _wasapiOut;
+    private RingSampleProvider? _activeRingProvider;
     private volatile bool _wasapiOutFaulted;
     private MMDevice? _activeOutDevice;
     private string _activeOutDeviceId = "";
@@ -504,11 +660,12 @@ public sealed class BeamLinkEngine : IDisposable
     private string? _previousOutputBeforeClient;
 
     // Packetizer + resampler state (owned exclusively by WASAPI DataAvailable callback)
-    private readonly short[] _txAccum = new short[PacketFrames * 2];
-    private readonly byte[] _txPacketBuf = new byte[16 + PacketFrames * 4];
+    private readonly float[] _txAccum = new float[PacketFrames * 2];
+    private readonly byte[] _txPacketBuf = new byte[16 + PacketFrames * 6];
     private float[] _txFloatBuf = new float[2048];
     private int _txAccumFrames;
     private int _txSilentFrames;
+    private uint _ditherRng = 0x9E3779B9u;
     private double _resamplePhase;
     private float _prevResampleL;
     private float _prevResampleR;
@@ -663,8 +820,8 @@ public sealed class BeamLinkEngine : IDisposable
         _deviceWatcher.DevicesChanged += OnAudioSystemChanged;
 
         var ct = _cts.Token;
-        _ = Task.Factory.StartNew(() => AudioRecvLoop(ct), ct, TaskCreationOptions.LongRunning, TaskScheduler.Default);
-        _ = Task.Factory.StartNew(() => CtrlRecvLoop(ct), ct, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        new Thread(() => AudioRecvLoop(ct)) { IsBackground = true, Name = "BeamLink-AudioRx", Priority = ThreadPriority.Highest }.Start();
+        new Thread(() => CtrlRecvLoop(ct)) { IsBackground = true, Name = "BeamLink-CtrlRx", Priority = ThreadPriority.AboveNormal }.Start();
         _ = Task.Factory.StartNew(() => HeartbeatLoop(ct), ct, TaskCreationOptions.LongRunning, TaskScheduler.Default);
         EvaluateRoleAsync();
     }
@@ -952,7 +1109,9 @@ public sealed class BeamLinkEngine : IDisposable
                 TxRms = _txRms,
                 PacketsRx = (ulong)Interlocked.Read(ref _packetsRx),
                 PacketsTx = (ulong)Interlocked.Read(ref _packetsTx),
+                PacketsLost = (ulong)Interlocked.Read(ref _packetsLost),
                 Underruns = _ring.UnderrunCount,
+                WireBits = _activeWireBits,
                 VirtualCableReady = _virtualCableReady,
                 StatusDetail = _statusDetail
             };
@@ -987,7 +1146,9 @@ public sealed class BeamLinkEngine : IDisposable
             tx_rms = Math.Round(s.TxRms, 4),
             packets_rx = s.PacketsRx,
             packets_tx = s.PacketsTx,
+            packets_lost = s.PacketsLost,
             underruns = s.Underruns,
+            wire_bits = s.WireBits,
             virtual_cable_ready = s.VirtualCableReady,
             pixel_direct_udp_active = pxUdpActive,
             pixel_direct_udp_ip = pxUdpIp,
@@ -1355,8 +1516,23 @@ public sealed class BeamLinkEngine : IDisposable
     {
         StopAudioEngines(restoreOutput: false);
         _ring.Reset();
+        _hasRxSeq = false;
         try
         {
+            // Align ring buffer pull-quantum with actual WASAPI shared engine period (typically 480f = 10ms)
+            int pullQuantum = 480;
+            try
+            {
+                long periodTicks = dev.AudioClient.DefaultDevicePeriod;
+                if (periodTicks > 0)
+                    pullQuantum = (int)Math.Clamp(Math.Round(periodTicks / 10000.0 * 48.0), 48, 960);
+            }
+            catch { }
+            _ring.SetPullQuantumFrames(pullQuantum);
+            _pixelRing.SetPullQuantumFrames(pullQuantum);
+
+            if (!_timerPeriodActive) { try { timeBeginPeriod(1); _timerPeriodActive = true; } catch { } }
+
             var provider = new RingSampleProvider(
                 _ring,
                 _pixelRing,
@@ -1378,6 +1554,7 @@ public sealed class BeamLinkEngine : IDisposable
             wout.Init(provider);
             wout.Play();
             _wasapiOutFaulted = false;
+            _activeRingProvider = provider;
             _wasapiOut = wout;
             _activeOutDevice = dev;
             _activeOutDeviceId = dev.ID;
@@ -1577,12 +1754,24 @@ public sealed class BeamLinkEngine : IDisposable
         }
     }
 
+    private float NextTpdfDither16()
+    {
+        unchecked
+        {
+            uint x = _ditherRng;
+            x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+            uint r1 = x & 0xFFFFu;
+            x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+            uint r2 = x & 0xFFFFu;
+            _ditherRng = x == 0 ? 0x9E3779B9u : x;
+            return ((int)r1 - (int)r2) * (1.0f / 65536.0f);
+        }
+    }
+
     private void PushTxSample(float l, float r)
     {
-        float cl = Math.Clamp(l, -1f, 1f);
-        float cr = Math.Clamp(r, -1f, 1f);
-        _txAccum[_txAccumFrames * 2] = (short)(cl * 32767.0f);
-        _txAccum[_txAccumFrames * 2 + 1] = (short)(cr * 32767.0f);
+        _txAccum[_txAccumFrames * 2] = Math.Clamp(l, -1f, 1f);
+        _txAccum[_txAccumFrames * 2 + 1] = Math.Clamp(r, -1f, 1f);
         _txAccumFrames++;
         if (_txAccumFrames >= PacketFrames)
         {
@@ -1597,17 +1786,34 @@ public sealed class BeamLinkEngine : IDisposable
         var ep = _txAudioEndPoint;
         if (sock == null || ep == null) return;
 
-        int totalBytes = 16 + frames * 4;
+        bool use24 = _peerSupportsPcm24;
+        _activeWireBits = use24 ? 24 : 16;
+        int totalBytes = 16 + frames * (use24 ? 6 : 4);
         _txPacketBuf[0] = 0x42; _txPacketBuf[1] = 0x4C; _txPacketBuf[2] = 0x4E; _txPacketBuf[3] = 0x4B; // "BLNK"
         _txPacketBuf[4] = 1; // ver
-        _txPacketBuf[5] = 0; // int16 stereo
+        _txPacketBuf[5] = (byte)(use24 ? 2 : 0); // 2 = int24 LE stereo, 0 = int16 LE stereo
         BinaryPrimitives.WriteUInt16LittleEndian(_txPacketBuf.AsSpan(6, 2), (ushort)frames);
         BinaryPrimitives.WriteUInt32LittleEndian(_txPacketBuf.AsSpan(8, 4), _txSeq++);
         BinaryPrimitives.WriteUInt32LittleEndian(_txPacketBuf.AsSpan(12, 4), SampleRate);
 
-        for (int i = 0; i < frames * 2; i++)
+        if (use24)
         {
-            BinaryPrimitives.WriteInt16LittleEndian(_txPacketBuf.AsSpan(16 + i * 2, 2), _txAccum[i]);
+            int dst = 16;
+            for (int i = 0; i < frames * 2; i++)
+            {
+                int s24 = Math.Clamp((int)MathF.Round(_txAccum[i] * 8388607.0f), -8388608, 8388607);
+                _txPacketBuf[dst++] = (byte)(s24 & 0xFF);
+                _txPacketBuf[dst++] = (byte)((s24 >> 8) & 0xFF);
+                _txPacketBuf[dst++] = (byte)((s24 >> 16) & 0xFF);
+            }
+        }
+        else
+        {
+            for (int i = 0; i < frames * 2; i++)
+            {
+                int s16 = Math.Clamp((int)MathF.Round(_txAccum[i] * 32767.0f + NextTpdfDither16()), -32768, 32767);
+                BinaryPrimitives.WriteInt16LittleEndian(_txPacketBuf.AsSpan(16 + i * 2, 2), (short)s16);
+            }
         }
 
         try
@@ -1630,6 +1836,11 @@ public sealed class BeamLinkEngine : IDisposable
             _activeOutDeviceId = "";
             lock (_stateLock) _activeOutDeviceName = "";
         }
+        if (_activeRingProvider != null)
+        {
+            _activeRingProvider.RevertMmcss();
+            _activeRingProvider = null;
+        }
         if (_activeOutDevice != null)
         {
             try { _activeOutDevice.Dispose(); } catch { }
@@ -1650,6 +1861,7 @@ public sealed class BeamLinkEngine : IDisposable
         }
         if (_timerPeriodActive) { try { timeEndPeriod(1); } catch { } _timerPeriodActive = false; }
         _ring.Reset();
+        _hasRxSeq = false;
 
         if (restoreOutput && !string.IsNullOrEmpty(_previousOutputBeforeClient))
         {
@@ -1670,7 +1882,8 @@ public sealed class BeamLinkEngine : IDisposable
     {
         var s = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
         s.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
-        s.ReceiveBufferSize = 262144;
+        s.ReceiveBufferSize = 524288;
+        s.SendBufferSize = 262144;
         s.ReceiveTimeout = 1000;
         // Prevent ICMP Port Unreachable from throwing WSAECONNRESET on UDP sockets on Windows
         try
@@ -1725,7 +1938,8 @@ public sealed class BeamLinkEngine : IDisposable
             if (buf[0] != 0x42 || buf[1] != 0x4C || buf[2] != 0x4E || buf[3] != 0x4B || buf[4] != 1) continue;
             byte flags = buf[5];
             int frames = BinaryPrimitives.ReadUInt16LittleEndian(buf.AsSpan(6, 2));
-            if (frames <= 0 || 16 + frames * 4 > n) continue;
+            int bytesPerFrame = flags == 2 ? 6 : 4;
+            if (frames <= 0 || 16 + frames * bytesPerFrame > n) continue;
 
             string srcIp = srcEp.Address.ToString();
 
@@ -1768,24 +1982,60 @@ public sealed class BeamLinkEngine : IDisposable
                 continue;
             }
 
-            // flags == 0: Symmetrical Peer PC BeamLink UDP audio
+            // flags == 0 (int16) or flags == 2 (int24): Symmetrical Peer PC BeamLink UDP audio
+            if (flags != 0 && flags != 2) continue;
             if (!IsAllowedPeerIp(srcIp)) continue;
 
             string role;
             bool needStart = false;
+            var rxNow = DateTime.UtcNow;
             lock (_stateLock)
             {
                 role = _activeRole;
                 if (role == "host")
                 {
-                    _lastAudioRxTime = DateTime.UtcNow;
+                    _lastAudioRxTime = rxNow;
                     needStart = (_wasapiOut == null);
                 }
             }
             if (role == "host")
             {
+                uint seq = BinaryPrimitives.ReadUInt32LittleEndian(buf.AsSpan(8, 4));
+                if (!_hasRxSeq || (rxNow - _lastPeerPktUtc).TotalMilliseconds > 250.0)
+                {
+                    _hasRxSeq = true;
+                    _expectedRxSeq = unchecked(seq + 1);
+                }
+                else
+                {
+                    int delta = unchecked((int)(seq - _expectedRxSeq));
+                    if (delta == 0)
+                    {
+                        _expectedRxSeq = unchecked(seq + 1);
+                    }
+                    else if (delta > 0 && delta < 500)
+                    {
+                        Interlocked.Add(ref _packetsLost, delta);
+                        _expectedRxSeq = unchecked(seq + 1);
+                    }
+                    else if (delta < 0 && delta > -64)
+                    {
+                        // Stale/duplicate/reordered packet — drop cleanly
+                        continue;
+                    }
+                    else
+                    {
+                        _expectedRxSeq = unchecked(seq + 1);
+                    }
+                }
+                _lastPeerPktUtc = rxNow;
+
                 if (needStart) EnsureHostReceiverActiveAsync(allowWhenIdle: false);
-                _ring.PushInt16Stereo(buf.AsSpan(16, frames * 4), frames);
+                _activeWireBits = flags == 2 ? 24 : 16;
+                if (flags == 2)
+                    _ring.PushInt24Stereo(buf.AsSpan(16, frames * 6), frames);
+                else
+                    _ring.PushInt16Stereo(buf.AsSpan(16, frames * 4), frames);
                 Interlocked.Increment(ref _packetsRx);
             }
         }
@@ -1831,6 +2081,8 @@ public sealed class BeamLinkEngine : IDisposable
                     bool pSpdif = root.TryGetProperty("has_spdif", out var spEl) && spEl.GetBoolean();
                     string pRole = root.TryGetProperty("role", out var rEl) ? (rEl.GetString() ?? "idle") : "idle";
                     string? pName = root.TryGetProperty("peer", out var pnEl) ? pnEl.GetString()?.Trim() : null;
+                    if (root.TryGetProperty("pcm24", out var p24El) && p24El.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                        _peerSupportsPcm24 = p24El.GetBoolean();
 
                     bool localSpdif, roleInputsChanged;
                     string localRole, localMode;
@@ -1862,6 +2114,7 @@ public sealed class BeamLinkEngine : IDisposable
                         has_spdif = localSpdif,
                         role = localRole,
                         mode = localMode,
+                        pcm24 = true,
                         echo_ts = ts
                     });
                     SendUdp(sock, pong, srcIp, CtrlPort);
@@ -1876,6 +2129,8 @@ public sealed class BeamLinkEngine : IDisposable
                     bool pSpdif = root.TryGetProperty("has_spdif", out var spEl) && spEl.GetBoolean();
                     string pRole = root.TryGetProperty("role", out var rEl) ? (rEl.GetString() ?? "idle") : "idle";
                     string? pName = root.TryGetProperty("peer", out var pnEl) ? pnEl.GetString()?.Trim() : null;
+                    if (root.TryGetProperty("pcm24", out var p24El) && p24El.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                        _peerSupportsPcm24 = p24El.GetBoolean();
 
                     bool roleInputsChanged;
                     lock (_stateLock)
@@ -1989,6 +2244,7 @@ public sealed class BeamLinkEngine : IDisposable
                         has_spdif = _localHasSpdif,
                         role = _activeRole,
                         mode = _mode,
+                        pcm24 = true,
                         ts = nowMs
                     });
                     cands = _candidateIps
