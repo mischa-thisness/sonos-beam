@@ -4,7 +4,7 @@
 </p>
 <!-- sovereign-studio:hero:end -->
 
-# Sonos Beam Control Suite, BeamLink & BeamPixel (v1.5.0)
+# Sonos Beam Control Suite, BeamLink & BeamPixel
 
 [![Release](https://img.shields.io/github/v/release/mischa-thisness/sonos-beam?style=flat-square)](https://github.com/mischa-thisness/sonos-beam/releases)
 [![CI](https://github.com/mischa-thisness/sonos-beam/actions/workflows/ci.yml/badge.svg)](https://github.com/mischa-thisness/sonos-beam/actions/workflows/ci.yml)
@@ -15,7 +15,7 @@
 
 Zero-cloud, ultra-low-latency desktop control center, symmetrical dual-computer live audio bridge (**BeamLink**), native Android Quick Settings / Widget controller (**BeamPixel**), and **native embedded MCP / REST / OpenAPI / SSE AI-agent server** for **Sonos Beam (Gen 2)** (and compatible Sonos soundbars) across **macOS**, **Windows 11**, and **Android**.
 
-[Highlights](#highlights) · [AI Agent & MCP](#ai-agent--mcp-integration) · [Quick Start](#quick-start) · [Configuration](#configuration-configsonos-beamconfigjson) · [Security Model](#security-model) · [Repository Layout](#repository-layout) · [Documentation](#documentation)
+[Highlights](#highlights) · [AI Agent & MCP](#ai-agent--mcp-integration) · [Quick Start](#quick-start) · [Configuration](#configuration-configsonos-beamconfigjson) · [Security Model](#security-model) · [Repository Layout](#repository-layout) · [Documentation](#documentation) · [Changelog](CHANGELOG.md)
 
 Licensed under the [MIT License](LICENSE).
 
@@ -47,10 +47,11 @@ Licensed under the [MIT License](LICENSE).
   - Full DSP/EQ control: 5 presets (`Flat`, `Music`, `Cinema`, `Night`, `Voice`), `Bass` / `Treble` / `Height` (`-10..+10`), `Dialog Sync` (`0..5`), `Loudness`, `Night Sound`, `Speech Enhancement`, hardware toggles (Status LED, Touch Button Lock, IR Repeater, IR LED Feedback, TV Autoplay, Sleep Timer), **auto-optical recovery & persistent self-healing keep-alive**, null-safe SOAP polling + WASAPI fault recovery, and opt-in host-only suspend mute (`auto_mute_on_sleep: false` default — never auto-mutes on display timeout or from a BeamLink client).
   - Built-in `:18420` lossless HTTP `206` stream pusher (FLAC/WAV/ALAC/AIFF/MP3/OGG drag-and-drop), harmonic **Chime**, native **TTS**, and automatic return to Optical TV when playback finishes.
 - **Symmetrical Dual-PC Audio Bridge (`BeamLink`):**
-  - Stream live `48 kHz` 16-bit stereo PCM in `4 ms` UDP packets (`UDP :18422` audio + `UDP :18423` control/RTT) between a Mac and a Windows PC so audio from **both computers + Android plays concurrently** through Sonos Beam — or follows your active **Headphones** (`Follow Selected` vs `Pin Beam`).
+  - Stream live lossless **`48 kHz / 24-bit` stereo PCM** (`flags = 2`, `1168 B` UDP packets — auto-negotiated with backwards-compatible TPDF-dithered 16-bit fallback) in `4 ms` packets (`UDP :18422` audio + `UDP :18423` control/RTT) between a Mac and a Windows PC so audio from **both computers + Android plays concurrently** through Sonos Beam — or follows your active **Headphones** (`Follow Selected` vs `Pin Beam`).
+  - **Studio-Grade DSP & Real-Time Scheduling:** Post-pull headroom drift servo (`avail - pullQuantum`), 4-point **Cubic Hermite (Catmull-Rom)** fractional crystal-drift resampling (±600 ppm), bit-transparent `-0.17 dBFS` (`0.98`) soft-clip knee, Windows **MMCSS `"Pro Audio"`** + `AboveNormal` priority scheduling, zero-leak macOS `autoreleasepool` loops with low-churn AUHAL standby, and live `packets_lost` / `wire_bits` telemetry on `/beamlink`.
   - **Auto + Manual Primary/Secondary Roles:** Automatically designates whichever computer holds the USB SPDIF optical adapter as **Primary (Host)** and the peer as **Secondary (Client)**, with 1-click **Swap Roles** synced over UDP and lazy 0%-CPU idle standby on both OSes.
   - **Multi-Route Lowest-RTT Selection & Peer Allowlist:** Probes all configured peer IPs (`Direct Ethernet` > `2.5GbE / LAN Wi-Fi` including `10.42.x` Roomlab subnets > `Tailscale`) at 1 Hz and picks the lowest-RTT route automatically (~5–8 ms RTT over Wi-Fi; ~0.2 ms over Direct Ethernet), rejecting packets from non-allowlisted IPs.
-  - **Silent Secondary Capture:** Uses `BlackHole 2ch` on macOS and `VB-Cable` (`CABLE Input`) on Windows with unity-volume enforcement and a custom 4 ms `LowLatencyLoopbackCapture` (`timeBeginPeriod(1)`).
+  - **Silent Secondary Capture:** Uses `BlackHole 2ch` (with active 192-frame enforcement) on macOS and `VB-Cable` (`CABLE Input`) on Windows with unity-volume enforcement and a custom 4 ms `LowLatencyLoopbackCapture` (`timeBeginPeriod(1)`).
 - **Native Android Companion (`android/BeamPixel`) & Desktop Raw-PCM Mixer:**
   - **1-Tap Quick Settings Tile** + **2×1 Toggle Pill Widget** + **4×2 Full Control Widget** + dark companion app.
   - **Host Bridge Mode (All Apps, Zero Popups):** Triggers desktop `Beam.app` / `BeamWin` over `:18420` to pull raw `48 kHz` stereo PCM via `scrcpy-server` over USB or Wireless ADB.
@@ -201,7 +202,7 @@ sonos-beam/
 ### 2. Build & Run (or Download Prebuilt Releases)
 
 #### macOS
-Download `Beam-v1.5.0-macos-arm64.zip` from [GitHub Releases](https://github.com/mischa-thisness/sonos-beam/releases) (drag `Beam.app` to `/Applications`), or build from source:
+Download the latest macOS arm64 zip (`Beam-*-macos-arm64.zip`) from [GitHub Releases](https://github.com/mischa-thisness/sonos-beam/releases) (drag `Beam.app` to `/Applications`), or build from source:
 ```bash
 git clone https://github.com/mischa-thisness/sonos-beam.git
 cd sonos-beam
@@ -225,7 +226,7 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/us.thisness.beam.plist
 ```
 
 #### Windows 11
-Download `BeamWin-v1.5.0-win-x64.zip` from [GitHub Releases](https://github.com/mischa-thisness/sonos-beam/releases), extract it, and run `BeamWin.exe --tray` — or build from source:
+Download the latest Windows x64 zip (`BeamWin-*-win-x64.zip`) from [GitHub Releases](https://github.com/mischa-thisness/sonos-beam/releases), extract it, and run `BeamWin.exe --tray` — or build from source:
 ```powershell
 git clone https://github.com/mischa-thisness/sonos-beam.git
 cd sonos-beam\windows

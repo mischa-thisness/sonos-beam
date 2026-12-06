@@ -4,7 +4,7 @@ All notable changes to **Sonos Beam** (`Beam.app` / `BeamWin` / `BeamLink` / `Be
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [v1.5.2] — 2026-12-05
 
 ### Added
 - **Lossless 48 kHz / 24-Bit BeamLink Wire Mode (`flags = 2`):** Automatically negotiates true 24-bit `int24 LE` stereo PCM (`1168 B` UDP packets, zero fragmentation over LAN and Tailscale) via `"pcm24": true` in `:18423` heartbeats/pongs, matching USB SPDIF optical bit depth end-to-end with backwards-compatible TPDF-dithered 16-bit fallback (`flags = 0`).
@@ -18,7 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **macOS BlackHole 192-Frame Enforcement & Atomic Rebuild (`BeamLinkEngine.swift`, `macos/BeamApp/build.sh`):** Added active `frameCount > 192` self-healing enforcement on BlackHole 2ch capture, moved control/RTT recv loop from `.utility` to `.userInitiated` QoS, and updated `build.sh` to atomically move, sign, verify, and `launchctl kickstart -k` so `launchd` never respawns a pre-copy binary.
 - **BeamLink `autoreleasepool` Memory Leak (`BeamLinkEngine.swift`):** Wrapped `audioRecvLoop()`, `ctrlRecvLoop()`, and `heartbeatLoop()` iterations in `autoreleasepool { ... }` so `JSONSerialization` `NSConcreteData` / `_NSJSONWriter.tempBuffer` objects drain immediately instead of accumulating ~`55 MB/hr` (`+1.3 GB/day`) in undrained background-thread autorelease pools.
 - **BeamLink Client AUHAL Churn (`BeamLinkEngine.swift`):** Paused existing `inAU` (`AudioOutputUnitStop`) with a `150 ms` CoreAudio settle window before probing `DeviceIsRunningSomewhere`, reusing the existing AudioUnit in 512-frame standby with exponential probe backoff (`30s → 60s → 120s`) instead of disposing and reallocating `AUHAL` every 15 seconds (eliminates ~`24 min/day` `coreaudiod`/`BlackHole2ch` churn).
-- **Stable macOS Code Signing (`macos/BeamApp/build.sh`):** Auto-detect the active non-revoked Apple Development signing identity (`TeamIdentifier=Z56T4XGCNY`) and honor `CODESIGN_IDENTITY` / `SIGN_IDENTITY` / `BEAM_SIGN_IDENTITY` with `--verify --deep --strict` so local rebuilds preserve macOS TCC grants.
+- **Stable macOS Code Signing (`macos/BeamApp/build.sh`):** Auto-detect the active non-revoked Apple Development signing identity and honor `CODESIGN_IDENTITY` / `SIGN_IDENTITY` / `BEAM_SIGN_IDENTITY` with `--verify --deep --strict` so local rebuilds preserve macOS TCC grants.
 
 ## [v1.5.1] — 2026-12-04
 
