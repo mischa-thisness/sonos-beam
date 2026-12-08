@@ -231,6 +231,37 @@ public sealed class LocalLosslessStreamServer : IDisposable
         }
     }
 
+    private static bool IsAllowedHostHeader(string? hostHeader, bool duplicateHost, bool isLoopback)
+    {
+        if (duplicateHost) return false;
+        if (hostHeader == null) return true;
+        var raw = hostHeader.Trim().ToLowerInvariant();
+        if (raw.Length == 0) return false;
+        string hostOnly;
+        if (raw.StartsWith('['))
+        {
+            int end = raw.IndexOf(']');
+            if (end < 0) return false;
+            hostOnly = raw[1..end];
+        }
+        else
+        {
+            int colon = raw.IndexOf(':');
+            hostOnly = colon >= 0 ? raw[..colon] : raw;
+        }
+        hostOnly = hostOnly.TrimEnd('.');
+        if (hostOnly is "127.0.0.1" or "localhost" or "::1")
+            return true;
+        if (!isLoopback)
+        {
+            if (hostOnly.EndsWith(".ts.net", StringComparison.Ordinal))
+                return true;
+            if (IPAddress.TryParse(hostOnly, out _))
+                return true;
+        }
+        return false;
+    }
+
     private static int FindHeaderEnd(byte[] buf, int count)
     {
         for (int i = 0; i <= count - 4; i++)
@@ -305,6 +336,7 @@ public sealed class LocalLosslessStreamServer : IDisposable
                 var queryString = qIdx >= 0 ? rawPath[(qIdx + 1)..] : "";
 
                 bool hasOriginHeader = false;
+                bool duplicateHostHeader = false;
                 string? authToken = null;
                 string? bearerToken = null;
                 var reqHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -316,6 +348,8 @@ public sealed class LocalLosslessStreamServer : IDisposable
                     {
                         var hk = ln[..colon].Trim();
                         var hv = ln[(colon + 1)..].Trim();
+                        if (hk.Equals("Host", StringComparison.OrdinalIgnoreCase) && reqHeaders.ContainsKey("Host"))
+                            duplicateHostHeader = true;
                         reqHeaders[hk] = hv;
                     }
                     if (ln.StartsWith("origin:", StringComparison.OrdinalIgnoreCase))
@@ -343,6 +377,8 @@ public sealed class LocalLosslessStreamServer : IDisposable
 
                 var remoteIp = (client.Client.RemoteEndPoint as IPEndPoint)?.Address;
                 bool isLoopback = remoteIp != null && IPAddress.IsLoopback(remoteIp);
+                reqHeaders.TryGetValue("Host", out var hostHeaderVal);
+                bool validHostHeader = IsAllowedHostHeader(hostHeaderVal, duplicateHostHeader, isLoopback);
 
                 // Embedded AI Agent & MCP routes: /mcp, /api/v1/*, /openapi.json, /.well-known/agent.json
                 bool isAgentRoute =
@@ -354,12 +390,14 @@ public sealed class LocalLosslessStreamServer : IDisposable
                 if (isAgentRoute && AgentHttpHandler != null)
                 {
                     string? effectiveAgentToken = bearerToken ?? authToken;
-                    bool agentAllowed = !hasOriginHeader && (isLoopback || (remoteIp != null && (AgentControlAuthorizer?.Invoke(remoteIp, effectiveAgentToken) ?? false)));
+                    bool agentAllowed = !hasOriginHeader && validHostHeader && (isLoopback || (remoteIp != null && (AgentControlAuthorizer?.Invoke(remoteIp, effectiveAgentToken) ?? false)));
                     if (!agentAllowed)
                     {
                         var errJson = Encoding.UTF8.GetBytes(hasOriginHeader
                             ? "{\"ok\":false,\"error\":\"browser_origin_forbidden\"}"
-                            : "{\"ok\":false,\"error\":\"loopback_or_token_required\"}");
+                            : (!validHostHeader
+                                ? "{\"ok\":false,\"error\":\"invalid_host_header\"}"
+                                : "{\"ok\":false,\"error\":\"loopback_or_token_required\"}"));
                         var ehdr = Encoding.ASCII.GetBytes($"HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {errJson.Length}\r\nConnection: close\r\n\r\n");
                         await stream.WriteAsync(ehdr, ct).ConfigureAwait(false);
                         if (method != "HEAD") await stream.WriteAsync(errJson, ct).ConfigureAwait(false);
@@ -417,6 +455,15 @@ public sealed class LocalLosslessStreamServer : IDisposable
 
                 if (string.Equals(key, "beamlink", StringComparison.OrdinalIgnoreCase) && StatusProvider != null)
                 {
+                    if (hasOriginHeader || !validHostHeader)
+                    {
+                        var forbidden = Encoding.UTF8.GetBytes(hasOriginHeader ? "{\"ok\":false,\"error\":\"browser_origin_forbidden\"}" : "{\"ok\":false,\"error\":\"invalid_host_header\"}");
+                        var fhdr = Encoding.ASCII.GetBytes($"HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {forbidden.Length}\r\nConnection: close\r\n\r\n");
+                        await stream.WriteAsync(fhdr, ct).ConfigureAwait(false);
+                        if (method != "HEAD") await stream.WriteAsync(forbidden, ct).ConfigureAwait(false);
+                        await stream.FlushAsync(ct).ConfigureAwait(false);
+                        return;
+                    }
                     var body = StatusProvider();
                     var hdr = Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n");
                     await stream.WriteAsync(hdr, ct).ConfigureAwait(false);
@@ -428,9 +475,9 @@ public sealed class LocalLosslessStreamServer : IDisposable
 
                 if (key.StartsWith("beamlink/", StringComparison.OrdinalIgnoreCase))
                 {
-                    if (!isLoopback || hasOriginHeader)
+                    if (!isLoopback || hasOriginHeader || !validHostHeader)
                     {
-                        var forbidden = Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"loopback_only\"}");
+                        var forbidden = Encoding.UTF8.GetBytes(!validHostHeader ? "{\"ok\":false,\"error\":\"invalid_host_header\"}" : "{\"ok\":false,\"error\":\"loopback_only\"}");
                         var fhdr = Encoding.ASCII.GetBytes($"HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {forbidden.Length}\r\nConnection: close\r\n\r\n");
                         await stream.WriteAsync(fhdr, ct).ConfigureAwait(false);
                         if (method != "HEAD")
@@ -461,7 +508,7 @@ public sealed class LocalLosslessStreamServer : IDisposable
                 if (string.Equals(key, "pixel-audio", StringComparison.OrdinalIgnoreCase) ||
                     key.StartsWith("pixel-audio/", StringComparison.OrdinalIgnoreCase))
                 {
-                    bool authorized = !hasOriginHeader && (isLoopback || (remoteIp != null && (PixelControlAuthorizer?.Invoke(remoteIp, authToken) ?? false)));
+                    bool authorized = !hasOriginHeader && validHostHeader && (isLoopback || (remoteIp != null && (PixelControlAuthorizer?.Invoke(remoteIp, authToken) ?? false)));
                     if (!authorized)
                     {
                         var forbidden = Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"unauthorized\"}");
