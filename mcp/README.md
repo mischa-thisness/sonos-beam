@@ -1,4 +1,4 @@
-# MCP & AI Agent Integration (`sonos-beam` v1.5.0)
+# MCP & AI Agent Integration (`sonos-beam` v1.5.3)
 
 `sonos-beam` ships with an embedded **Streamable HTTP MCP, REST v1, OpenAPI 3.1, and SSE audio control server** (`127.0.0.1:18420`). Whenever `Beam.app` (macOS) or `BeamWin.exe` (Windows) is running, it exposes:
 
@@ -95,6 +95,6 @@ Windows native (zero Python required):
 ## Safety & Security Guardrails
 
 - **Max Agent Volume (`agent_max_volume`, default `50%`):** Configurable in `~/.config/sonos-beam/config.json` or via the **Max Agent Vol** slider in the **Hardware** tab. Prevents runaway volume commands unless explicitly overridden (`"force": true`).
-- **Loopback-Only by Default:** `/mcp`, `/api/v1/*`, `/openapi.json`, and `/api/v1/events` accept `127.0.0.1` only and reject any browser `Origin:` header (`403 browser_origin_forbidden`) against CSRF/DNS-rebinding.
+- **Loopback-Only by Default & DNS-Rebinding Guard:** `/mcp`, `/api/v1/*`, `/openapi.json`, and `/api/v1/events` accept `127.0.0.1` only, reject any browser `Origin:` header (`403 browser_origin_forbidden`), and return `Cache-Control: no-store`. On Windows, `BeamWin` additionally enforces a strict `Host:` header allowlist (`127.0.0.1`, `localhost`, `::1` on loopback; IP literals / `*.ts.net` on authenticated remote peers) and rejects duplicate or untrusted `Host:` headers (`403 invalid_host_header`) against localhost DNS rebinding.
 - **Optional Remote Agent Auth:** Set `"agent_remote_token"` in `~/.config/sonos-beam/config.json` to authorize remote LAN/Tailscale agents via `Authorization: Bearer <token>`.
 - **1-Click Kill Switch:** Toggle **AI Agent / MCP** off in the **Hardware** tab (`"agent_mcp_enabled": false`) to immediately disable all MCP/REST agent mutations (`503`).

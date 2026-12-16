@@ -11,6 +11,7 @@
    - BeamLink role-control routes remain strictly loopback-only (`127.0.0.1`).
 2. **Browser CSRF / DNS-Rebinding Protection:**
    - All control endpoints on `TCP :18420` reject requests carrying a browser `Origin:` header with `403 Forbidden` (`browser_origin_forbidden`) and return `Cache-Control: no-store`.
+   - `BeamWin` (`windows/BeamWin/Services/LocalLosslessStreamServer.cs`) additionally enforces strict `Host:` header allowlist validation (`127.0.0.1`, `localhost`, `::1` on loopback; IP literals / `*.ts.net` on authenticated remote peers) and rejects duplicate or untrusted `Host:` headers with `403 Forbidden` (`invalid_host_header`) across all embedded Agent/MCP, `/beamlink`, and `/pixel-audio` control routes while preserving LAN Sonos audio streaming.
 3. **Constant-Time Token Authentication & Automatic Secret Redaction:**
    - Optional remote MCP/REST access requires a constant-time `Authorization: Bearer <agent_remote_token>` match.
    - Android remote control on `:18420` requires either an allowlisted IP (`pixel_allowed_ips`) or a constant-time `X-Beam-Token` (`pixel_control_token`) match.

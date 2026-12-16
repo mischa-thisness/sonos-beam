@@ -6,11 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [v1.5.3] — 2026-12-16
+
 ### Security
 - **Localhost DNS-Rebinding Guard (`467636e`, `windows/BeamWin/Services/LocalLosslessStreamServer.cs`):** Enforced strict `Host` header allowlist validation (`127.0.0.1`, `localhost`, `::1` on loopback; IP literals / `*.ts.net` on authenticated remote peers) and duplicate-`Host` header rejection (`403 invalid_host_header`) across all embedded Agent/MCP, `/beamlink`, and `/pixel-audio` control routes while preserving LAN Sonos audio streaming.
 
 ### Changed
 - **OLED × Google Neon Visual Rebrand & Technical Copy Polish (`README.md`, `docs/assets/`, `llms.txt`, `SECURITY.md`, `mcp/README.md`, `skills/`):** Regenerated hero banner, GitHub social preview, luminous vector icon, architecture blueprint, and showcase frames in true `#000000` OLED Neon styling, and refined repo descriptions, badges, and docs to focus on concrete engineering specifications and technical differentiators.
+- **Documentation & MCP Metadata Parity (`README.md`, `SECURITY.md`, `mcp/README.md`, `llms.txt`, `AGENTS.md`, `mcp/sonos_beam_mcp.py`):** Documented the `BeamWin` `Host` header DNS-rebinding allowlist alongside `Origin:` CSRF rejection, updated `AGENTS.md` with 24-bit Cubic Hermite BeamLink, WASAPI/AUHAL fixes, and stable Apple Dev signing, and synced `llms.txt`, `mcp/README.md`, and `mcp/sonos_beam_mcp.py` to `v1.5.3`.
 
 ## [v1.5.2] — 2026-12-05
 
@@ -39,7 +42,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **2.5GbE LAN Route Labeling (`81ca2fc`):** Labeled dedicated local 2.5GbE subnet routes accurately in `BeamLinkEngine`.
 
 ### Changed
-- **Documentation & Showcase Refresh (`8f0c1a9`, `a3ef424`, `9a9126c`):** Updated `README.md` for optical/WASAPI recovery and sleep guards, recaptured the `BeamWin` showcase screenshot, and added Sovereign Studio hero art, schematics, and an evergreen hero banner.
+- **Documentation & Showcase Refresh (`8f0c1a9`, `a3ef424`, `9a9126c`):** Updated `README.md` for optical/WASAPI recovery and sleep guards, recaptured the `BeamWin` showcase screenshot, and added refreshed hero art, schematics, and an evergreen hero banner.
 
 ## [v1.5.0] — 2026-11-29
 
