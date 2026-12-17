@@ -17,6 +17,8 @@ Native Swift/WPF/Kotlin Sonos Beam Gen 2 control center, 4ms 24-bit symmetrical 
 
 [Highlights](#highlights) · [AI Agent & MCP](#ai-agent--mcp-integration) · [Quick Start](#quick-start) · [Configuration](#configuration-configsonos-beamconfigjson) · [Security Model](#security-model) · [Repository Layout](#repository-layout) · [Documentation](#documentation) · [Changelog](CHANGELOG.md)
 
+> **Standalone or Unified:** Use this repository for the dedicated `Beam.app` / `BeamWin.exe` audio suite, or use [**WARP v1.0.0**](https://github.com/mischa-thisness/warp) (`Sound` pillar: Sonos UPnP `:1400`, 4 ms `BLNK` `:18422`, PipeWire virtual sink, and CoreAudio `AudioGuard`) alongside the consolidated Android `BeamPixel` source in [**`mischa-thisness/pixel`**](https://github.com/mischa-thisness/pixel/tree/main/android/BeamPixel).
+
 Licensed under the [MIT License](LICENSE).
 
 ---
