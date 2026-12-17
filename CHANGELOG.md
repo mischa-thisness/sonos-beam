@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- **Unified WARP v1.0.0 Sound Pillar & Pixel BeamPixel Cross-Links (`README.md`, `2026-12-16`):** Documented unified audio integration in [**WARP v1.0.0**](https://github.com/mischa-thisness/warp) (`Sound` pillar: UPnP `:1400`, `4 ms` `BLNK :18422`, PipeWire sink, CoreAudio `AudioGuard`) alongside the consolidated Android `BeamPixel` module in [**`mischa-thisness/pixel`**](https://github.com/mischa-thisness/pixel/tree/main/android/BeamPixel) `v2.0.0`.
+
 ## [v1.5.3] — 2026-12-16
 
 ### Security
